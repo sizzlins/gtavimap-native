@@ -535,23 +535,55 @@ impl AppState {
         let vy = (y - my) as f64;
         let vp_w = mw as f64;
         let vp_h = mh as f64;
-        let pts = self.data.markers.iter().enumerate().filter_map(|(i, m)| {
-            let cat = &self.data.categories[m.cat_idx];
-            if !self.enabled_cats.contains(&cat.key) {
-                return None;
+        let mut near_shots: Vec<(f64, usize)> = Vec::new();
+        let prefetch_r2 = 140.0 * 140.0;
+        let allow_prefetch = self.cam.zoom >= 12.0;
+        let pts: Vec<(usize, f64, f64)> = self
+            .data
+            .markers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                let cat = &self.data.categories[m.cat_idx];
+                if !self.enabled_cats.contains(&cat.key) {
+                    return None;
+                }
+                if self.hide_collected && self.collected.contains(&m.key) {
+                    return None;
+                }
+                let (sx, sy) = self.cam.uv_to_viewport(m.u, m.v, vp_w, vp_h);
+                if sx < -12.0 || sy < -12.0 || sx > vp_w + 12.0 || sy > vp_h + 12.0 {
+                    return None;
+                }
+                if allow_prefetch && !m.screenshot.is_empty() {
+                    let dx = sx - vx;
+                    let dy = sy - vy;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= prefetch_r2 {
+                        near_shots.push((d2, i));
+                    }
+                }
+                Some((i, sx, sy))
+            })
+            .collect();
+        let next = hit_test(pts.into_iter(), vx, vy, 11.0);
+        if !near_shots.is_empty() {
+            near_shots.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for &(_, mi) in near_shots.iter().take(4) {
+                if Some(mi) != next {
+                    self.screenshots.prefetch(&self.data.markers[mi].screenshot);
+                }
             }
-            if self.hide_collected && self.collected.contains(&m.key) {
-                return None;
-            }
-            let (sx, sy) = self.cam.uv_to_viewport(m.u, m.v, vp_w, vp_h);
-            if sx < -12.0 || sy < -12.0 || sx > vp_w + 12.0 || sy > vp_h + 12.0 {
-                return None;
-            }
-            Some((i, sx, sy))
-        });
-        let next = hit_test(pts, vx, vy, 11.0);
+        }
         if next != self.hovered_marker || prev_row != self.hovered_row {
             self.hovered_marker = next;
+            if let Some(mi) = next {
+                // Start fetching hovered pin's screenshot immediately (don't wait for WM_PAINT).
+                let shot = &self.data.markers[mi].screenshot;
+                if !shot.is_empty() {
+                    let _ = self.screenshots.get_or_request(shot);
+                }
+            }
             self.invalidate();
         }
     }

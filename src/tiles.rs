@@ -15,8 +15,11 @@ const TILE_HOST: &str = "map-tiles.b-cdn.net";
 const SCREENSHOT_HOST: &str = "fbritoferreira.github.io";
 /// Keep at most 64 decoded 256x256 BGRA tiles (~16 MB max) in RAM so memory stays tiny.
 const MAX_MEM_TILES: usize = 64;
-const MAX_MEM_SHOTS: usize = 16;
+const MAX_MEM_SHOTS: usize = 32;
 const WORKER_THREADS: usize = 4;
+const SHOT_WORKERS: usize = 4;
+/// Tooltip previews render <= 360px wide; downscaling on decode keeps 32 shots under ~8 MB RAM.
+const MAX_SHOT_PREVIEW_W: u32 = 360;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TileKey {
@@ -246,12 +249,16 @@ impl ScreenshotCache {
             }),
             Condvar::new(),
         ));
-        let st = Arc::clone(&state);
-        std::thread::spawn(move || shot_worker(st, client, cache_dir, hwnd, wm_ready));
+        for _ in 0..SHOT_WORKERS {
+            let st = Arc::clone(&state);
+            let cl = Arc::clone(&client);
+            let cd = cache_dir.clone();
+            std::thread::spawn(move || shot_worker(st, cl, cd, hwnd, wm_ready));
+        }
         Self { state }
     }
 
-    /// Returns cached decoded screenshot if ready, or enqueues background fetch/decode.
+    /// Returns cached decoded screenshot if ready, or enqueues high-priority front-of-queue fetch.
     pub fn get_or_request(&self, rel_path: &str) -> Option<Arc<DecodedTile>> {
         if rel_path.is_empty() {
             return None;
@@ -266,18 +273,50 @@ impl ScreenshotCache {
             }
             return Some(img);
         }
-        if !st.in_flight.contains(rel_path) && !st.failed.contains(rel_path) {
-            let key = rel_path.to_string();
-            st.in_flight.insert(key.clone());
-            st.queue.push_front(key);
-            if st.queue.len() > 8 {
-                if let Some(dropped) = st.queue.pop_back() {
-                    st.in_flight.remove(&dropped);
+        if st.failed.contains(rel_path) {
+            return None;
+        }
+        if st.in_flight.contains(rel_path) {
+            // If already queued as a low-priority prefetch, bump it to the front.
+            if let Some(pos) = st.queue.iter().position(|k| k == rel_path) {
+                if pos > 0 {
+                    if let Some(k) = st.queue.remove(pos) {
+                        st.queue.push_front(k);
+                    }
                 }
             }
-            cvar.notify_one();
+            return None;
         }
+        let key = rel_path.to_string();
+        st.in_flight.insert(key.clone());
+        st.queue.push_front(key);
+        if st.queue.len() > 16 {
+            if let Some(dropped) = st.queue.pop_back() {
+                st.in_flight.remove(&dropped);
+            }
+        }
+        cvar.notify_one();
         None
+    }
+
+    /// Low-priority background prefetch for pins near the cursor (pushed to back of queue).
+    pub fn prefetch(&self, rel_path: &str) {
+        if rel_path.is_empty() {
+            return;
+        }
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        if st.cache.contains_key(rel_path)
+            || st.in_flight.contains(rel_path)
+            || st.failed.contains(rel_path)
+            || st.queue.len() >= 12
+        {
+            return;
+        }
+        let key = rel_path.to_string();
+        st.in_flight.insert(key.clone());
+        st.queue.push_back(key);
+        cvar.notify_one();
     }
 
     pub fn is_failed(&self, rel_path: &str) -> bool {
@@ -385,16 +424,39 @@ fn decode_webp_bgra(bytes: &[u8]) -> Option<DecodedTile> {
     if raw.len() < count * bpp {
         return None;
     }
-    let mut pixels = Vec::with_capacity(count);
-    for chunk in raw.chunks_exact(bpp).take(count) {
-        let r = chunk[0] as u32;
-        let g = chunk[1] as u32;
-        let b = chunk[2] as u32;
-        pixels.push((r << 16) | (g << 8) | b);
+    if w <= MAX_SHOT_PREVIEW_W {
+        let mut pixels = Vec::with_capacity(count);
+        for chunk in raw.chunks_exact(bpp).take(count) {
+            let r = chunk[0] as u32;
+            let g = chunk[1] as u32;
+            let b = chunk[2] as u32;
+            pixels.push((r << 16) | (g << 8) | b);
+        }
+        return Some(DecodedTile {
+            width: w,
+            height: h,
+            pixels,
+        });
+    }
+    // Downscale wide screenshots to MAX_SHOT_PREVIEW_W using nearest-neighbor sampling so RAM stays tiny.
+    let dw = MAX_SHOT_PREVIEW_W;
+    let dh = ((h as u64 * dw as u64) / w as u64).max(1) as u32;
+    let mut pixels = Vec::with_capacity((dw as usize) * (dh as usize));
+    for dy in 0..dh {
+        let sy = ((dy as u64 * h as u64) / dh as u64) as usize;
+        let row_off = sy * (w as usize);
+        for dx in 0..dw {
+            let sx = ((dx as u64 * w as u64) / dw as u64) as usize;
+            let idx = (row_off + sx) * bpp;
+            let r = raw[idx] as u32;
+            let g = raw[idx + 1] as u32;
+            let b = raw[idx + 2] as u32;
+            pixels.push((r << 16) | (g << 8) | b);
+        }
     }
     Some(DecodedTile {
-        width: w,
-        height: h,
+        width: dw,
+        height: dh,
         pixels,
     })
 }
