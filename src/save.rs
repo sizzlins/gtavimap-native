@@ -32,7 +32,10 @@ const BRIDGE_HOST: &str = "jeanropke.github.io";
 const BRIDGE_FILES: &[(&str, &str)] = &[
     ("cards", "data/gtavi/native-collectible-cards.json"),
     ("flamingos", "data/gtavi/native-cocaine-flamingos.json"),
+    ("doubloons", "data/gtavi/native-doubloons.json"),
     ("bookswaps", "data/gtavi/native-book-swaps.json"),
+    ("scans", "data/gtavi/native-scanning-collections.json"),
+    ("style_mags", "data/gtavi/native-style-magazines.json"),
 ];
 
 /// CodeSaveBlock section containing UniqueCollectibles (0xbc515b02) and InfiniteCollectibles (0xa474d047).
@@ -67,6 +70,8 @@ pub struct SaveBridge {
 
 #[derive(Deserialize)]
 struct BridgeCat {
+    #[serde(default)]
+    key: String,
     #[serde(default)]
     markers: Vec<BridgeMarker>,
 }
@@ -508,22 +513,14 @@ impl SaveBridge {
                     };
                     match tag {
                         "cards" => {
-                            let shot_str = bm.screenshot.as_ref().and_then(|v| {
-                                v.as_str().or_else(|| {
-                                    v.as_array()
-                                        .and_then(|a| a.iter().find_map(Value::as_str))
-                                })
-                            });
-                            if let Some(shot) = shot_str {
-                                if let Some(pos) = shot.find("native_card_") {
-                                    let hex = &shot[pos + 12..];
-                                    if hex.len() >= 8 {
-                                        if let Ok(h) = u32::from_str_radix(&hex[..8], 16) {
-                                            if let Some(mk) = nearest_marker_key(markers, categories, "card", gx, gy, 45.0) {
-                                                add(h, mk);
-                                            }
-                                        }
-                                    }
+                            if let Some(mk) = nearest_marker_key(markers, categories, "card", gx, gy, 45.0) {
+                                // 1) Exact JOAAT hash from `native_card_<8hex>.webp`
+                                if let Some(h) = extract_prefixed_hex(bm.screenshot.as_ref(), "native_card_") {
+                                    add(h, mk.clone());
+                                }
+                                // 2) Derived JOAAT hashes from `card_<team>_<player>_<color>` key
+                                for h in card_key_candidate_hashes(&c.key, &bm.key) {
+                                    add(h, mk.clone());
                                 }
                             }
                         }
@@ -540,6 +537,17 @@ impl SaveBridge {
                                 }
                             }
                         }
+                        "doubloons" => {
+                            if let Some(hex) = bm.key.strip_prefix("doubloon_") {
+                                if hex.len() == 8 {
+                                    if let Ok(h) = u32::from_str_radix(hex, 16) {
+                                        if let Some(mk) = nearest_marker_key(markers, categories, "doubloon", gx, gy, 45.0) {
+                                            add(h, mk);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         "bookswaps" => {
                             if let Some(num) = bm
                                 .key
@@ -548,6 +556,32 @@ impl SaveBridge {
                             {
                                 if let Some(mk) = nearest_marker_key(markers, categories, "bookswap", gx, gy, 45.0) {
                                     add(joaat(&format!("collectiblelibrarybook{num:03}")), mk);
+                                }
+                            }
+                        }
+                        "scans" => {
+                            if let Some(h) = extract_prefixed_hex(bm.screenshot.as_ref(), "native_scan_") {
+                                let want_kind = if c.key == "native_ahol_street_art" {
+                                    "streetart"
+                                } else {
+                                    "waink"
+                                };
+                                if let Some(mk) = nearest_marker_key(markers, categories, want_kind, gx, gy, 45.0) {
+                                    add(h, mk);
+                                }
+                            }
+                        }
+                        "style_mags" => {
+                            if let Some(mk) = nearest_marker_key(markers, categories, "magazine", gx, gy, 45.0) {
+                                if let Some(h) = extract_prefixed_hex(bm.screenshot.as_ref(), "native_scan_") {
+                                    add(h, mk.clone());
+                                }
+                                if let Some(num) = bm
+                                    .key
+                                    .strip_prefix("style_magazine_jason_")
+                                    .and_then(|s| s.parse::<u32>().ok())
+                                {
+                                    add(joaat(&format!("uniquelookhairstylemale{num:03}")), mk);
                                 }
                             }
                         }
@@ -571,6 +605,71 @@ impl SaveBridge {
         }
         out
     }
+}
+
+fn extract_prefixed_hex(shot: Option<&Value>, prefix: &str) -> Option<u32> {
+    let shot_str = shot.and_then(|v| {
+        v.as_str()
+            .or_else(|| v.as_array().and_then(|a| a.iter().find_map(Value::as_str)))
+    })?;
+    let pos = shot_str.find(prefix)?;
+    let hex = &shot_str[pos + prefix.len()..];
+    if hex.len() >= 8 {
+        u32::from_str_radix(&hex[..8], 16).ok()
+    } else {
+        None
+    }
+}
+
+/// Derive candidate `collectiblecards<team><player><color>` JOAAT hashes from a native card key
+/// like `card_jack_of_hearts_lexi_campbell_gold` (category `native_cards_jack_of_hearts`).
+fn card_key_candidate_hashes(cat_key: &str, marker_key: &str) -> Vec<u32> {
+    let team = match cat_key {
+        "native_cards_jack_of_hearts" => "joh",
+        "native_cards_nine1nine" => "n1n",
+        other => other.strip_prefix("native_cards_").unwrap_or(other),
+    };
+    let rest = marker_key
+        .strip_prefix("card_")
+        .unwrap_or(marker_key)
+        .to_ascii_lowercase();
+    // Strip team prefix if present (e.g. `jack_of_hearts_`, `pounders_`, `ed_comics_`)
+    let without_team = rest
+        .strip_prefix(&format!("{team}_"))
+        .or_else(|| {
+            cat_key
+                .strip_prefix("native_cards_")
+                .and_then(|t| rest.strip_prefix(&format!("{t}_")))
+        })
+        .or_else(|| rest.strip_prefix("ed_comics_"))
+        .or_else(|| rest.strip_prefix("top_hooker_"))
+        .or_else(|| rest.strip_prefix("americas_hero_"))
+        .unwrap_or(&rest);
+
+    let (body, col) = if let Some(b) = without_team.strip_suffix("_deep_red") {
+        (b, "deepred")
+    } else if let Some((b, last)) = without_team.rsplit_once('_') {
+        let c = normalize_card_color(last);
+        if !c.is_empty() || last == "standard" {
+            (b, c)
+        } else {
+            (without_team, "")
+        }
+    } else {
+        (without_team, "")
+    };
+
+    let joined: String = body.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let last = body.rsplit('_').next().unwrap_or("");
+    let first = body.split('_').next().unwrap_or("");
+    let mut out = Vec::new();
+    for subj in [joined.as_str(), last, first] {
+        if subj.is_empty() {
+            continue;
+        }
+        out.push(joaat(&format!("collectiblecards{team}{subj}{col}")));
+    }
+    out
 }
 
 fn normalize_card_color(raw: &str) -> &'static str {
