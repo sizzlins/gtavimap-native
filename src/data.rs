@@ -320,8 +320,132 @@ pub fn load_map_data(
         serde_json::from_slice(&loc_bytes).map_err(|e| format!("locations.json: {e}"))?;
 
     let mut data = build_map_data(&raw_cats.kinds, &raw_locs);
+    clean_card_pins(&mut data);
     snap_to_rpf_coords(&client, cache_dir, &mut data);
     Ok(data)
+}
+
+/// Normalize a card display name for spatial duplicate detection (strips trailing `(Standard)` /
+/// rarity parenthetical so `Victor Maravilla` and `Victor Maravilla (Standard)` match).
+fn normalized_card_base(name: &str) -> String {
+    let s = name.trim().to_ascii_lowercase();
+    if let Some(open) = s.rfind('(') {
+        if s.ends_with(')') {
+            return s[..open].trim().to_string();
+        }
+    }
+    s
+}
+
+/// 1. Re-home RNG yellow-box / toolbox / mailbox pins out of `Collectible cards` (drop if
+///    `Yellow loot boxes` already has a pin within 20 m, otherwise move into `Yellow loot boxes`).
+/// 2. Merge same-card spatial duplicates within 30 m (e.g. legacy crowdsourced pin + RPF import
+///    side by side at the same spot), keeping the richer description/screenshot.
+fn clean_card_pins(data: &mut MapData) {
+    let Some(card_cat) = data.categories.iter().position(|c| c.key == "card") else {
+        return;
+    };
+    let loot_cat = data.categories.iter().position(|c| c.key == "loot");
+    let loot_coords: Vec<(f64, f64)> = loot_cat
+        .map(|lc| {
+            data.categories[lc]
+                .marker_indices
+                .iter()
+                .map(|&i| (data.markers[i].game_x, data.markers[i].game_y))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut drop_indices: HashSet<usize> = HashSet::new();
+    let mut moved_to_loot: Vec<usize> = Vec::new();
+    let mut fixed_cards: Vec<usize> = Vec::new();
+
+    for &mi in &data.categories[card_cat].marker_indices {
+        let m = &data.markers[mi];
+        if m.rng_warning {
+            let near_existing_loot = loot_coords.iter().any(|&(lx, ly)| {
+                let dx = m.game_x - lx;
+                let dy = m.game_y - ly;
+                dx * dx + dy * dy <= 20.0 * 20.0
+            });
+            if near_existing_loot || loot_cat.is_none() {
+                drop_indices.insert(mi);
+            } else {
+                moved_to_loot.push(mi);
+            }
+        } else {
+            fixed_cards.push(mi);
+        }
+    }
+
+    if let Some(lc) = loot_cat {
+        for mi in moved_to_loot {
+            data.markers[mi].cat_idx = lc;
+            data.markers[mi].pays_money = true;
+            data.categories[lc].marker_indices.push(mi);
+        }
+    }
+
+    // Merge same-card spatial duplicates within 30 m (keep the richer entry, copy missing fields).
+    let mut kept_cards: Vec<usize> = Vec::new();
+    for mi in fixed_cards {
+        let base_a = normalized_card_base(&data.markers[mi].name);
+        let (ax, ay) = (data.markers[mi].game_x, data.markers[mi].game_y);
+        let dup_pos = kept_cards.iter().position(|&ki| {
+            let b = &data.markers[ki];
+            let dx = ax - b.game_x;
+            let dy = ay - b.game_y;
+            dx * dx + dy * dy <= 30.0 * 30.0 && normalized_card_base(&b.name) == base_a
+        });
+        if let Some(pos) = dup_pos {
+            let ki = kept_cards[pos];
+            let score = |idx: usize| -> usize {
+                let m = &data.markers[idx];
+                usize::from(!m.screenshot.is_empty()) * 1000 + m.desc.len() + m.name.len()
+            };
+            let (keep, drop) = if score(mi) > score(ki) {
+                kept_cards[pos] = mi;
+                (mi, ki)
+            } else {
+                (ki, mi)
+            };
+            if data.markers[keep].screenshot.is_empty() && !data.markers[drop].screenshot.is_empty()
+            {
+                data.markers[keep].screenshot = data.markers[drop].screenshot.clone();
+            }
+            if data.markers[drop].desc.len() > data.markers[keep].desc.len() {
+                data.markers[keep].desc = data.markers[drop].desc.clone();
+            }
+            drop_indices.insert(drop);
+        } else {
+            kept_cards.push(mi);
+        }
+    }
+
+    data.categories[card_cat].marker_indices = kept_cards;
+
+    if !drop_indices.is_empty() {
+        let mut remap = vec![usize::MAX; data.markers.len()];
+        let mut new_markers = Vec::with_capacity(data.markers.len() - drop_indices.len());
+        for (old_i, m) in std::mem::take(&mut data.markers).into_iter().enumerate() {
+            if !drop_indices.contains(&old_i) {
+                remap[old_i] = new_markers.len();
+                new_markers.push(m);
+            }
+        }
+        data.markers = new_markers;
+        for cat in &mut data.categories {
+            cat.marker_indices.retain_mut(|idx| {
+                let mapped = remap[*idx];
+                if mapped != usize::MAX {
+                    *idx = mapped;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
 }
 
 fn fetch_or_cache_rpf(client: &HttpClient, cache_dir: &Path, filename: &str) -> Option<Vec<u8>> {
@@ -727,5 +851,100 @@ mod tests {
         assert!((markers[0].game_x - (-6349.0)).abs() < 0.01);
         assert!((markers[2].game_x - (-6400.0)).abs() < 0.01);
         assert!((markers[3].game_x - (-6342.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn clean_card_pins_rehomes_rng_boxes_and_merges_spatial_dupes() {
+        let kinds = vec![
+            RawKind {
+                key: "card".into(),
+                name: "Collectible cards".into(),
+                colour: "#ffd166".into(),
+                group: "Collectibles".into(),
+            },
+            RawKind {
+                key: "loot".into(),
+                name: "Yellow loot boxes".into(),
+                colour: "#f4d35e".into(),
+                group: "Collectibles".into(),
+            },
+        ];
+        let locs = vec![
+            // Two spatial duplicates of Victor Maravilla ~12 m apart (one richer)
+            RawLocation {
+                id: "collectible-card-092".into(),
+                kind: "card".into(),
+                x: 345.6,
+                y: 404.8,
+                name: "Los Santos Corkers card: Victor Maravilla".into(),
+                item_type: "Collectible card".into(),
+                description: "Short".into(),
+                area: "".into(),
+                region: "".into(),
+                screenshot: Some("screenshots/a.webp".into()),
+            },
+            RawLocation {
+                id: "card-los-santos-corkers-033".into(),
+                kind: "card".into(),
+                x: 345.3,
+                y: 404.6,
+                name: "Los Santos Corkers card: Victor Maravilla (Standard)".into(),
+                item_type: "Collectible card".into(),
+                description: "Starlet Motel: on the fridge in the shared kitchen.".into(),
+                area: "".into(),
+                region: "".into(),
+                screenshot: None,
+            },
+            // RNG yellow toolbox card with no nearby loot box -> moves to loot category
+            RawLocation {
+                id: "card-rng-solo".into(),
+                kind: "card".into(),
+                x: 400.0,
+                y: 400.0,
+                name: "Backyard Wrestling card: Katie K".into(),
+                item_type: "Collectible card".into(),
+                description: "Inside a yellow box behind the house.".into(),
+                area: "".into(),
+                region: "".into(),
+                screenshot: None,
+            },
+            // RNG yellow toolbox card right on top of an existing loot box -> dropped
+            RawLocation {
+                id: "card-rng-dup".into(),
+                kind: "card".into(),
+                x: 410.0,
+                y: 410.0,
+                name: "Delights card: Daisy".into(),
+                item_type: "Collectible card".into(),
+                description: "In a yellow toolbox.".into(),
+                area: "".into(),
+                region: "".into(),
+                screenshot: None,
+            },
+            RawLocation {
+                id: "yellow-loot-box-001".into(),
+                kind: "loot".into(),
+                x: 410.1,
+                y: 410.0,
+                name: "Yellow Loot Box".into(),
+                item_type: "Yellow loot box".into(),
+                description: "".into(),
+                area: "".into(),
+                region: "".into(),
+                screenshot: None,
+            },
+        ];
+
+        let mut data = build_map_data(&kinds, &locs);
+        clean_card_pins(&mut data);
+
+        let cards = data.categories.iter().find(|c| c.key == "card").unwrap();
+        let loots = data.categories.iter().find(|c| c.key == "loot").unwrap();
+        // Only 1 Victor Maravilla survives under cards, and it kept the screenshot!
+        assert_eq!(cards.marker_indices.len(), 1);
+        let survivor = &data.markers[cards.marker_indices[0]];
+        assert_eq!(survivor.screenshot, "screenshots/a.webp");
+        // Loot boxes: original yellow-loot-box-001 + re-homed card-rng-solo (card-rng-dup dropped).
+        assert_eq!(loots.marker_indices.len(), 2);
     }
 }
