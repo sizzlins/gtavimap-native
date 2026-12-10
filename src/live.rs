@@ -40,19 +40,12 @@ pub struct SaveInfo {
     pub chapter_hint: Option<u8>,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum TransformLoc {
-    Direct(usize),
-    Indirect { ptr_off: usize, mat_off: usize },
-}
-
 pub struct LiveTracker {
     proc_handle: HANDLE,
     pid: u32,
     game_base: usize,
     title_id: String,
     larp_root: Option<PathBuf>,
-    transform_loc: Option<TransformLoc>,
     last_proc_scan: Instant,
     last_save_scan: Instant,
     pub player: Option<LivePlayer>,
@@ -82,7 +75,6 @@ impl LiveTracker {
             game_base: 0,
             title_id: "7952987A".into(),
             larp_root: default_root,
-            transform_loc: None,
             // Allow immediate first poll on startup.
             last_proc_scan: now - Duration::from_secs(10),
             last_save_scan: now - Duration::from_secs(10),
@@ -101,7 +93,6 @@ impl LiveTracker {
         self.proc_handle = ptr::null_mut();
         self.pid = 0;
         self.game_base = 0;
-        self.transform_loc = None;
         self.player = None;
         self.game_running = false;
     }
@@ -203,7 +194,6 @@ impl LiveTracker {
         self.game_base = parsed.mapped_base;
         self.title_id = parsed.title_id;
         self.larp_root = Some(larp_root);
-        self.transform_loc = None;
         self.game_running = true;
         true
     }
@@ -247,50 +237,13 @@ impl LiveTracker {
             return ReadStatus::NotInPlay;
         }
 
-        // Confirmed live on GTA VI build 1.0.2.1: CPed Mat34V sits directly at +0x40
+        // Confirmed live on GTA VI build 1.0.2.1: CPed Mat34V sits directly at +0x40..+0x80
         // (and the next ped in the pool starts at +0x100, so never scan past 0x100).
         if let Some(p) = parse_mat34v(&head[0x40..0x80]) {
             return ReadStatus::Ok(p);
         }
 
-        // Fast path: cached fallback location
-        if let Some(loc) = self.transform_loc {
-            if let Some(p) = self.read_at_loc(&head, loc) {
-                return ReadStatus::Ok(p);
-            }
-            self.transform_loc = None;
-        }
-
-        // Fallback scan within this single CPed (0x40..0x100)
-        if let Some((off, p)) = find_mat34v_in_slice(&head, 0x40) {
-            self.transform_loc = Some(TransformLoc::Direct(off));
-            return ReadStatus::Ok(p);
-        }
-
         ReadStatus::NotInPlay
-    }
-
-    fn read_at_loc(&self, head: &[u8; 0x100], loc: TransformLoc) -> Option<LivePlayer> {
-        match loc {
-            TransformLoc::Direct(off) => {
-                if off + 64 <= head.len() {
-                    parse_mat34v(&head[off..off + 64])
-                } else {
-                    None
-                }
-            }
-            TransformLoc::Indirect { ptr_off, mat_off } => {
-                let sub_ptr = u64::from_le_bytes(head[ptr_off..ptr_off + 8].try_into().ok()?);
-                if !ptr_ok(sub_ptr) {
-                    return None;
-                }
-                let mut mat = [0u8; 64];
-                if !self.read_mem(sub_ptr as usize + mat_off, &mut mat) {
-                    return None;
-                }
-                parse_mat34v(&mat)
-            }
-        }
     }
 }
 
@@ -309,7 +262,10 @@ fn read_f32_le(b: &[u8], off: usize) -> f32 {
     f32::from_le_bytes(b[off..off + 4].try_into().unwrap())
 }
 
-/// Validate a 64-byte RAGE Mat34V (4 Vec4 rows: right, forward, up, position) and extract LivePlayer.
+/// Validate a 64-byte RAGE 9 CPed Mat34V (`right, forward, up, sector-relative pos`).
+/// `+0x30..+0x3B` hold `(local_x, local_y, world_z)`, and `+0x3C..+0x3F` pack two signed
+/// `i16` 32m sector indices `(sector_x, sector_y)`:
+/// `world_x = sector_x * 32.0 + local_x`, `world_y = sector_y * 32.0 + local_y`.
 fn parse_mat34v(b: &[u8]) -> Option<LivePlayer> {
     if b.len() < 64 {
         return None;
@@ -323,9 +279,13 @@ fn parse_mat34v(b: &[u8]) -> Option<LivePlayer> {
     let ux = read_f32_le(b, 32);
     let uy = read_f32_le(b, 36);
     let uz = read_f32_le(b, 40);
-    let px = read_f32_le(b, 48) as f64;
-    let py = read_f32_le(b, 52) as f64;
+    let lx = read_f32_le(b, 48) as f64;
+    let ly = read_f32_le(b, 52) as f64;
     let pz = read_f32_le(b, 56) as f64;
+    let sector_x = i16::from_le_bytes([b[60], b[61]]) as f64;
+    let sector_y = i16::from_le_bytes([b[62], b[63]]) as f64;
+    let px = sector_x * 32.0 + lx;
+    let py = sector_y * 32.0 + ly;
 
     let vals = [rx, ry, rz, fx, fy, fz, ux, uy, uz];
     if !vals.iter().all(|v| v.is_finite()) || !px.is_finite() || !py.is_finite() || !pz.is_finite() {
@@ -371,17 +331,6 @@ fn parse_mat34v(b: &[u8]) -> Option<LivePlayer> {
         u,
         v,
     })
-}
-
-fn find_mat34v_in_slice(buf: &[u8], start: usize) -> Option<(usize, LivePlayer)> {
-    let mut off = start;
-    while off + 64 <= buf.len() {
-        if let Some(p) = parse_mat34v(&buf[off..off + 64]) {
-            return Some((off, p));
-        }
-        off += 16;
-    }
-    None
 }
 
 #[derive(Debug, PartialEq)]
@@ -593,26 +542,31 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
     }
 
     #[test]
-    fn find_mat34v_detects_orthonormal_entity_matrix_and_position() {
-        let mut buf = vec![0u8; 0x100];
-        // Write rotated orthonormal Mat34V at offset 0x60 (facing East: fwd=(1,0,0), right=(0,-1,0), up=(0,0,1))
-        let rows: [[f32; 4]; 4] = [
-            [0.0, -1.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [-1937.0, -5433.0, 3.2, 1.0],
+    fn parse_mat34v_decodes_rage9_32m_sector_packed_position() {
+        // Real live capture from Key Lento / Gambit Bay:
+        // sector_x = -75 (0xFFB5), sector_y = -175 (0xFF51), local = (-7.53, -16.64, 3.50)
+        // => world = (-2407.53, -5616.64, 3.50)
+        let mut buf = [0u8; 64];
+        let rows: [[f32; 4]; 3] = [
+            [-0.45456, 0.88897, 0.05578, 0.0],
+            [-0.88882, -0.45679, 0.03672, 0.0],
+            [0.05813, -0.03288, 0.99777, 0.0],
         ];
         for (r, row) in rows.iter().enumerate() {
             for (c, val) in row.iter().enumerate() {
-                let off = 0x60 + r * 16 + c * 4;
-                buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                buf[r * 16 + c * 4..r * 16 + c * 4 + 4].copy_from_slice(&val.to_le_bytes());
             }
         }
-        let (off, p) = find_mat34v_in_slice(&buf, 0x40).expect("found");
-        assert_eq!(off, 0x60);
-        assert!((p.x - (-1937.0)).abs() < 0.01);
-        assert!((p.y - (-5433.0)).abs() < 0.01);
-        assert!((p.fwd_x - 1.0).abs() < 0.01);
-        assert!(p.fwd_y.abs() < 0.01);
+        buf[48..52].copy_from_slice(&(-7.5288_f32).to_le_bytes());
+        buf[52..56].copy_from_slice(&(-16.637_f32).to_le_bytes());
+        buf[56..60].copy_from_slice(&(3.5014_f32).to_le_bytes());
+        buf[60..62].copy_from_slice(&(-75_i16).to_le_bytes());
+        buf[62..64].copy_from_slice(&(-175_i16).to_le_bytes());
+
+        let p = parse_mat34v(&buf).expect("parsed");
+        assert!((p.x - (-2407.5288)).abs() < 0.01);
+        assert!((p.y - (-5616.637)).abs() < 0.01);
+        assert!((p.z - 3.5014).abs() < 0.01);
+        assert!(p.fwd_x < -0.8);
     }
 }
