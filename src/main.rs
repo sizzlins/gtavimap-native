@@ -125,6 +125,7 @@ struct AppState {
 
     live: LiveTracker,
     follow_player: bool,
+    auto_followed_session: bool,
 }
 
 impl AppState {
@@ -367,6 +368,7 @@ impl AppState {
 
     fn jump_to_marker(&mut self, marker_idx: usize) {
         if let Some(m) = self.data.markers.get(marker_idx) {
+            self.follow_player = false;
             let cat_key = self.data.categories[m.cat_idx].key.clone();
             self.enabled_cats.insert(cat_key);
             self.cam.center_u = m.u;
@@ -1094,15 +1096,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_TIMER => {
             if wparam == IDT_LIVE_POLL {
                 let mut dirty = state.live.poll();
-                if state.follow_player {
-                    if let Some(ref p) = state.live.player {
-                        if (state.cam.center_u - p.u).abs() > 1e-6 || (state.cam.center_v - p.v).abs() > 1e-6 {
-                            state.cam.center_u = p.u;
-                            state.cam.center_v = p.v;
-                            state.cam.clamp();
-                            dirty = true;
+                if let Some(ref p) = state.live.player {
+                    // Auto-enable Follow once per live gameplay session (startup or game launch).
+                    if !state.auto_followed_session {
+                        state.auto_followed_session = true;
+                        state.follow_player = true;
+                        if state.cam.zoom < 13.5 {
+                            state.cam.zoom = 13.5;
                         }
+                        dirty = true;
                     }
+                    if state.follow_player
+                        && ((state.cam.center_u - p.u).abs() > 1e-6
+                            || (state.cam.center_v - p.v).abs() > 1e-6)
+                    {
+                        state.cam.center_u = p.u;
+                        state.cam.center_v = p.v;
+                        state.cam.clamp();
+                        dirty = true;
+                    }
+                } else {
+                    state.auto_followed_session = false;
                 }
                 if dirty {
                     state.invalidate();
@@ -1439,9 +1453,20 @@ fn main() {
         hovered_row: None,
         live: LiveTracker::new(),
         follow_player: false,
+        auto_followed_session: false,
     });
 
     state.live.poll();
+    if let Some(ref p) = state.live.player {
+        state.auto_followed_session = true;
+        state.follow_player = true;
+        state.cam.center_u = p.u;
+        state.cam.center_v = p.v;
+        if state.cam.zoom < 13.5 {
+            state.cam.zoom = 13.5;
+        }
+        state.cam.clamp();
+    }
     state.start_data_load(false);
     let state_ptr = Box::into_raw(state);
     unsafe {
