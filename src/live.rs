@@ -239,7 +239,7 @@ impl LiveTracker {
         if !ptr_ok(player_ptr) {
             return ReadStatus::NotInPlay;
         }
-        let mut head = [0u8; 0x200];
+        let mut head = [0u8; 0x100];
         if !self.read_mem(player_ptr as usize, &mut head) {
             return ReadStatus::NotInPlay;
         }
@@ -247,7 +247,13 @@ impl LiveTracker {
             return ReadStatus::NotInPlay;
         }
 
-        // Fast path: cached transform location
+        // Confirmed live on GTA VI build 1.0.2.1: CPed Mat34V sits directly at +0x40
+        // (and the next ped in the pool starts at +0x100, so never scan past 0x100).
+        if let Some(p) = parse_mat34v(&head[0x40..0x80]) {
+            return ReadStatus::Ok(p);
+        }
+
+        // Fast path: cached fallback location
         if let Some(loc) = self.transform_loc {
             if let Some(p) = self.read_at_loc(&head, loc) {
                 return ReadStatus::Ok(p);
@@ -255,31 +261,16 @@ impl LiveTracker {
             self.transform_loc = None;
         }
 
-        // Auto-discover direct orthonormal Mat34V inside CPed[0x40..0x200]
+        // Fallback scan within this single CPed (0x40..0x100)
         if let Some((off, p)) = find_mat34v_in_slice(&head, 0x40) {
             self.transform_loc = Some(TransformLoc::Direct(off));
             return ReadStatus::Ok(p);
         }
 
-        // Fallback: indirect transform pointer inside CPed[0x08..0x98]
-        let mut sub = [0u8; 0x100];
-        for ptr_off in (0x08..=0x90).step_by(8) {
-            let sub_ptr = u64::from_le_bytes(head[ptr_off..ptr_off + 8].try_into().unwrap());
-            if !ptr_ok(sub_ptr) {
-                continue;
-            }
-            if self.read_mem(sub_ptr as usize, &mut sub) {
-                if let Some((mat_off, p)) = find_mat34v_in_slice(&sub, 0x00) {
-                    self.transform_loc = Some(TransformLoc::Indirect { ptr_off, mat_off });
-                    return ReadStatus::Ok(p);
-                }
-            }
-        }
-
         ReadStatus::NotInPlay
     }
 
-    fn read_at_loc(&self, head: &[u8; 0x200], loc: TransformLoc) -> Option<LivePlayer> {
+    fn read_at_loc(&self, head: &[u8; 0x100], loc: TransformLoc) -> Option<LivePlayer> {
         match loc {
             TransformLoc::Direct(off) => {
                 if off + 64 <= head.len() {
@@ -356,11 +347,11 @@ fn parse_mat34v(b: &[u8]) -> Option<LivePlayer> {
     if dot_rf > 0.08 || dot_fu > 0.08 || dot_ru > 0.08 {
         return None;
     }
-    // World bounds check (Leonida) + exclude zero origin matrices.
+    // World bounds check (Leonida) + exclude uninitialized (0,0,0) matrices.
     if px < WORLD_LEFT || px > WORLD_LEFT + WORLD_SIZE || py > WORLD_TOP || py < WORLD_TOP - WORLD_SIZE {
         return None;
     }
-    if !(-500.0..=5000.0).contains(&pz) || px.hypot(py) < 10.0 {
+    if !(-500.0..=5000.0).contains(&pz) || (px == 0.0 && py == 0.0 && pz == 0.0) {
         return None;
     }
 
