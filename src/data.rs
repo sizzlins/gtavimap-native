@@ -11,6 +11,21 @@ use std::sync::Arc;
 
 const DATA_HOST: &str = "fbritoferreira.github.io";
 const DATA_PREFIX: &str = "/gta6/";
+const RPF_HOST: &str = "gtavimap.com";
+const RPF_SNAP_MAX_M: f64 = 25.0;
+
+const RPF_SNAP_SOURCES: &[(&str, &[&str])] = &[
+    ("scoop", &["native-scoop-containers.json"]),
+    ("doubloon", &["native-doubloons.json"]),
+    ("flamingo", &["native-cocaine-flamingos.json"]),
+    ("watch", &["native-luxury-watches.json"]),
+    ("magazine", &["native-magazine-collections.json", "native-style-magazines.json"]),
+    ("bookswap", &["native-book-swaps.json"]),
+    ("mural", &["native-1010-murals.json"]),
+    ("waink", &["native-scanning-collections.json"]),
+    ("streetart", &["native-scanning-collections.json"]),
+    ("card", &["native-collectible-cards.json"]),
+];
 
 #[derive(Debug, Clone)]
 pub struct Marker {
@@ -304,7 +319,124 @@ pub fn load_map_data(
     let raw_locs: Vec<RawLocation> =
         serde_json::from_slice(&loc_bytes).map_err(|e| format!("locations.json: {e}"))?;
 
-    Ok(build_map_data(&raw_cats.kinds, &raw_locs))
+    let mut data = build_map_data(&raw_cats.kinds, &raw_locs);
+    snap_to_rpf_coords(&client, cache_dir, &mut data);
+    Ok(data)
+}
+
+fn fetch_or_cache_rpf(client: &HttpClient, cache_dir: &Path, filename: &str) -> Option<Vec<u8>> {
+    let local_path = cache_dir.join("data").join("gtavi").join(filename);
+    if let Ok(bytes) = fs::read(&local_path) {
+        if !bytes.is_empty() {
+            return Some(bytes);
+        }
+    }
+    let url_path = format!("/data/gtavi/{filename}");
+    let bytes = client.get_https(RPF_HOST, &url_path).ok()?;
+    if let Some(parent) = local_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&local_path, &bytes);
+    Some(bytes)
+}
+
+fn parse_rpf_points(bytes: &[u8]) -> Vec<(f64, f64)> {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Vec::new();
+    };
+    let mut pts = Vec::new();
+    let mut push_group = |obj: &serde_json::Value| {
+        if let Some(arr) = obj.get("markers").and_then(|m| m.as_array()) {
+            for m in arr {
+                if let (Some(x), Some(y)) = (
+                    m.get("x").and_then(|v| v.as_f64()),
+                    m.get("y").and_then(|v| v.as_f64()),
+                ) {
+                    if x.is_finite() && y.is_finite() {
+                        pts.push((x, y));
+                    }
+                }
+            }
+        }
+    };
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            push_group(item);
+        }
+    } else {
+        push_group(&val);
+    }
+    pts
+}
+
+/// Greedy 1-to-1 closest-pair snapping within `max_dist_m` so neighboring pins never collapse
+/// onto the same RPF coordinate.
+fn snap_category_1to1(
+    markers: &mut [Marker],
+    marker_indices: &[usize],
+    rpf_pts: &[(f64, f64)],
+    max_dist_m: f64,
+    skip_rng: bool,
+) -> usize {
+    if marker_indices.is_empty() || rpf_pts.is_empty() {
+        return 0;
+    }
+    let max_d2 = max_dist_m * max_dist_m;
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for &mi in marker_indices {
+        let m = &markers[mi];
+        if skip_rng && m.rng_warning {
+            continue;
+        }
+        for (ri, &(rx, ry)) in rpf_pts.iter().enumerate() {
+            let dx = m.game_x - rx;
+            let dy = m.game_y - ry;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= max_d2 {
+                pairs.push((d2, mi, ri));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut used_m = HashSet::new();
+    let mut used_r = vec![false; rpf_pts.len()];
+    let mut snapped = 0usize;
+    for (_, mi, ri) in pairs {
+        if used_r[ri] || !used_m.insert(mi) {
+            continue;
+        }
+        used_r[ri] = true;
+        let (rx, ry) = rpf_pts[ri];
+        let (u, v) = game_to_uv(rx, ry);
+        if u.is_finite() && v.is_finite() {
+            markers[mi].game_x = rx;
+            markers[mi].game_y = ry;
+            markers[mi].u = u;
+            markers[mi].v = v;
+            snapped += 1;
+        }
+    }
+    snapped
+}
+
+fn snap_to_rpf_coords(client: &HttpClient, cache_dir: &Path, data: &mut MapData) {
+    let mut file_cache: HashMap<&str, Vec<(f64, f64)>> = HashMap::new();
+    for &(kind, files) in RPF_SNAP_SOURCES {
+        let Some(cat_idx) = data.categories.iter().position(|c| c.key == kind) else {
+            continue;
+        };
+        let mut rpf_pts = Vec::new();
+        for &f in files {
+            let pts = file_cache.entry(f).or_insert_with(|| {
+                fetch_or_cache_rpf(client, cache_dir, f)
+                    .map(|b| parse_rpf_points(&b))
+                    .unwrap_or_default()
+            });
+            rpf_pts.extend_from_slice(pts);
+        }
+        let indices = data.categories[cat_idx].marker_indices.clone();
+        snap_category_1to1(&mut data.markers, &indices, &rpf_pts, RPF_SNAP_MAX_M, kind == "card");
+    }
 }
 
 fn build_map_data(kinds: &[RawKind], locations: &[RawLocation]) -> MapData {
@@ -560,5 +692,40 @@ mod tests {
         // Card inside yellow toolbox is flagged as RNG loot container.
         assert!(data.markers[2].rng_warning);
         assert!(!data.markers[0].rng_warning);
+    }
+
+    #[test]
+    fn snap_category_1to1_snaps_uniquely_and_skips_far_or_rng() {
+        let mk = |key: &str, gx: f64, gy: f64, rng: bool| {
+            let (u, v) = game_to_uv(gx, gy);
+            Marker {
+                key: key.into(),
+                cat_idx: 0,
+                name: key.into(),
+                area: String::new(),
+                desc: String::new(),
+                screenshot: String::new(),
+                rng_warning: rng,
+                pays_money: false,
+                game_x: gx,
+                game_y: gy,
+                u,
+                v,
+            }
+        };
+        let mut markers = vec![
+            mk("scoop-055", -6349.0, 2734.0, false), // 6.7m from RPF (-6342.5, 2731.9)
+            mk("scoop-dup", -6348.0, 2735.0, false), // also near same RPF, should NOT collapse
+            mk("scoop-far", -6400.0, 2734.0, false), // >25m away, stays untouched
+            mk("card-rng", -6342.0, 2732.0, true),   // RNG yellow box, skipped when skip_rng=true
+        ];
+        let rpf = vec![(-6342.5, 2731.9)];
+        let n = snap_category_1to1(&mut markers, &[0, 1, 2, 3], &rpf, 25.0, true);
+        assert_eq!(n, 1);
+        // Closest non-RNG marker (index 1: 6.3m vs index 0: 6.8m) gets the sole RPF point.
+        assert!((markers[1].game_x - (-6342.5)).abs() < 0.01);
+        assert!((markers[0].game_x - (-6349.0)).abs() < 0.01);
+        assert!((markers[2].game_x - (-6400.0)).abs() < 0.01);
+        assert!((markers[3].game_x - (-6342.0)).abs() < 0.01);
     }
 }
