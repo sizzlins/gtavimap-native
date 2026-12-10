@@ -3,12 +3,14 @@
 mod coords;
 mod data;
 mod http;
+mod live;
 mod render;
 mod tiles;
 
 use coords::{hit_test, Camera};
 use data::{load_map_data, MapData, UserProgress};
 use http::HttpClient;
+use live::LiveTracker;
 use render::{rgb_to_colorref, PixelCanvas};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -28,11 +30,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TILE_READY: u32 = WM_APP + 1;
 const WM_DATA_READY: u32 = WM_APP + 2;
+const IDT_LIVE_POLL: usize = 1;
 
 const IDC_SEARCH_EDIT: isize = 101;
-const SIDEBAR_WIDTH: i32 = 304;
+const SIDEBAR_WIDTH: i32 = 336;
 const STATUS_HEIGHT: i32 = 26;
-const LIST_TOP: i32 = 152;
+const LIST_TOP: i32 = 176;
 const ROW_HEIGHT: i32 = 26;
 
 // Dark UI palette (0x00RRGGBB)
@@ -44,6 +47,7 @@ const COL_BORDER: u32 = 0x2E384B;
 const COL_TEXT: u32 = 0xEDF2F7;
 const COL_MUTED: u32 = 0x94A3B8;
 const COL_GREEN: u32 = 0x22C55E;
+const COL_AMBER: u32 = 0xFBBF24;
 const COL_ROW_HOVER: u32 = 0x232C3D;
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -67,6 +71,7 @@ const BTN_HIDE_FOUND: u32 = 4;
 const BTN_DAY_NIGHT: u32 = 5;
 const BTN_REFRESH: u32 = 6;
 const BTN_TOGGLE_SIDEBAR: u32 = 7;
+const BTN_FOLLOW: u32 = 8;
 
 enum ListRow {
     Category(usize),
@@ -116,6 +121,9 @@ struct AppState {
     hovered_marker: Option<usize>,
     selected_marker: Option<usize>,
     hovered_row: Option<usize>,
+
+    live: LiveTracker,
+    follow_player: bool,
 }
 
 impl AppState {
@@ -160,6 +168,33 @@ impl AppState {
         }
     }
 
+    fn follow_btn_rect(&self) -> BtnRect {
+        let (mx, _, _, _) = self.map_rect();
+        BtnRect {
+            id: BTN_FOLLOW,
+            x: mx + 42,
+            y: 8,
+            w: 84,
+            h: 28,
+            label: if self.follow_player { "Following" } else { "Follow (G)" },
+        }
+    }
+
+    fn toggle_follow_player(&mut self) {
+        self.follow_player = !self.follow_player;
+        if self.follow_player {
+            if let Some(ref p) = self.live.player {
+                self.cam.center_u = p.u;
+                self.cam.center_v = p.v;
+                if self.cam.zoom < 13.5 {
+                    self.cam.zoom = 13.5;
+                }
+                self.cam.clamp();
+            }
+        }
+        self.invalidate();
+    }
+
     fn save_progress(&self) {
         let p = UserProgress {
             collected: self.collected.clone(),
@@ -197,13 +232,24 @@ impl AppState {
             }
         } else {
             for (i, c) in self.data.categories.iter().enumerate() {
-                if c.name.to_lowercase().contains(&q) || c.group.to_lowercase().contains(&q) {
+                let money_hit = c.pays_money && (q == "money" || q == "cash" || q == "$");
+                if money_hit
+                    || c.name.to_lowercase().contains(&q)
+                    || c.group.to_lowercase().contains(&q)
+                    || c.reward.to_lowercase().contains(&q)
+                    || c.unlock_note.to_lowercase().contains(&q)
+                {
                     self.list_rows.push(ListRow::Category(i));
                 }
             }
             let mut matched_markers = 0usize;
             for (i, m) in self.data.markers.iter().enumerate() {
-                if m.name.to_lowercase().contains(&q) || m.desc.to_lowercase().contains(&q) {
+                let money_hit = m.pays_money && (q == "money" || q == "cash" || q == "$");
+                if money_hit
+                    || m.name.to_lowercase().contains(&q)
+                    || m.area.to_lowercase().contains(&q)
+                    || m.desc.to_lowercase().contains(&q)
+                {
                     self.list_rows.push(ListRow::Marker(i));
                     matched_markers += 1;
                     if matched_markers >= 120 {
@@ -248,11 +294,16 @@ impl AppState {
             Ok(map_data) => {
                 let total_markers = map_data.markers.len();
                 let total_cats = map_data.categories.len();
+                let valid_keys: HashSet<&str> =
+                    map_data.categories.iter().map(|c| c.key.as_str()).collect();
+                self.enabled_cats.retain(|k| valid_keys.contains(k.as_str()));
                 self.data = map_data;
                 if self.enabled_cats.is_empty() {
                     self.enable_collectibles_only();
                 }
-                self.loading_msg = format!("Loaded {total_markers} markers across {total_cats} categories");
+                self.loading_msg = format!(
+                    "Loaded {total_markers} markers ({total_cats} categories) · Data: Open GTA 6 Map (CC BY 4.0)"
+                );
                 self.rebuild_list_rows();
                 self.invalidate();
             }
@@ -268,6 +319,8 @@ impl AppState {
         self.mouse_y = y;
         let (mx, my, mw, mh) = self.map_rect();
         if x < mx {
+            let prev_marker = self.hovered_marker;
+            let prev_row = self.hovered_row;
             self.hovered_marker = None;
             if y >= LIST_TOP && y < self.win_h - STATUS_HEIGHT {
                 let idx = ((y - LIST_TOP + self.list_scroll) / ROW_HEIGHT) as usize;
@@ -279,8 +332,12 @@ impl AppState {
             } else {
                 self.hovered_row = None;
             }
+            if prev_marker != self.hovered_marker || prev_row != self.hovered_row {
+                self.invalidate();
+            }
             return;
         }
+        let prev_row = self.hovered_row;
         self.hovered_row = None;
         let vx = (x - mx) as f64;
         let vy = (y - my) as f64;
@@ -301,7 +358,7 @@ impl AppState {
             Some((i, sx, sy))
         });
         let next = hit_test(pts, vx, vy, 11.0);
-        if next != self.hovered_marker {
+        if next != self.hovered_marker || prev_row != self.hovered_row {
             self.hovered_marker = next;
             self.invalidate();
         }
@@ -359,12 +416,17 @@ impl AppState {
     }
 
     fn handle_click(&mut self, x: i32, y: i32, right_click: bool) {
-        // Sidebar toggle floating button on map
+        // Sidebar toggle & Follow floating buttons on map
         let tb = self.toggle_btn_rect();
         if !right_click && hit_rect(tb, x, y) {
             self.sidebar_open = !self.sidebar_open;
             self.layout_controls();
             self.invalidate();
+            return;
+        }
+        let fb = self.follow_btn_rect();
+        if !right_click && hit_rect(fb, x, y) {
+            self.toggle_follow_player();
             return;
         }
 
@@ -459,6 +521,9 @@ impl AppState {
                 self.hovered_marker,
                 self.selected_marker,
             );
+            if let Some(ref p) = self.live.player {
+                self.canvas.draw_player(&self.cam, p);
+            }
 
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -499,9 +564,11 @@ impl AppState {
 
             SetBkMode(mem_dc, TRANSPARENT as i32);
 
-            // 2. Sidebar toggle pill on top-left of map
+            // 2. Sidebar toggle & Follow pills on top-left of map
             let tb = self.toggle_btn_rect();
             draw_button(mem_dc, tb, false, self.font_bold);
+            let fb = self.follow_btn_rect();
+            draw_button(mem_dc, fb, self.follow_player, self.font_small);
 
             // 3. Hover tooltip card over map
             if let Some(mi) = self.hovered_marker {
@@ -556,6 +623,32 @@ impl AppState {
         let prog_txt = format!("Collectibles: {found} / {total} ({pct}%)");
         draw_text_line(hdc, &prog_txt, 14, 124, sw - 14, 144, DT_CENTER);
 
+        // Live telemetry + current save strip
+        fill_rect_rgb(hdc, 10, 148, sw - 10, 170, COL_BG);
+        frame_rect_rgb(hdc, 10, 148, sw - 10, 170, COL_BORDER);
+        let (dot_col, live_txt) = if let Some(ref p) = self.live.player {
+            let save_part = self.live.save.as_ref().map(|s| {
+                if let Some(ch) = s.chapter_hint {
+                    format!(" · Ch.{ch} {}", s.mission)
+                } else {
+                    format!(" · {}", s.mission)
+                }
+            }).unwrap_or_default();
+            (COL_GREEN, format!("LIVE ({:.0}, {:.0}){save_part}", p.x, p.y))
+        } else if self.live.game_running {
+            let save_part = self.live.save.as_ref().map(|s| format!(" · {}", s.mission)).unwrap_or_default();
+            (COL_AMBER, format!("Game running (menu){save_part}"))
+        } else if let Some(ref s) = self.live.save {
+            let ch = s.chapter_hint.map(|c| format!("Ch.{c} ")).unwrap_or_default();
+            (COL_MUTED, format!("Save: {ch}{} ({})", s.mission, s.slot))
+        } else {
+            (COL_MUTED, "Live: waiting for larp.exe".into())
+        };
+        fill_rect_rgb(hdc, 16, 155, 24, 163, dot_col);
+        SelectObject(hdc, self.font_small);
+        SetTextColor(hdc, rgb_to_colorref(if self.live.player.is_some() { COL_TEXT } else { COL_MUTED }));
+        draw_text_line(hdc, &live_txt, 30, 148, sw - 14, 170, DT_LEFT | DT_END_ELLIPSIS);
+
         // Clip region for scrollable category/search list
         let rgn = CreateRectRgn(0, LIST_TOP, sw - 1, sh);
         SelectClipRgn(hdc, rgn);
@@ -595,17 +688,37 @@ impl AppState {
                     // Color swatch dot
                     fill_rect_rgb(hdc, 30, ry + 8, 40, ry + 18, c.color_rgb);
 
-                    // Category name
+                    // Category name + optional $ / lock tag before count
+                    let is_ch_locked = c.unlock_note.starts_with("Locked");
+                    let badge_space = if c.pays_money && is_ch_locked {
+                        30
+                    } else if c.pays_money || is_ch_locked {
+                        16
+                    } else {
+                        0
+                    };
+                    let name_right = sw - 66 - badge_space;
                     SelectObject(hdc, if c.collectible { self.font_bold } else { self.font_regular });
                     SetTextColor(hdc, rgb_to_colorref(if enabled { COL_TEXT } else { COL_MUTED }));
-                    draw_text_line(hdc, &c.name, 46, ry, sw - 68, ry + ROW_HEIGHT, DT_LEFT | DT_END_ELLIPSIS);
+                    draw_text_line(hdc, &c.name, 46, ry, name_right, ry + ROW_HEIGHT, DT_LEFT | DT_END_ELLIPSIS);
+
+                    let mut bx_tag = name_right + 2;
+                    SelectObject(hdc, self.font_small);
+                    if c.pays_money {
+                        SetTextColor(hdc, rgb_to_colorref(COL_GREEN));
+                        draw_text_line(hdc, "$", bx_tag, ry, bx_tag + 12, ry + ROW_HEIGHT, DT_CENTER);
+                        bx_tag += 14;
+                    }
+                    if is_ch_locked {
+                        SetTextColor(hdc, rgb_to_colorref(COL_AMBER));
+                        draw_text_line(hdc, "!", bx_tag, ry, bx_tag + 12, ry + ROW_HEIGHT, DT_CENTER);
+                    }
 
                     // Count right-aligned
-                    SelectObject(hdc, self.font_small);
                     let cnt_col = if c_total > 0 && c_found == c_total { COL_GREEN } else { COL_MUTED };
                     SetTextColor(hdc, rgb_to_colorref(cnt_col));
                     let cnt = format!("{c_found}/{c_total}");
-                    draw_text_line(hdc, &cnt, sw - 66, ry, sw - 10, ry + ROW_HEIGHT, DT_RIGHT);
+                    draw_text_line(hdc, &cnt, sw - 64, ry, sw - 10, ry + ROW_HEIGHT, DT_RIGHT);
                 }
                 ListRow::Marker(mi) => {
                     let m = &self.data.markers[mi];
@@ -629,9 +742,69 @@ impl AppState {
         let cat = &self.data.categories[m.cat_idx];
         let found = self.collected.contains(&m.key);
 
-        let card_w = 290;
-        let has_desc = !m.desc.is_empty();
-        let card_h = if has_desc { 98 } else { 68 };
+        let pad = 10;
+        let card_w = 370.min((mw - 16).max(240));
+        let inner_w = (card_w - pad * 2).max(120);
+        let status_w = 62;
+        let title_w = (inner_w - status_w - 6).max(100);
+
+        let dist_part = self.live.player.as_ref().map(|p| {
+            let d = (m.game_x - p.x).hypot(m.game_y - p.y);
+            if d >= 1000.0 {
+                format!(" · {:.1} km away", d / 1000.0)
+            } else {
+                format!(" · {:.0} m away", d)
+            }
+        }).unwrap_or_default();
+        let sub = if m.area.is_empty() {
+            format!("{}  ({:.0}, {:.0}){dist_part}", cat.name, m.game_x, m.game_y)
+        } else {
+            format!("{} · {}  ({:.0}, {:.0}){dist_part}", cat.name, m.area, m.game_x, m.game_y)
+        };
+        let reward_txt: &str = if !cat.reward.is_empty() {
+            cat.reward
+        } else if m.pays_money {
+            "$ Cash / drugs mentioned in description"
+        } else {
+            ""
+        };
+        let unlock_txt = if cat.unlock_note.is_empty() {
+            String::new()
+        } else {
+            format!("Note: {}", cat.unlock_note)
+        };
+
+        SelectObject(hdc, self.font_bold);
+        let title_h = measure_wrapped_height(hdc, &m.name, title_w).max(18);
+        SelectObject(hdc, self.font_small);
+        let sub_h = measure_wrapped_height(hdc, &sub, inner_w).max(16);
+        let reward_h = if reward_txt.is_empty() {
+            0
+        } else {
+            measure_wrapped_height(hdc, reward_txt, inner_w).max(16)
+        };
+        let unlock_h = if unlock_txt.is_empty() {
+            0
+        } else {
+            measure_wrapped_height(hdc, &unlock_txt, inner_w).max(16)
+        };
+        let desc_h = if m.desc.is_empty() {
+            0
+        } else {
+            measure_wrapped_height(hdc, &m.desc, inner_w).max(16)
+        };
+
+        let mut card_h = 8 + title_h + 4 + sub_h + 6;
+        if reward_h > 0 {
+            card_h += reward_h + 4;
+        }
+        if unlock_h > 0 {
+            card_h += unlock_h + 4;
+        }
+        if desc_h > 0 {
+            card_h += desc_h + 6;
+        }
+        card_h += 18 + 8; // click hint + bottom padding
 
         let mut tx = self.mouse_x + 16;
         let mut ty = self.mouse_y + 16;
@@ -645,47 +818,54 @@ impl AppState {
         fill_rect_rgb(hdc, tx, ty, tx + card_w, ty + card_h, 0x111622);
         frame_rect_rgb(hdc, tx, ty, tx + card_w, ty + card_h, if found { COL_GREEN } else { cat.color_rgb });
 
+        let mut y = ty + 8;
         SelectObject(hdc, self.font_bold);
         SetTextColor(hdc, rgb_to_colorref(COL_TEXT));
-        draw_text_line(hdc, &m.name, tx + 10, ty + 6, tx + card_w - 72, ty + 26, DT_LEFT | DT_END_ELLIPSIS);
+        draw_text_wrapped(hdc, &m.name, tx + pad, y, tx + pad + title_w, y + title_h);
 
         SelectObject(hdc, self.font_small);
-        SetTextColor(hdc, rgb_to_colorref(if found { COL_GREEN } else { 0xFBBF24 }));
+        SetTextColor(hdc, rgb_to_colorref(if found { COL_GREEN } else { COL_AMBER }));
         draw_text_line(
             hdc,
             if found { "[FOUND]" } else { "[TODO]" },
-            tx + card_w - 70,
-            ty + 6,
-            tx + card_w - 10,
-            ty + 26,
+            tx + card_w - pad - status_w,
+            y,
+            tx + card_w - pad,
+            y + 18,
             DT_RIGHT,
         );
+        y += title_h + 4;
 
         SetTextColor(hdc, rgb_to_colorref(cat.color_rgb));
-        let sub = format!("{}  ({:.0}, {:.0}, z {:.0})", cat.name, m.game_x, m.game_y, m.game_z);
-        draw_text_line(hdc, &sub, tx + 10, ty + 26, tx + card_w - 10, ty + 44, DT_LEFT | DT_END_ELLIPSIS);
+        draw_text_wrapped(hdc, &sub, tx + pad, y, tx + card_w - pad, y + sub_h);
+        y += sub_h + 6;
 
-        if has_desc {
-            SetTextColor(hdc, rgb_to_colorref(COL_MUTED));
-            let mut rc = RECT {
-                left: tx + 10,
-                top: ty + 46,
-                right: tx + card_w - 10,
-                bottom: ty + 78,
-            };
-            let wtxt = to_wide(&m.desc);
-            DrawTextW(hdc, wtxt.as_ptr(), -1, &mut rc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        if reward_h > 0 {
+            SetTextColor(hdc, rgb_to_colorref(if m.pays_money { COL_GREEN } else { COL_MUTED }));
+            draw_text_wrapped(hdc, reward_txt, tx + pad, y, tx + card_w - pad, y + reward_h);
+            y += reward_h + 4;
         }
 
-        SetTextColor(hdc, rgb_to_colorref(0xCBD5E1));
-        let hint_y = if has_desc { ty + 78 } else { ty + 46 };
+        if unlock_h > 0 {
+            SetTextColor(hdc, rgb_to_colorref(COL_AMBER));
+            draw_text_wrapped(hdc, &unlock_txt, tx + pad, y, tx + card_w - pad, y + unlock_h);
+            y += unlock_h + 4;
+        }
+
+        if desc_h > 0 {
+            SetTextColor(hdc, rgb_to_colorref(0xCBD5E1));
+            draw_text_wrapped(hdc, &m.desc, tx + pad, y, tx + card_w - pad, y + desc_h);
+            y += desc_h + 6;
+        }
+
+        SetTextColor(hdc, rgb_to_colorref(COL_MUTED));
         draw_text_line(
             hdc,
             if found { "Left-click to mark unfound" } else { "Left-click to mark found" },
-            tx + 10,
-            hint_y,
-            tx + card_w - 10,
-            hint_y + 18,
+            tx + pad,
+            y,
+            tx + card_w - pad,
+            y + 18,
             DT_LEFT,
         );
     }
@@ -697,7 +877,27 @@ impl AppState {
 
         SelectObject(hdc, self.font_small);
         SetTextColor(hdc, rgb_to_colorref(COL_TEXT));
-        let left_msg = if let Some(mi) = self.selected_marker {
+        let left_msg = if let Some(ri) = self.hovered_row {
+            match self.list_rows.get(ri) {
+                Some(ListRow::Category(ci)) => {
+                    let c = &self.data.categories[*ci];
+                    let mut parts = vec![c.name.clone()];
+                    if !c.reward.is_empty() {
+                        parts.push(c.reward.to_string());
+                    }
+                    if !c.unlock_note.is_empty() {
+                        parts.push(c.unlock_note.to_string());
+                    }
+                    parts.join("  |  ")
+                }
+                Some(ListRow::Marker(mi)) => {
+                    let m = &self.data.markers[*mi];
+                    let c = &self.data.categories[m.cat_idx];
+                    format!("{} — {} ({:.0}, {:.0})", m.name, c.name, m.game_x, m.game_y)
+                }
+                None => self.loading_msg.clone(),
+            }
+        } else if let Some(mi) = self.selected_marker {
             let m = &self.data.markers[mi];
             let c = &self.data.categories[m.cat_idx];
             let st = if self.collected.contains(&m.key) { "FOUND" } else { "NOT FOUND" };
@@ -705,14 +905,14 @@ impl AppState {
         } else {
             self.loading_msg.clone()
         };
-        draw_text_line(hdc, &left_msg, 10, y0, self.win_w / 2 + 80, self.win_h, DT_LEFT | DT_END_ELLIPSIS);
+        draw_text_line(hdc, &left_msg, 10, y0, self.win_w / 2 + 120, self.win_h, DT_LEFT | DT_END_ELLIPSIS);
 
         SetTextColor(hdc, rgb_to_colorref(COL_MUTED));
         let right_msg = format!(
-            "Zoom {:.1} | Drag: Pan | Wheel: Zoom | Click: Toggle | RClick cat: Solo | Tab: Panel | D: Day/Night | H: Hide Found",
+            "Zoom {:.1} | $ = Cash | ! = Ch.3 Lock | Click: Toggle | RClick cat: Solo | Tab: Panel",
             self.cam.zoom
         );
-        draw_text_line(hdc, &right_msg, self.win_w / 2 - 120, y0, self.win_w - 10, self.win_h, DT_RIGHT | DT_END_ELLIPSIS);
+        draw_text_line(hdc, &right_msg, self.win_w / 2 + 126, y0, self.win_w - 10, self.win_h, DT_RIGHT | DT_END_ELLIPSIS);
     }
 }
 
@@ -746,6 +946,19 @@ unsafe fn draw_text_line(hdc: HDC, s: &str, l: i32, t: i32, r: i32, b: i32, flag
     let mut rc = RECT { left: l, top: t, right: r, bottom: b };
     let w = to_wide(s);
     DrawTextW(hdc, w.as_ptr(), -1, &mut rc, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+}
+
+unsafe fn measure_wrapped_height(hdc: HDC, s: &str, max_w: i32) -> i32 {
+    let mut rc = RECT { left: 0, top: 0, right: max_w.max(1), bottom: 0 };
+    let w = to_wide(s);
+    DrawTextW(hdc, w.as_ptr(), -1, &mut rc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+    rc.bottom - rc.top
+}
+
+unsafe fn draw_text_wrapped(hdc: HDC, s: &str, l: i32, t: i32, r: i32, b: i32) {
+    let mut rc = RECT { left: l, top: t, right: r, bottom: b };
+    let w = to_wide(s);
+    DrawTextW(hdc, w.as_ptr(), -1, &mut rc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
 }
 
 unsafe fn make_font(height: i32, bold: bool) -> HFONT {
@@ -807,6 +1020,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             state.apply_loaded_data();
             0
         }
+        WM_TIMER => {
+            if wparam == IDT_LIVE_POLL {
+                let mut dirty = state.live.poll();
+                if state.follow_player {
+                    if let Some(ref p) = state.live.player {
+                        if (state.cam.center_u - p.u).abs() > 1e-6 || (state.cam.center_v - p.v).abs() > 1e-6 {
+                            state.cam.center_u = p.u;
+                            state.cam.center_v = p.v;
+                            state.cam.clamp();
+                            dirty = true;
+                        }
+                    }
+                }
+                if dirty {
+                    state.invalidate();
+                }
+            }
+            0
+        }
         WM_CTLCOLOREDIT => {
             let hdc = wparam as HDC;
             SetTextColor(hdc, rgb_to_colorref(COL_TEXT));
@@ -831,7 +1063,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let y = hiword_i16(lparam);
             SetFocus(hwnd);
             let tb = state.toggle_btn_rect();
-            if x >= state.sidebar_w() && !hit_rect(tb, x, y) && y < state.win_h - STATUS_HEIGHT {
+            let fb = state.follow_btn_rect();
+            if x >= state.sidebar_w() && !hit_rect(tb, x, y) && !hit_rect(fb, x, y) && y < state.win_h - STATUS_HEIGHT {
                 state.dragging = true;
                 state.drag_moved = false;
                 state.drag_start_x = x;
@@ -872,6 +1105,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let dy = y - state.drag_last_y;
                 if (x - state.drag_start_x).abs() > 4 || (y - state.drag_start_y).abs() > 4 {
                     state.drag_moved = true;
+                    state.follow_player = false;
                 }
                 let wp = state.cam.world_pixels();
                 state.cam.center_u -= dx as f64 / wp;
@@ -961,11 +1195,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     SetFocus(state.search_hwnd);
                     state.invalidate();
                 }
+                0x47 => {
+                    // G -> Toggle Follow Live Player
+                    state.toggle_follow_player();
+                }
                 _ => {}
             }
             0
         }
         WM_CLOSE => {
+            KillTimer(hwnd, IDT_LIVE_POLL);
             state.save_progress();
             state.tiles.shutdown();
             DestroyWindow(hwnd);
@@ -1119,12 +1358,16 @@ fn main() {
         hovered_marker: None,
         selected_marker: None,
         hovered_row: None,
+        live: LiveTracker::new(),
+        follow_player: false,
     });
 
+    state.live.poll();
     state.start_data_load(false);
     let state_ptr = Box::into_raw(state);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        SetTimer(hwnd, IDT_LIVE_POLL, 200, None);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
 

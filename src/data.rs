@@ -1,25 +1,27 @@
-//! Dataset fetcher/cache, i18n resolver, and atomic progress.json persistence.
+//! Open GTA 6 Map (CC BY 4.0) dataset fetcher/cache and atomic progress.json persistence.
+//! Data credit: Open GTA 6 Map — https://github.com/fbritoferreira/gta6
 
 use crate::coords::game_to_uv;
 use crate::http::HttpClient;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::Arc;
 
-const DATA_HOST: &str = "jeanropke.github.io";
-const DATA_PREFIX: &str = "/GTAVIMap/";
+const DATA_HOST: &str = "fbritoferreira.github.io";
+const DATA_PREFIX: &str = "/gta6/";
 
 #[derive(Debug, Clone)]
 pub struct Marker {
     pub key: String,
     pub cat_idx: usize,
     pub name: String,
+    pub area: String,
     pub desc: String,
+    pub pays_money: bool,
     pub game_x: f64,
     pub game_y: f64,
-    pub game_z: f64,
     pub u: f64,
     pub v: f64,
 }
@@ -30,6 +32,9 @@ pub struct Category {
     pub name: String,
     pub group: String,
     pub collectible: bool,
+    pub pays_money: bool,
+    pub reward: &'static str,
+    pub unlock_note: &'static str,
     /// Color as 0x00RRGGBB (for pixel buffer & GDI conversion).
     pub color_rgb: u32,
     pub marker_indices: Vec<usize>,
@@ -87,7 +92,6 @@ impl UserProgress {
         }
         let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, json).map_err(|e| e.to_string())?;
-        // On Windows, fs::rename fails if destination exists; remove/replace safely.
         if path.exists() {
             let _ = fs::remove_file(path);
         }
@@ -95,70 +99,40 @@ impl UserProgress {
     }
 }
 
-// --- Raw JSON schemas from GTAVIMap ---
+// --- Open GTA 6 Map JSON schemas ---
 
 #[derive(Deserialize)]
-struct DatasetsManifest {
-    datasets: Vec<DatasetEntry>,
+struct RawCategories {
+    #[serde(default)]
+    kinds: Vec<RawKind>,
 }
 
 #[derive(Deserialize)]
-struct DatasetEntry {
-    path: String,
-    #[serde(rename = "type", default)]
-    kind: String,
-}
-
-#[derive(Deserialize)]
-struct RawCategory {
+struct RawKind {
     key: String,
+    name: String,
     #[serde(default)]
-    group: Option<String>,
+    colour: String,
     #[serde(default)]
-    collectible: Option<bool>,
-    #[serde(rename = "i18nKey", default)]
-    i18n_key: Option<String>,
-    #[serde(default)]
-    markers: Vec<RawMarker>,
+    group: String,
 }
 
 #[derive(Deserialize)]
-struct RawAnchor {
+struct RawLocation {
+    id: String,
+    kind: String,
     x: f64,
     y: f64,
     #[serde(default)]
-    z: f64,
-}
-
-#[derive(Deserialize)]
-struct RawChecklistItem {
+    name: String,
+    #[serde(rename = "type", default)]
+    item_type: String,
     #[serde(default)]
-    label: Option<String>,
-    #[serde(rename = "labelI18nKey", default)]
-    label_i18n_key: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct RawChecklistGroup {
+    description: String,
     #[serde(default)]
-    items: Vec<RawChecklistItem>,
-}
-
-#[derive(Deserialize)]
-struct RawMarker {
-    key: String,
+    area: String,
     #[serde(default)]
-    x: Option<f64>,
-    #[serde(default)]
-    y: Option<f64>,
-    #[serde(default)]
-    z: Option<f64>,
-    #[serde(rename = "mapAnchor", default)]
-    map_anchor: Option<RawAnchor>,
-    #[serde(rename = "i18nKey", default)]
-    i18n_key: Option<String>,
-    #[serde(default)]
-    checklist: Vec<RawChecklistGroup>,
+    region: String,
 }
 
 fn fetch_or_cache(
@@ -167,7 +141,7 @@ fn fetch_or_cache(
     rel_path: &str,
     force_refresh: bool,
 ) -> Result<Vec<u8>, String> {
-    let local_path = cache_dir.join(rel_path.replace('/', "\\"));
+    let local_path = cache_dir.join("open_gta6").join(rel_path.replace('/', "\\"));
     if !force_refresh {
         if let Ok(bytes) = fs::read(&local_path) {
             if !bytes.is_empty() {
@@ -184,231 +158,260 @@ fn fetch_or_cache(
     Ok(bytes)
 }
 
-fn group_color(group: &str, collectible: bool, key: &str) -> u32 {
-    if collectible {
-        return match group {
-            "stunts" => 0xFF6B35,            // vivid orange
-            "collectible_cards" => 0xF72585, // hot magenta
-            "exploration" => match key {
-                k if k.contains("flamingo") => 0xFF5CA8,
-                k if k.contains("mural") => 0xB5179E,
-                k if k.contains("doubloon") => 0xFFD166,
-                k if k.contains("watch") => 0x06D6A0,
-                k if k.contains("relic") => 0xE9C46A,
-                _ => 0x4CC9F0, // bright cyan
-            },
-            _ => 0xFFD166, // warm gold
-        };
-    }
-    match group {
-        "locations" => 0x72EFDD,
-        "services" => 0x90BE6D,
-        "activities" | "entertainment" => 0xF9C74F,
-        "vehicles" => 0xA8DADC,
-        _ => 0xBDB2FF,
+fn parse_hex_color(hex: &str, fallback: u32) -> u32 {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() == 6 {
+        u32::from_str_radix(s, 16).unwrap_or(fallback)
+    } else {
+        fallback
     }
 }
 
-fn humanize_key(key: &str) -> String {
-    let trimmed = key.trim_start_matches("native_");
-    trimmed
-        .split('_')
-        .filter(|s| !s.is_empty())
-        .map(|w| {
-            let mut ch = w.chars();
-            match ch.next() {
-                Some(first) => format!("{}{}", first.to_uppercase(), ch.as_str()),
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Convert Open GTA 6 Map units `(x, y)` to GTA VI world coordinates `(gx, gy)`.
+/// Per assets.json: `x = (gx + 16384) / 32`, `y = (16384 - gy) / 32`.
+#[inline]
+pub fn open_map_to_game(x: f64, y: f64) -> (f64, f64) {
+    (x * 32.0 - 16384.0, 16384.0 - y * 32.0)
 }
 
-/// Load all GTAVIMap datasets and English labels (using disk cache unless `force_refresh` is true).
+/// Category-level payout and chapter/tool lock hints.
+fn category_meta(kind: &str, group: &str) -> (bool, &'static str, &'static str) {
+    match kind {
+        "flamingo" => (
+            true,
+            "$ Cash — destroy white-beaked flamingo for sellable cocaine (50x unlocks cheat)",
+            "",
+        ),
+        "card" => (
+            true,
+            "$ Cash — sell cards/sets (milestone rewards + trophy)",
+            "",
+        ),
+        "scoop" => (
+            true,
+            "$ Cash / drugs / weapons / loot",
+            "Locked in Ch.1 — needs Cut-Off Tool (Ch.3: Meet the Heders)",
+        ),
+        "kittylab" => (
+            true,
+            "$ Cash (~$2,000-$2,500 per lab destroyed)",
+            "Locked in Ch.1 — unlocks in Ch.3 (Tyrone side-quest)",
+        ),
+        "loot" => (
+            true,
+            "$ Cash / cards / random loot (yellow box or kickable mailbox)",
+            "",
+        ),
+        "package" => (
+            true,
+            "$ Cash / drugs (weed, coke, cash stash)",
+            "",
+        ),
+        "doubloon" | "kenton" | "treasure" | "underwater" => (
+            true,
+            "$ Cash — sell relics/treasures to Capt. Kenton",
+            "Needs scuba/metal detector (unlocks via Kenton dive shop after Ch.1 Key Lento mission)",
+        ),
+        "meteorite" => (
+            true,
+            "$ Cash — sell fragments to Kenton, pawn shops, or Lifeinvader",
+            "",
+        ),
+        "gang" | "bank" | "smash" | "store" | "safe" | "towatm" | "payday" => (
+            true,
+            "$ Cash / loot — crime / robbery / safe payout",
+            "Availability can depend on story progress or tools",
+        ),
+        "watch" => (
+            false,
+            "No cash — wearable watch style + time cheats (10 / 20 found)",
+            "Some watches sit inside safes or unlock with hideouts/story",
+        ),
+        "waink" => (
+            false,
+            "No cash — WAiNK scan progress & outfit unlocks",
+            "Requires WAiNK phone app scan",
+        ),
+        "magazine" => (
+            false,
+            "No cash — readable or WAiNK scan (unlocks styles/tattoos)",
+            "",
+        ),
+        "playlist" => (false, "No cash — unlocks music playlists", ""),
+        "clothing" => (false, "No cash — wearable gear/clothing pickup", ""),
+        "bookswap" | "bottle" => (false, "No cash — exploration / 100% progress", ""),
+        "mural" | "streetart" => (false, "No cash — photo/street-art progress & unlocks", ""),
+        "vehicle" => (
+            false,
+            "No cash — unique/standout vehicle",
+            "Locked luxury cars may require Slim Jim (Ch.2) or Key Cloner (Ch.3)",
+        ),
+        "meditation" => (
+            false,
+            "No cash — focus / 100% progress",
+            "Some spots unlock by chapter (Mount Kalaga unlocks last)",
+        ),
+        "weapon" => (false, "No cash — free weapon pickup", ""),
+        _ => match group {
+            "Crime" => (true, "$ Cash / loot — crime activity", ""),
+            "Activities" => (false, "No cash — activity / 100% progress", ""),
+            _ => (false, "", ""),
+        },
+    }
+}
+
+/// Detect markers whose own description/name explicitly reports cash or sellable drugs.
+fn mentions_cash_or_drugs(name: &str, desc: &str) -> bool {
+    let hay = format!("{} {}", name.to_lowercase(), desc.to_lowercase());
+    hay.contains('$')
+        || hay.contains("cash")
+        || hay.contains("money")
+        || hay.contains("cocaine")
+        || hay.contains("weed")
+        || hay.contains("drugs")
+        || hay.contains("meth")
+        || hay.contains("pills")
+        || hay.contains("acid (drugs)")
+}
+
+/// Load Open GTA 6 Map categories and locations (using disk cache unless `force_refresh` is true).
 pub fn load_map_data(
     client: Arc<HttpClient>,
     cache_dir: &Path,
     force_refresh: bool,
 ) -> Result<MapData, String> {
-    let manifest_bytes = fetch_or_cache(&client, cache_dir, "data/datasets.json", force_refresh)?;
-    let manifest: DatasetsManifest =
-        serde_json::from_slice(&manifest_bytes).map_err(|e| format!("datasets.json: {e}"))?;
+    let cat_bytes = fetch_or_cache(&client, cache_dir, "data/categories.json", force_refresh)?;
+    let raw_cats: RawCategories =
+        serde_json::from_slice(&cat_bytes).map_err(|e| format!("categories.json: {e}"))?;
 
-    let en_bytes = fetch_or_cache(&client, cache_dir, "locales/en.json", force_refresh)?;
-    let i18n: HashMap<String, String> =
-        serde_json::from_slice(&en_bytes).unwrap_or_default();
+    let loc_bytes = fetch_or_cache(&client, cache_dir, "data/locations.json", force_refresh)?;
+    let raw_locs: Vec<RawLocation> =
+        serde_json::from_slice(&loc_bytes).map_err(|e| format!("locations.json: {e}"))?;
 
-    // Fetch all dataset JSON files in parallel (up to 6 worker threads).
-    let entries: Vec<(usize, String, String)> = manifest
-        .datasets
-        .into_iter()
-        .enumerate()
-        .map(|(i, d)| (i, d.path, d.kind))
-        .collect();
-    let queue = Arc::new(Mutex::new(entries));
-    let results: Arc<Mutex<Vec<(usize, String, Vec<RawCategory>)>>> =
-        Arc::new(Mutex::new(Vec::new()));
-    let cache_dir_buf: PathBuf = cache_dir.to_path_buf();
-
-    let worker_count = 6;
-    let mut handles = Vec::with_capacity(worker_count);
-    for _ in 0..worker_count {
-        let q = Arc::clone(&queue);
-        let res = Arc::clone(&results);
-        let cli = Arc::clone(&client);
-        let cdir = cache_dir_buf.clone();
-        handles.push(std::thread::spawn(move || loop {
-            let item = {
-                let mut guard = q.lock().unwrap();
-                guard.pop()
-            };
-            let Some((idx, path, kind)) = item else { break };
-            if let Ok(bytes) = fetch_or_cache(&cli, &cdir, &path, force_refresh) {
-                if let Ok(cats) = serde_json::from_slice::<Vec<RawCategory>>(&bytes) {
-                    res.lock().unwrap().push((idx, kind, cats));
-                }
-            }
-        }));
-    }
-    for h in handles {
-        let _ = h.join();
-    }
-
-    let mut fetched = results.lock().unwrap();
-    fetched.sort_by_key(|(idx, _, _)| *idx);
-
-    Ok(build_map_data(&fetched, &i18n))
+    Ok(build_map_data(&raw_cats.kinds, &raw_locs))
 }
 
-fn build_map_data(
-    fetched: &[(usize, String, Vec<RawCategory>)],
-    i18n: &HashMap<String, String>,
-) -> MapData {
+fn build_map_data(kinds: &[RawKind], locations: &[RawLocation]) -> MapData {
     let mut data = MapData::default();
     let mut cat_map: HashMap<String, usize> = HashMap::new();
-    let mut seen_markers: HashSet<String> = HashSet::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
 
-    for (_, kind, raw_cats) in fetched {
-        for raw_cat in raw_cats {
-            if raw_cat.markers.is_empty() {
-                continue;
-            }
-            let collectible = raw_cat.collectible.unwrap_or(false)
-                && kind != "native_locations";
-            let group = raw_cat
-                .group
-                .clone()
-                .unwrap_or_else(|| "other".to_string());
-            let i18n_key = raw_cat.i18n_key.as_deref().unwrap_or(&raw_cat.key);
-            let cat_name = i18n
-                .get(&format!("base.{i18n_key}.name"))
-                .filter(|s| !s.trim().is_empty())
-                .cloned()
-                .unwrap_or_else(|| humanize_key(&raw_cat.key));
-            let cat_desc = i18n
-                .get(&format!("base.{i18n_key}.desc"))
-                .cloned()
-                .unwrap_or_default();
-
-            let cat_idx = if let Some(&existing) = cat_map.get(&raw_cat.key) {
-                if collectible {
-                    data.categories[existing].collectible = true;
-                }
-                existing
-            } else {
-                let idx = data.categories.len();
-                let color_rgb = group_color(&group, collectible, &raw_cat.key);
-                data.categories.push(Category {
-                    key: raw_cat.key.clone(),
-                    name: cat_name.clone(),
-                    group,
-                    collectible,
-                    color_rgb,
-                    marker_indices: Vec::new(),
-                });
-                cat_map.insert(raw_cat.key.clone(), idx);
-                idx
-            };
-
-            for m in &raw_cat.markers {
-                if !seen_markers.insert(m.key.clone()) {
-                    continue;
-                }
-                let (gx, gy, gz) = if let Some(ref a) = m.map_anchor {
-                    (a.x, a.y, a.z)
-                } else if let (Some(x), Some(y)) = (m.x, m.y) {
-                    (x, y, m.z.unwrap_or(0.0))
-                } else {
-                    continue;
-                };
-                let (u, v) = game_to_uv(gx, gy);
-                if !u.is_finite() || !v.is_finite() {
-                    continue;
-                }
-
-                let m_i18n = m.i18n_key.as_deref().unwrap_or(&m.key);
-                let num_in_cat = data.categories[cat_idx].marker_indices.len() + 1;
-                let name = i18n
-                    .get(&format!("base.{m_i18n}.name"))
-                    .or_else(|| i18n.get(&format!("base.{m_i18n}.menu_name")))
-                    .filter(|s| !s.trim().is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| format!("{} #{}", data.categories[cat_idx].name, num_in_cat));
-
-                let mut desc_parts: Vec<String> = Vec::new();
-                if let Some(d) = i18n
-                    .get(&format!("base.{m_i18n}.desc"))
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    desc_parts.push(d.clone());
-                }
-                for cg in &m.checklist {
-                    for item in &cg.items {
-                        let txt = item
-                            .label_i18n_key
-                            .as_deref()
-                            .and_then(|k| i18n.get(k))
-                            .or(item.label.as_ref());
-                        if let Some(t) = txt {
-                            if !t.trim().is_empty() {
-                                desc_parts.push(format!("Challenge: {t}"));
-                            }
-                        }
-                    }
-                }
-                if desc_parts.is_empty() && !cat_desc.is_empty() {
-                    desc_parts.push(cat_desc.clone());
-                }
-
-                let marker_idx = data.markers.len();
-                data.markers.push(Marker {
-                    key: m.key.clone(),
-                    cat_idx,
-                    name,
-                    desc: desc_parts.join(" | "),
-                    game_x: gx,
-                    game_y: gy,
-                    game_z: gz,
-                    u,
-                    v,
-                });
-                data.categories[cat_idx].marker_indices.push(marker_idx);
-            }
-        }
+    for k in kinds {
+        let collectible = k.group == "Collectibles";
+        let (pays_money, reward, unlock_note) = category_meta(&k.key, &k.group);
+        let color_rgb = parse_hex_color(&k.colour, 0x4CC9F0);
+        let idx = data.categories.len();
+        data.categories.push(Category {
+            key: k.key.clone(),
+            name: k.name.clone(),
+            group: k.group.clone(),
+            collectible,
+            pays_money,
+            reward,
+            unlock_note,
+            color_rgb,
+            marker_indices: Vec::new(),
+        });
+        cat_map.insert(k.key.clone(), idx);
     }
 
-    // Sort categories: collectibles first, then alphabetically by display name.
-    let mut order: Vec<usize> = (0..data.categories.len()).collect();
+    for loc in locations {
+        if !seen_ids.insert(loc.id.clone()) {
+            continue;
+        }
+        let (gx, gy) = open_map_to_game(loc.x, loc.y);
+        let (u, v) = game_to_uv(gx, gy);
+        if !u.is_finite() || !v.is_finite() {
+            continue;
+        }
+
+        let cat_idx = if let Some(&idx) = cat_map.get(&loc.kind) {
+            idx
+        } else {
+            let idx = data.categories.len();
+            let (pays_money, reward, unlock_note) = category_meta(&loc.kind, "Other");
+            data.categories.push(Category {
+                key: loc.kind.clone(),
+                name: loc.kind.clone(),
+                group: "Other".into(),
+                collectible: false,
+                pays_money,
+                reward,
+                unlock_note,
+                color_rgb: 0xBDB2FF,
+                marker_indices: Vec::new(),
+            });
+            cat_map.insert(loc.kind.clone(), idx);
+            idx
+        };
+
+        let num_in_cat = data.categories[cat_idx].marker_indices.len() + 1;
+        let name = if !loc.name.trim().is_empty() {
+            loc.name.trim().to_string()
+        } else if !loc.item_type.trim().is_empty() {
+            format!("{} #{num_in_cat}", loc.item_type.trim())
+        } else {
+            format!("{} #{num_in_cat}", data.categories[cat_idx].name)
+        };
+
+        let area = if !loc.area.trim().is_empty() {
+            loc.area.trim().to_string()
+        } else if !loc.region.trim().is_empty() {
+            loc.region.trim().to_string()
+        } else {
+            String::new()
+        };
+
+        let mut desc_parts: Vec<String> = Vec::new();
+        let t = loc.item_type.trim();
+        if !t.is_empty() && !name.to_lowercase().contains(&t.to_lowercase()) {
+            desc_parts.push(t.to_string());
+        }
+        let d = loc.description.trim();
+        if !d.is_empty() {
+            desc_parts.push(d.to_string());
+        }
+        let desc = desc_parts.join("\n");
+        let pays_money = data.categories[cat_idx].pays_money || mentions_cash_or_drugs(&name, &desc);
+
+        let marker_idx = data.markers.len();
+        data.markers.push(Marker {
+            key: loc.id.clone(),
+            cat_idx,
+            name,
+            area,
+            desc,
+            pays_money,
+            game_x: gx,
+            game_y: gy,
+            u,
+            v,
+        });
+        data.categories[cat_idx].marker_indices.push(marker_idx);
+    }
+
+    // Drop empty categories, then sort: Collectibles -> Crime -> Activities -> Places -> Other, alphabetically.
+    let group_rank = |g: &str| -> u8 {
+        match g {
+            "Collectibles" => 0,
+            "Crime" => 1,
+            "Activities" => 2,
+            "Places" => 3,
+            _ => 4,
+        }
+    };
+    let mut order: Vec<usize> = (0..data.categories.len())
+        .filter(|&i| !data.categories[i].marker_indices.is_empty())
+        .collect();
     order.sort_by(|&a, &b| {
         let ca = &data.categories[a];
         let cb = &data.categories[b];
-        cb.collectible
-            .cmp(&ca.collectible)
+        group_rank(&ca.group)
+            .cmp(&group_rank(&cb.group))
             .then_with(|| ca.name.to_lowercase().cmp(&cb.name.to_lowercase()))
     });
 
-    let mut inv = vec![0usize; order.len()];
+    let mut inv = vec![0usize; data.categories.len()];
     for (new_idx, &old_idx) in order.iter().enumerate() {
         inv[old_idx] = new_idx;
     }
@@ -434,41 +437,77 @@ mod tests {
         let dir = std::env::temp_dir().join("gtavimap_test_progress");
         let path = dir.join("progress.json");
         let mut p = UserProgress::default();
-        p.collected.insert("doubloon_7bdb3000".into());
-        p.collected.insert("flamingo_001".into());
+        p.collected.insert("hidden-package-001".into());
+        p.collected.insert("flamingo-001".into());
         p.hide_collected = true;
         p.night_mode = true;
         p.save(&path).expect("save");
 
         let loaded = UserProgress::load(&path);
         assert_eq!(loaded.collected.len(), 2);
-        assert!(loaded.collected.contains("doubloon_7bdb3000"));
+        assert!(loaded.collected.contains("hidden-package-001"));
         assert!(loaded.hide_collected);
         assert!(loaded.night_mode);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn build_map_data_resolves_i18n_and_fallback_names() {
-        let raw_json = r#"[{
-            "key": "native_doubloons",
-            "group": "exploration",
-            "collectible": true,
-            "markers": [
-                {"key": "doubloon_a", "x": -116.7, "y": 6790.1, "z": -92.4},
-                {"key": "doubloon_b", "x": -117.5, "y": 6781.1, "z": -88.0}
-            ]
-        }]"#;
-        let cats: Vec<RawCategory> = serde_json::from_str(raw_json).unwrap();
-        let mut i18n = HashMap::new();
-        i18n.insert("base.native_doubloons.name".into(), "Doubloons".into());
-        i18n.insert("base.doubloon_a.name".into(), "Sunken Gold".into());
+    fn open_map_coords_convert_to_exact_game_world() {
+        let (gx, gy) = open_map_to_game(451.5, 682.0);
+        assert!((gx - (-1936.0)).abs() < 0.01);
+        assert!((gy - (-5440.0)).abs() < 0.01);
+    }
 
-        let data = build_map_data(&[(0, "native_points".into(), cats)], &i18n);
-        assert_eq!(data.categories.len(), 1);
-        assert_eq!(data.categories[0].name, "Doubloons");
-        assert!(data.categories[0].collectible);
-        assert_eq!(data.markers[0].name, "Sunken Gold");
-        assert_eq!(data.markers[1].name, "Doubloons #2");
+    #[test]
+    fn build_map_data_parses_open_gta6_categories_rewards_and_cash_mentions() {
+        let kinds = vec![
+            RawKind {
+                key: "scoop".into(),
+                name: "SCOOP containers".into(),
+                colour: "#fb8500".into(),
+                group: "Collectibles".into(),
+            },
+            RawKind {
+                key: "event".into(),
+                name: "Random events".into(),
+                colour: "#ff006e".into(),
+                group: "Activities".into(),
+            },
+        ];
+        let locs = vec![
+            RawLocation {
+                id: "scoop-054".into(),
+                kind: "scoop".into(),
+                x: 451.4,
+                y: 684.5,
+                name: "SCOOP Container (acid)".into(),
+                item_type: "SCOOP container".into(),
+                description: "Acid (drugs) inside.".into(),
+                area: "Key Lento".into(),
+                region: "keys".into(),
+            },
+            RawLocation {
+                id: "event-024".into(),
+                kind: "event".into(),
+                x: 451.5,
+                y: 682.0,
+                name: "VR Gamer (house)".into(),
+                item_type: "Random event".into(),
+                description: "Safe beside the bed with $1,100 in it.".into(),
+                area: "Key Lento".into(),
+                region: "keys".into(),
+            },
+        ];
+
+        let data = build_map_data(&kinds, &locs);
+        assert_eq!(data.categories.len(), 2);
+        assert_eq!(data.categories[0].key, "scoop");
+        assert_eq!(data.categories[0].color_rgb, 0x00FB_8500);
+        assert!(data.categories[0].pays_money);
+        assert!(data.categories[0].unlock_note.contains("Cut-Off Tool"));
+        // Event category itself is not cash, but this specific event mentions $1,100 -> marker gets $ pin!
+        assert!(!data.categories[1].pays_money);
+        assert!(data.markers[1].pays_money);
+        assert_eq!(data.markers[1].area, "Key Lento");
     }
 }

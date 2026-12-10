@@ -3,6 +3,7 @@
 
 use crate::coords::{local_to_tile, Camera, BASE_ZOOM, TILE_SIZE};
 use crate::data::MapData;
+use crate::live::LivePlayer;
 use crate::tiles::{DecodedTile, TileKey, TileManager};
 use std::collections::HashSet;
 
@@ -241,7 +242,8 @@ impl PixelCanvas {
                 if is_found {
                     self.draw_found_marker(sx.round() as i32, sy.round() as i32, pin_r);
                 } else {
-                    self.draw_pin(sx.round() as i32, sy.round() as i32, pin_r, cat.color_rgb, false);
+                    let r = if m.pays_money { pin_r.max(5) } else { pin_r };
+                    self.draw_pin(sx.round() as i32, sy.round() as i32, r, cat.color_rgb, false, m.pays_money);
                 }
             }
         }
@@ -259,7 +261,7 @@ impl PixelCanvas {
                     if is_found {
                         self.draw_found_marker(cx, cy, 8);
                     } else {
-                        self.draw_pin(cx, cy, 8, cat.color_rgb, true);
+                        self.draw_pin(cx, cy, 8, cat.color_rgb, true, m.pays_money);
                     }
                 }
             }
@@ -287,7 +289,7 @@ impl PixelCanvas {
         self.pixels[idx] = (r << 16) | (g << 8) | b;
     }
 
-    fn draw_pin(&mut self, cx: i32, cy: i32, r: i32, color: u32, bright_ring: bool) {
+    fn draw_pin(&mut self, cx: i32, cy: i32, r: i32, color: u32, bright_ring: bool, pays_money: bool) {
         let outer = r + 2;
         let outer2 = outer * outer;
         let r2 = r * r;
@@ -302,9 +304,35 @@ impl PixelCanvas {
                 }
             }
         }
-        // Subtle specular center dot so overlapping pins remain crisp.
-        self.set_px(cx - 1, cy - 1, 0x00FF_FFFF);
-        self.set_px(cx, cy - 1, 0x00FF_FFFF);
+        if pays_money {
+            // High-contrast 5x7 '$' glyph centered in the pin.
+            let luma = (((color >> 16) & 0xFF) * 299
+                + ((color >> 8) & 0xFF) * 587
+                + (color & 0xFF) * 114)
+                / 1000;
+            let fg = if luma > 145 { 0x000E_131C } else { 0x00FF_FFFF };
+            const DOLLAR: [u8; 7] = [
+                0b00100, // ..#..
+                0b01111, // .####
+                0b10100, // #.#..
+                0b01110, // .###.
+                0b00101, // ..#.#
+                0b11110, // ####.
+                0b00100, // ..#..
+            ];
+            for (row, &bits) in DOLLAR.iter().enumerate() {
+                let dy = row as i32 - 3;
+                for col in 0..5 {
+                    if (bits & (1 << (4 - col))) != 0 {
+                        self.set_px(cx + col - 2, cy + dy, fg);
+                    }
+                }
+            }
+        } else {
+            // Subtle specular center dot so overlapping pins remain crisp.
+            self.set_px(cx - 1, cy - 1, 0x00FF_FFFF);
+            self.set_px(cx, cy - 1, 0x00FF_FFFF);
+        }
     }
 
     fn draw_found_marker(&mut self, cx: i32, cy: i32, r: i32) {
@@ -340,6 +368,79 @@ impl PixelCanvas {
             }
         }
     }
+
+    /// Draw live player position dot + directional facing arrow on top of map markers.
+    pub fn draw_player(&mut self, cam: &Camera, p: &LivePlayer) {
+        let w = self.width as f64;
+        let h = self.height as f64;
+        let (sx, sy) = cam.uv_to_viewport(p.u, p.v, w, h);
+        if sx < -24.0 || sy < -24.0 || sx > w + 24.0 || sy > h + 24.0 {
+            return;
+        }
+        let cx = sx.round() as i32;
+        let cy = sy.round() as i32;
+
+        // Soft translucent radar halo
+        for dy in -15..=15 {
+            for dx in -15..=15 {
+                let d2 = dx * dx + dy * dy;
+                if d2 <= 15 * 15 && d2 > 8 * 8 {
+                    self.blend_px(cx + dx, cy + dy, 0x0038_BDF8, 70);
+                }
+            }
+        }
+
+        // Directional nose triangle (screen Y goes down, game Y goes north)
+        let dir_x = p.fwd_x;
+        let dir_y = -p.fwd_y;
+        let perp_x = -dir_y;
+        let perp_y = dir_x;
+        let tip = (sx + dir_x * 16.0, sy + dir_y * 16.0);
+        let left = (sx + dir_x * 5.0 + perp_x * 6.5, sy + dir_y * 5.0 + perp_y * 6.5);
+        let right = (sx + dir_x * 5.0 - perp_x * 6.5, sy + dir_y * 5.0 - perp_y * 6.5);
+        self.fill_triangle(tip, left, right, 0x00FF_FFFF);
+
+        // Core player dot: dark outline -> white ring -> bright cyan-blue center
+        for dy in -8..=8 {
+            for dx in -8..=8 {
+                let d2 = dx * dx + dy * dy;
+                if d2 <= 25 {
+                    self.set_px(cx + dx, cy + dy, 0x000E_A5E9);
+                } else if d2 <= 49 {
+                    self.set_px(cx + dx, cy + dy, 0x00FF_FFFF);
+                } else if d2 <= 64 {
+                    self.set_px(cx + dx, cy + dy, 0x000B_101A);
+                }
+            }
+        }
+    }
+
+    fn fill_triangle(&mut self, a: (f64, f64), b: (f64, f64), c: (f64, f64), color: u32) {
+        let min_x = a.0.min(b.0).min(c.0).floor() as i32;
+        let max_x = a.0.max(b.0).max(c.0).ceil() as i32;
+        let min_y = a.1.min(b.1).min(c.1).floor() as i32;
+        let max_y = a.1.max(b.1).max(c.1).ceil() as i32;
+        let edge = |p0: (f64, f64), p1: (f64, f64), px: f64, py: f64| -> f64 {
+            (px - p0.0) * (p1.1 - p0.1) - (py - p0.1) * (p1.0 - p0.0)
+        };
+        let area = edge(a, b, c.0, c.1);
+        if area.abs() < 1e-4 {
+            return;
+        }
+        let sign = area.signum();
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let px = x as f64 + 0.5;
+                let py = y as f64 + 0.5;
+                if edge(a, b, px, py) * sign >= 0.0
+                    && edge(b, c, px, py) * sign >= 0.0
+                    && edge(c, a, px, py) * sign >= 0.0
+                {
+                    self.set_px(x, y, color);
+                }
+            }
+        }
+    }
 }
 
 /// Convert 0x00RRGGBB to Win32 COLORREF (0x00BBGGRR).
@@ -349,4 +450,42 @@ pub const fn rgb_to_colorref(rgb: u32) -> u32 {
     let g = (rgb >> 8) & 0xFF;
     let b = rgb & 0xFF;
     (b << 16) | (g << 8) | r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cash_pin_draws_contrasting_dollar_glyph() {
+        let mut c = PixelCanvas::new();
+        c.resize(32, 32);
+        // Light gold cash pin -> dark '$' center pixel
+        c.draw_pin(16, 16, 6, 0x00FF_D166, false, true);
+        assert_eq!(c.pixels[16 * 32 + 16], 0x000E_131C);
+        // Dark magenta cash pin -> white '$' center pixel
+        c.draw_pin(16, 16, 6, 0x00F7_2585, false, true);
+        assert_eq!(c.pixels[16 * 32 + 16], 0x00FF_FFFF);
+        // Non-cash pin keeps pin fill at exact center
+        c.draw_pin(16, 16, 6, 0x0006_D6A0, false, false);
+        assert_eq!(c.pixels[16 * 32 + 16], 0x0006_D6A0);
+    }
+
+    #[test]
+    fn draw_player_renders_cyan_core_at_player_position() {
+        let mut c = PixelCanvas::new();
+        c.resize(64, 64);
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0 };
+        let p = LivePlayer {
+            x: -1937.0,
+            y: -5433.0,
+            z: 3.0,
+            fwd_x: 0.0,
+            fwd_y: 1.0,
+            u: 0.5,
+            v: 0.5,
+        };
+        c.draw_player(&cam, &p);
+        assert_eq!(c.pixels[32 * 64 + 32], 0x000E_A5E9);
+    }
 }
