@@ -2,7 +2,7 @@
 //! so the shader/pipeline cache is never invalidated) and unencrypted ASAV save-header watcher.
 
 use crate::coords::{game_to_uv, WORLD_LEFT, WORLD_SIZE, WORLD_TOP};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -46,6 +46,15 @@ pub struct SaveInfo {
     pub modified: SystemTime,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LivePickup {
+    pub hash: u32,
+    pub meta_30: u32,
+    pub meta_38: u32,
+    pub x: f64,
+    pub y: f64,
+}
+
 pub struct LiveTracker {
     proc_handle: HANDLE,
     pid: u32,
@@ -56,9 +65,11 @@ pub struct LiveTracker {
     last_save_scan: Instant,
     last_collectible_scan: Instant,
     vtable_kind: HashMap<u64, u8>,
+    collectibles_seeded: bool,
     pub player: Option<LivePlayer>,
     pub save: Option<SaveInfo>,
-    pub live_found_hashes: HashSet<u32>,
+    pub live_found_counts: HashMap<u32, u32>,
+    pub pending_pickups: Vec<LivePickup>,
     pub live_found_dirty: bool,
     pub game_running: bool,
 }
@@ -90,9 +101,11 @@ impl LiveTracker {
             last_save_scan: now - Duration::from_secs(10),
             last_collectible_scan: now - Duration::from_secs(10),
             vtable_kind: HashMap::new(),
+            collectibles_seeded: false,
             player: None,
             save: None,
-            live_found_hashes: HashSet::new(),
+            live_found_counts: HashMap::new(),
+            pending_pickups: Vec::new(),
             live_found_dirty: false,
             game_running: false,
         }
@@ -108,8 +121,10 @@ impl LiveTracker {
         self.pid = 0;
         self.game_base = 0;
         self.vtable_kind.clear();
+        self.collectibles_seeded = false;
         self.player = None;
-        self.live_found_hashes.clear();
+        self.live_found_counts.clear();
+        self.pending_pickups.clear();
         self.live_found_dirty = false;
         self.game_running = false;
     }
@@ -142,16 +157,43 @@ impl LiveTracker {
                         }
                         None => true,
                     };
+                    let (px, py) = (p.x, p.y);
                     if moved {
                         self.player = Some(p);
                         changed = true;
                     }
                     if now.duration_since(self.last_collectible_scan) >= Duration::from_millis(1500) {
                         self.last_collectible_scan = now;
-                        if let Some(found) = self.read_live_collectibles() {
-                            if found != self.live_found_hashes {
-                                self.live_found_hashes = found;
-                                self.live_found_dirty = true;
+                        if let Some(snapshot) = self.read_live_collectibles() {
+                            if !self.collectibles_seeded {
+                                self.collectibles_seeded = true;
+                                self.live_found_counts =
+                                    snapshot.into_iter().map(|(k, (c, _))| (k, c)).collect();
+                                if !self.live_found_counts.is_empty() {
+                                    self.live_found_dirty = true;
+                                }
+                            } else {
+                                let mut any_changed = false;
+                                for (&key, &(new_cnt, meta_ptr)) in &snapshot {
+                                    let old_cnt =
+                                        self.live_found_counts.get(&key).copied().unwrap_or(0);
+                                    if new_cnt > old_cnt {
+                                        any_changed = true;
+                                        let (meta_30, meta_38) = self.read_meta_cats(meta_ptr);
+                                        self.pending_pickups.push(LivePickup {
+                                            hash: key,
+                                            meta_30,
+                                            meta_38,
+                                            x: px,
+                                            y: py,
+                                        });
+                                    }
+                                }
+                                if any_changed || snapshot.len() != self.live_found_counts.len() {
+                                    self.live_found_counts =
+                                        snapshot.into_iter().map(|(k, (c, _))| (k, c)).collect();
+                                    self.live_found_dirty = true;
+                                }
                             }
                         }
                     }
@@ -273,8 +315,8 @@ impl LiveTracker {
     }
 
     /// Walk `CCollectableManager`'s live `atMap` hash table in `larp.exe` RAM (read-only).
-    /// Returns the set of JOAAT collectable hashes currently marked found in memory.
-    fn read_live_collectibles(&mut self) -> Option<HashSet<u32>> {
+    /// Returns `hash -> (found_count, metadata_ptr)` for every collectible currently marked found.
+    fn read_live_collectibles(&mut self) -> Option<HashMap<u32, (u32, u64)>> {
         let mgr_ptr = self.read_u64(self.game_base + COLLECTABLE_MGR_RVA)?;
         if !ptr_ok(mgr_ptr) {
             return None;
@@ -293,7 +335,7 @@ impl LiveTracker {
             return None;
         }
 
-        let mut found = HashSet::new();
+        let mut found = HashMap::new();
         let mut node_buf = [0u8; 24];
         let mut obj_buf = [0u8; 0x30];
         for chunk in btable.chunks_exact(8) {
@@ -309,8 +351,10 @@ impl LiveTracker {
                 if ptr_ok(val) && self.read_mem(val as usize, &mut obj_buf) {
                     let vt = u64::from_le_bytes(obj_buf[0..8].try_into().unwrap());
                     let kind = self.classify_collectable_vtable(vt);
-                    if is_collectable_found(kind, &obj_buf) {
-                        found.insert(key);
+                    let cnt = collectable_found_count(kind, &obj_buf);
+                    if cnt > 0 {
+                        let meta_ptr = u64::from_le_bytes(obj_buf[8..16].try_into().unwrap());
+                        found.insert(key, (cnt, meta_ptr));
                     }
                 }
                 node = next;
@@ -318,6 +362,20 @@ impl LiveTracker {
             }
         }
         Some(found)
+    }
+
+    fn read_meta_cats(&self, meta_ptr: u64) -> (u32, u32) {
+        if !ptr_ok(meta_ptr) {
+            return (0, 0);
+        }
+        let mut buf = [0u8; 12];
+        if !self.read_mem((meta_ptr as usize).wrapping_add(0x30), &mut buf) {
+            return (0, 0);
+        }
+        (
+            u32::from_le_bytes(buf[0..4].try_into().unwrap()),
+            u32::from_le_bytes(buf[8..12].try_into().unwrap()),
+        )
     }
 
     fn classify_collectable_vtable(&mut self, vt: u64) -> u8 {
@@ -354,11 +412,26 @@ fn classify_get_num_found_stub(stub: &[u8; 4]) -> u8 {
     }
 }
 
-fn is_collectable_found(kind: u8, obj: &[u8; 0x30]) -> bool {
+fn collectable_found_count(kind: u8, obj: &[u8; 0x30]) -> u32 {
     match kind {
-        1 => (obj[0x20] & 1) != 0,
-        2 => u32::from_le_bytes(obj[0x28..0x2C].try_into().unwrap()) > 0,
-        _ => false,
+        1 => u32::from((obj[0x20] & 1) != 0),
+        2 => u32::from_le_bytes(obj[0x28..0x2C].try_into().unwrap()),
+        _ => 0,
+    }
+}
+
+/// Match GTA VI `CCollectableMetadata` category hashes (`+0x38`, `+0x30`) to Open GTA 6 Map
+/// category keys so live proximity matching never marks a neighboring wrong-category pin.
+pub fn ram_category_matches(meta_38: u32, meta_30: u32, cat_key: &str, cat_collectible: bool) -> bool {
+    match (meta_38, meta_30) {
+        (0x4CB8_F167, _) | (_, 0xF00D_FD81) => cat_key == "magazine",
+        (0x68DF_C7F8, 0x2F6D_591B) => cat_key == "doubloon",
+        (0x68DF_C7F8, _) => matches!(cat_key, "card" | "package" | "loot"),
+        (0x04AF_1D65, _) => cat_key == "flamingo",
+        (0xFFD7_38EE, _) => cat_key == "watch",
+        (_, 0x8C65_C9C9) => cat_key == "bookswap",
+        (0xAA50_CECE, _) => matches!(cat_key, "waink" | "mural" | "streetart" | "magazine"),
+        _ => cat_collectible,
     }
 }
 
@@ -701,13 +774,20 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert_eq!(classify_get_num_found_stub(&[0x31, 0xC0, 0xC3, 0xCC]), 0);
 
         let mut obj = [0u8; 0x30];
-        assert!(!is_collectable_found(1, &obj));
-        assert!(!is_collectable_found(2, &obj));
+        assert_eq!(collectable_found_count(1, &obj), 0);
+        assert_eq!(collectable_found_count(2, &obj), 0);
         obj[0x20] = 0x05;
-        assert!(is_collectable_found(1, &obj));
-        assert!(!is_collectable_found(2, &obj));
-        obj[0x28..0x2C].copy_from_slice(&1u32.to_le_bytes());
-        assert!(is_collectable_found(2, &obj));
-        assert!(!is_collectable_found(0, &obj));
+        assert_eq!(collectable_found_count(1, &obj), 1);
+        assert_eq!(collectable_found_count(2, &obj), 0);
+        obj[0x28..0x2C].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(collectable_found_count(2, &obj), 2);
+        assert_eq!(collectable_found_count(0, &obj), 0);
+
+        // Verified live: RX Men magazine (m30=0xF00DFD81) matches magazine, not nearby card.
+        assert!(ram_category_matches(0, 0xF00D_FD81, "magazine", true));
+        assert!(!ram_category_matches(0, 0xF00D_FD81, "card", true));
+        // Verified live: Marquise card (m38=0x68DFC7F8) matches card/loot, not magazine.
+        assert!(ram_category_matches(0x68DF_C7F8, 0xC8CB_CEF0, "card", true));
+        assert!(!ram_category_matches(0x68DF_C7F8, 0xC8CB_CEF0, "magazine", true));
     }
 }

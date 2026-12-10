@@ -11,7 +11,7 @@ mod tiles;
 use coords::{hit_test, Camera};
 use data::{load_map_data, MapData, UserProgress};
 use http::HttpClient;
-use live::LiveTracker;
+use live::{ram_category_matches, LiveTracker};
 use render::{rgb_to_colorref, PixelCanvas};
 use save::{load_crypto_params, read_save_collectibles, CryptoParams, SaveBridge};
 use std::collections::HashSet;
@@ -429,29 +429,78 @@ impl AppState {
             self.invalidate();
         }
         // Re-check live RAM hashes in case they arrived before SaveBridge finished loading.
-        if !self.live.live_found_hashes.is_empty() {
+        if !self.live.live_found_counts.is_empty() {
             self.live.live_found_dirty = true;
             self.sync_live_collectibles();
         }
     }
 
     fn sync_live_collectibles(&mut self) {
-        if !self.live.live_found_dirty {
+        if !self.live.live_found_dirty && self.live.pending_pickups.is_empty() {
             return;
         }
-        let Some(bridge) = self.save_bridge.lock().unwrap().clone() else {
-            return;
-        };
-        self.live.live_found_dirty = false;
-        let matched = bridge.match_hashes(self.live.live_found_hashes.iter());
+        let bridge = self.save_bridge.lock().unwrap().clone();
         let mut added = 0usize;
-        for key in matched {
-            if self.collected.insert(key) {
-                added += 1;
+        let mut last_name: Option<String> = None;
+        let mut exact_added_hashes: HashSet<u32> = HashSet::new();
+
+        if self.live.live_found_dirty {
+            if let Some(ref b) = bridge {
+                self.live.live_found_dirty = false;
+                for &h in self.live.live_found_counts.keys() {
+                    let mut hit_new = false;
+                    for key in b.match_hashes(std::iter::once(&h)) {
+                        if self.collected.insert(key) {
+                            added += 1;
+                            hit_new = true;
+                        }
+                    }
+                    if hit_new {
+                        exact_added_hashes.insert(h);
+                    }
+                }
             }
         }
+
+        // Category-filtered live proximity fallback for real-time pickups whose JOAAT hash isn't
+        // in SaveBridge (e.g. Readable Magazines, Luxury Watches, Basketball Hoops, RNG yellow-box cards).
+        if !self.data.markers.is_empty() && !self.live.pending_pickups.is_empty() {
+            let pickups = std::mem::take(&mut self.live.pending_pickups);
+            for p in pickups {
+                if exact_added_hashes.contains(&p.hash) {
+                    continue;
+                }
+                let mut best: Option<(usize, f64)> = None;
+                for (i, m) in self.data.markers.iter().enumerate() {
+                    if self.collected.contains(&m.key) {
+                        continue;
+                    }
+                    let cat = &self.data.categories[m.cat_idx];
+                    if !ram_category_matches(p.meta_38, p.meta_30, &cat.key, cat.collectible) {
+                        continue;
+                    }
+                    let dx = m.game_x - p.x;
+                    let dy = m.game_y - p.y;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= 30.0 * 30.0 && best.map_or(true, |(_, bd2)| d2 < bd2) {
+                        best = Some((i, d2));
+                    }
+                }
+                if let Some((mi, _)) = best {
+                    let m = &self.data.markers[mi];
+                    if self.collected.insert(m.key.clone()) {
+                        added += 1;
+                        last_name = Some(m.name.clone());
+                    }
+                }
+            }
+        }
+
         if added > 0 {
-            self.loading_msg = format!("Live synced +{added} found item(s) from game RAM");
+            self.loading_msg = match (added, last_name) {
+                (1, Some(name)) => format!("Live pickup synced: {name}"),
+                _ => format!("Live synced +{added} found item(s) from game RAM"),
+            };
             self.save_progress();
             self.invalidate();
         }
