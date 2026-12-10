@@ -594,9 +594,9 @@ impl SaveBridge {
         bridge
     }
 
-    pub fn match_save(&self, save: &DecodedSaveCollectibles) -> HashSet<String> {
+    pub fn match_hashes<'a>(&self, hashes: impl IntoIterator<Item = &'a u32>) -> HashSet<String> {
         let mut out = HashSet::new();
-        for &h in save.unique_found.iter().chain(save.infinite_found.iter()) {
+        for &h in hashes {
             if let Some(keys) = self.hash_to_keys.get(&h) {
                 for k in keys {
                     out.insert(k.clone());
@@ -604,6 +604,10 @@ impl SaveBridge {
             }
         }
         out
+    }
+
+    pub fn match_save(&self, save: &DecodedSaveCollectibles) -> HashSet<String> {
+        self.match_hashes(save.unique_found.iter().chain(save.infinite_found.iter()))
     }
 }
 

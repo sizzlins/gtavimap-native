@@ -428,6 +428,33 @@ impl AppState {
             self.save_progress();
             self.invalidate();
         }
+        // Re-check live RAM hashes in case they arrived before SaveBridge finished loading.
+        if !self.live.live_found_hashes.is_empty() {
+            self.live.live_found_dirty = true;
+            self.sync_live_collectibles();
+        }
+    }
+
+    fn sync_live_collectibles(&mut self) {
+        if !self.live.live_found_dirty {
+            return;
+        }
+        let Some(bridge) = self.save_bridge.lock().unwrap().clone() else {
+            return;
+        };
+        self.live.live_found_dirty = false;
+        let matched = bridge.match_hashes(self.live.live_found_hashes.iter());
+        let mut added = 0usize;
+        for key in matched {
+            if self.collected.insert(key) {
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.loading_msg = format!("Live synced +{added} found item(s) from game RAM");
+            self.save_progress();
+            self.invalidate();
+        }
     }
 
     fn update_hover(&mut self, x: i32, y: i32) {
@@ -1248,6 +1275,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_TIMER => {
             if wparam == IDT_LIVE_POLL {
                 let mut dirty = state.live.poll();
+                state.sync_live_collectibles();
                 state.maybe_start_save_sync();
                 if let Some((pu, pv)) = state.live.player.as_ref().map(|p| (p.u, p.v)) {
                     if state.show_follow_tip {

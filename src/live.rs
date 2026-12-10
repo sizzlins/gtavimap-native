@@ -2,6 +2,7 @@
 //! so the shader/pipeline cache is never invalidated) and unencrypted ASAV save-header watcher.
 
 use crate::coords::{game_to_uv, WORLD_LEFT, WORLD_SIZE, WORLD_TOP};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -18,6 +19,8 @@ use windows_sys::Win32::System::Threading::{
 /// GTA VI Xbox Series build 1.0.2.1 BLAKE3 prefix & LOCAL_PLAYER RVA (matches LarpCity vehicle.rs).
 const BUILD_1_0_2_1_PREFIX: &str = "b99f876b74d4a77f";
 const LOCAL_PLAYER_RVA: usize = 0x0ab5_6e38;
+/// CCollectableManager* singleton RVA for build 1.0.2.1 (from COLLECTABLE::_COLLECTABLE_GET_NUM_FOUND).
+const COLLECTABLE_MGR_RVA: usize = 0x09dc_62b8;
 const ENTITY_TYPE_PED: u8 = 3;
 const SAVE_TITLE_SUBDIR: &str = r"saves\0009000000000001\00000000-0000-0000-0000-00007952987a";
 
@@ -51,8 +54,12 @@ pub struct LiveTracker {
     larp_root: Option<PathBuf>,
     last_proc_scan: Instant,
     last_save_scan: Instant,
+    last_collectible_scan: Instant,
+    vtable_kind: HashMap<u64, u8>,
     pub player: Option<LivePlayer>,
     pub save: Option<SaveInfo>,
+    pub live_found_hashes: HashSet<u32>,
+    pub live_found_dirty: bool,
     pub game_running: bool,
 }
 
@@ -81,8 +88,12 @@ impl LiveTracker {
             // Allow immediate first poll on startup.
             last_proc_scan: now - Duration::from_secs(10),
             last_save_scan: now - Duration::from_secs(10),
+            last_collectible_scan: now - Duration::from_secs(10),
+            vtable_kind: HashMap::new(),
             player: None,
             save: None,
+            live_found_hashes: HashSet::new(),
+            live_found_dirty: false,
             game_running: false,
         }
     }
@@ -96,7 +107,10 @@ impl LiveTracker {
         self.proc_handle = ptr::null_mut();
         self.pid = 0;
         self.game_base = 0;
+        self.vtable_kind.clear();
         self.player = None;
+        self.live_found_hashes.clear();
+        self.live_found_dirty = false;
         self.game_running = false;
     }
 
@@ -131,6 +145,15 @@ impl LiveTracker {
                     if moved {
                         self.player = Some(p);
                         changed = true;
+                    }
+                    if now.duration_since(self.last_collectible_scan) >= Duration::from_millis(1500) {
+                        self.last_collectible_scan = now;
+                        if let Some(found) = self.read_live_collectibles() {
+                            if found != self.live_found_hashes {
+                                self.live_found_hashes = found;
+                                self.live_found_dirty = true;
+                            }
+                        }
                     }
                 }
                 ReadStatus::NotInPlay => {
@@ -247,6 +270,95 @@ impl LiveTracker {
         }
 
         ReadStatus::NotInPlay
+    }
+
+    /// Walk `CCollectableManager`'s live `atMap` hash table in `larp.exe` RAM (read-only).
+    /// Returns the set of JOAAT collectable hashes currently marked found in memory.
+    fn read_live_collectibles(&mut self) -> Option<HashSet<u32>> {
+        let mgr_ptr = self.read_u64(self.game_base + COLLECTABLE_MGR_RVA)?;
+        if !ptr_ok(mgr_ptr) {
+            return None;
+        }
+        let mut mgr_hdr = [0u8; 0x58];
+        if !self.read_mem(mgr_ptr as usize, &mut mgr_hdr) {
+            return None;
+        }
+        let buckets_ptr = u64::from_le_bytes(mgr_hdr[0x48..0x50].try_into().ok()?);
+        let bucket_count = u32::from_le_bytes(mgr_hdr[0x50..0x54].try_into().ok()?) as usize;
+        if !ptr_ok(buckets_ptr) || bucket_count == 0 || bucket_count > 65536 {
+            return None;
+        }
+        let mut btable = vec![0u8; bucket_count * 8];
+        if !self.read_mem(buckets_ptr as usize, &mut btable) {
+            return None;
+        }
+
+        let mut found = HashSet::new();
+        let mut node_buf = [0u8; 24];
+        let mut obj_buf = [0u8; 0x30];
+        for chunk in btable.chunks_exact(8) {
+            let mut node = u64::from_le_bytes(chunk.try_into().unwrap());
+            let mut guard = 0u32;
+            while ptr_ok(node) && guard < 64 {
+                if !self.read_mem(node as usize, &mut node_buf) {
+                    break;
+                }
+                let key = u32::from_le_bytes(node_buf[0..4].try_into().unwrap());
+                let val = u64::from_le_bytes(node_buf[8..16].try_into().unwrap());
+                let next = u64::from_le_bytes(node_buf[16..24].try_into().unwrap());
+                if ptr_ok(val) && self.read_mem(val as usize, &mut obj_buf) {
+                    let vt = u64::from_le_bytes(obj_buf[0..8].try_into().unwrap());
+                    let kind = self.classify_collectable_vtable(vt);
+                    if is_collectable_found(kind, &obj_buf) {
+                        found.insert(key);
+                    }
+                }
+                node = next;
+                guard += 1;
+            }
+        }
+        Some(found)
+    }
+
+    fn classify_collectable_vtable(&mut self, vt: u64) -> u8 {
+        if let Some(&k) = self.vtable_kind.get(&vt) {
+            return k;
+        }
+        let kind = if ptr_ok(vt) {
+            self.read_u64((vt as usize).wrapping_add(0x20))
+                .filter(|&fn_ptr| ptr_ok(fn_ptr))
+                .and_then(|fn_ptr| {
+                    let mut stub = [0u8; 4];
+                    self.read_mem(fn_ptr as usize, &mut stub)
+                        .then(|| classify_get_num_found_stub(&stub))
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.vtable_kind.insert(vt, kind);
+        kind
+    }
+}
+
+/// Inspect the first 4 bytes of `CCollectable::GetNumFound` (`vtable + 0x20`):
+/// - `0F B6 41 20`: `movzx eax, byte ptr [rcx+0x20]; and eax, 1; ret` (Unique collectables)
+/// - `8B 41 28 ..`: `mov eax, [rcx+0x28]; ret` (Infinite/counted collectables)
+fn classify_get_num_found_stub(stub: &[u8; 4]) -> u8 {
+    if stub == &[0x0F, 0xB6, 0x41, 0x20] {
+        1
+    } else if stub[0] == 0x8B && stub[1] == 0x41 && stub[2] == 0x28 {
+        2
+    } else {
+        0
+    }
+}
+
+fn is_collectable_found(kind: u8, obj: &[u8; 0x30]) -> bool {
+    match kind {
+        1 => (obj[0x20] & 1) != 0,
+        2 => u32::from_le_bytes(obj[0x28..0x2C].try_into().unwrap()) > 0,
+        _ => false,
     }
 }
 
@@ -580,5 +692,22 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert!((p.y - (-5616.637)).abs() < 0.01);
         assert!((p.z - 3.5014).abs() < 0.01);
         assert!(p.fwd_x < -0.8);
+    }
+
+    #[test]
+    fn classify_collectable_vtable_stubs_and_flags() {
+        assert_eq!(classify_get_num_found_stub(&[0x0F, 0xB6, 0x41, 0x20]), 1);
+        assert_eq!(classify_get_num_found_stub(&[0x8B, 0x41, 0x28, 0xC3]), 2);
+        assert_eq!(classify_get_num_found_stub(&[0x31, 0xC0, 0xC3, 0xCC]), 0);
+
+        let mut obj = [0u8; 0x30];
+        assert!(!is_collectable_found(1, &obj));
+        assert!(!is_collectable_found(2, &obj));
+        obj[0x20] = 0x05;
+        assert!(is_collectable_found(1, &obj));
+        assert!(!is_collectable_found(2, &obj));
+        obj[0x28..0x2C].copy_from_slice(&1u32.to_le_bytes());
+        assert!(is_collectable_found(2, &obj));
+        assert!(!is_collectable_found(0, &obj));
     }
 }
