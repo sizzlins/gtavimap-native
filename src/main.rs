@@ -126,6 +126,8 @@ struct AppState {
     live: LiveTracker,
     follow_player: bool,
     auto_followed_session: bool,
+    show_follow_tip: bool,
+    seen_follow_tip: bool,
 }
 
 impl AppState {
@@ -206,8 +208,18 @@ impl AppState {
             center_u: Some(self.cam.center_u),
             center_v: Some(self.cam.center_v),
             zoom: Some(self.cam.zoom),
+            seen_follow_tip: self.seen_follow_tip,
         };
         let _ = p.save(&self.progress_path);
+    }
+
+    fn dismiss_follow_tip(&mut self) {
+        if self.show_follow_tip {
+            self.show_follow_tip = false;
+            self.seen_follow_tip = true;
+            self.save_progress();
+            self.invalidate();
+        }
     }
 
     fn enable_collectibles_only(&mut self) {
@@ -419,6 +431,9 @@ impl AppState {
     }
 
     fn handle_click(&mut self, x: i32, y: i32, right_click: bool) {
+        if self.show_follow_tip {
+            self.dismiss_follow_tip();
+        }
         // Sidebar toggle & Follow floating buttons on map
         let tb = self.toggle_btn_rect();
         if !right_click && hit_rect(tb, x, y) {
@@ -572,6 +587,27 @@ impl AppState {
             draw_button(mem_dc, tb, false, self.font_bold);
             let fb = self.follow_btn_rect();
             draw_button(mem_dc, fb, self.follow_player, self.font_small);
+            if self.show_follow_tip {
+                let tx = fb.x;
+                let ty = fb.y + fb.h + 6;
+                let tw = 276.min((mw - 50).max(180));
+                let th = 58;
+                fill_rect_rgb(mem_dc, tx, ty, tx + tw, ty + th, 0x111622);
+                frame_rect_rgb(mem_dc, tx, ty, tx + tw, ty + th, COL_BTN_ACTIVE);
+                SelectObject(mem_dc, self.font_bold);
+                SetTextColor(mem_dc, rgb_to_colorref(COL_TEXT));
+                draw_text_line(mem_dc, "Follow (G) — Live Player Tracking", tx + 10, ty + 6, tx + tw - 10, ty + 22, DT_LEFT);
+                SelectObject(mem_dc, self.font_small);
+                SetTextColor(mem_dc, rgb_to_colorref(COL_MUTED));
+                draw_text_wrapped(
+                    mem_dc,
+                    "Launch GTA via LarpCity to auto-track your live position & arrow. Click to dismiss.",
+                    tx + 10,
+                    ty + 24,
+                    tx + tw - 10,
+                    ty + th - 4,
+                );
+            }
 
             // 3. Hover tooltip card over map
             if let Some(mi) = self.hovered_marker {
@@ -1096,7 +1132,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_TIMER => {
             if wparam == IDT_LIVE_POLL {
                 let mut dirty = state.live.poll();
-                if let Some(ref p) = state.live.player {
+                if let Some((pu, pv)) = state.live.player.as_ref().map(|p| (p.u, p.v)) {
+                    if state.show_follow_tip {
+                        state.dismiss_follow_tip();
+                    }
                     // Auto-enable Follow once per live gameplay session (startup or game launch).
                     if !state.auto_followed_session {
                         state.auto_followed_session = true;
@@ -1107,11 +1146,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         dirty = true;
                     }
                     if state.follow_player
-                        && ((state.cam.center_u - p.u).abs() > 1e-6
-                            || (state.cam.center_v - p.v).abs() > 1e-6)
+                        && ((state.cam.center_u - pu).abs() > 1e-6
+                            || (state.cam.center_v - pv).abs() > 1e-6)
                     {
-                        state.cam.center_u = p.u;
-                        state.cam.center_v = p.v;
+                        state.cam.center_u = pu;
+                        state.cam.center_v = pv;
                         state.cam.clamp();
                         dirty = true;
                     }
@@ -1243,6 +1282,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     state.invalidate();
                 }
                 x if x == VK_ESCAPE => {
+                    state.dismiss_follow_tip();
                     state.selected_marker = None;
                     state.invalidate();
                 }
@@ -1282,6 +1322,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 0x47 => {
                     // G -> Toggle Follow Live Player
+                    state.dismiss_follow_tip();
                     state.toggle_follow_player();
                 }
                 _ => {}
@@ -1290,6 +1331,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_CLOSE => {
             KillTimer(hwnd, IDT_LIVE_POLL);
+            if state.show_follow_tip {
+                state.seen_follow_tip = true;
+            }
             state.save_progress();
             state.tiles.shutdown();
             state.screenshots.shutdown();
@@ -1454,6 +1498,8 @@ fn main() {
         live: LiveTracker::new(),
         follow_player: false,
         auto_followed_session: false,
+        show_follow_tip: false,
+        seen_follow_tip: progress.seen_follow_tip,
     });
 
     state.live.poll();
@@ -1466,6 +1512,8 @@ fn main() {
             state.cam.zoom = 13.5;
         }
         state.cam.clamp();
+    } else if !state.seen_follow_tip {
+        state.show_follow_tip = true;
     }
     state.start_data_load(false);
     let state_ptr = Box::into_raw(state);

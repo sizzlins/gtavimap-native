@@ -62,6 +62,8 @@ pub struct UserProgress {
     pub center_v: Option<f64>,
     #[serde(default)]
     pub zoom: Option<f64>,
+    #[serde(default)]
+    pub seen_follow_tip: bool,
 }
 
 impl Default for UserProgress {
@@ -74,6 +76,7 @@ impl Default for UserProgress {
             center_u: None,
             center_v: None,
             zoom: None,
+            seen_follow_tip: false,
         }
     }
 }
