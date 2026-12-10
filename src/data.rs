@@ -19,6 +19,8 @@ pub struct Marker {
     pub name: String,
     pub area: String,
     pub desc: String,
+    pub screenshot: String,
+    pub rng_warning: bool,
     pub pays_money: bool,
     pub game_x: f64,
     pub game_y: f64,
@@ -133,6 +135,8 @@ struct RawLocation {
     area: String,
     #[serde(default)]
     region: String,
+    #[serde(default)]
+    screenshot: Option<String>,
 }
 
 fn fetch_or_cache(
@@ -260,6 +264,15 @@ fn category_meta(kind: &str, group: &str) -> (bool, &'static str, &'static str) 
     }
 }
 
+/// Detect community card pins inside RNG yellow boxes/mailboxes (card drop not guaranteed).
+fn is_rng_container_desc(desc: &str) -> bool {
+    let d = desc.to_lowercase();
+    d.contains("yellow toolbox")
+        || d.contains("yellow box")
+        || d.contains("yellow loot box")
+        || d.contains("mailbox")
+}
+
 /// Detect markers whose own description/name explicitly reports cash or sellable drugs.
 fn mentions_cash_or_drugs(name: &str, desc: &str) -> bool {
     let hay = format!("{} {}", name.to_lowercase(), desc.to_lowercase());
@@ -372,6 +385,14 @@ fn build_map_data(kinds: &[RawKind], locations: &[RawLocation]) -> MapData {
             desc_parts.push(d.to_string());
         }
         let desc = desc_parts.join("\n");
+        let screenshot = loc
+            .screenshot
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string();
+        let rng_warning = loc.kind == "card" && is_rng_container_desc(&desc);
         let pays_money = data.categories[cat_idx].pays_money || mentions_cash_or_drugs(&name, &desc);
 
         let marker_idx = data.markers.len();
@@ -381,6 +402,8 @@ fn build_map_data(kinds: &[RawKind], locations: &[RawLocation]) -> MapData {
             name,
             area,
             desc,
+            screenshot,
+            rng_warning,
             pays_money,
             game_x: gx,
             game_y: gy,
@@ -462,6 +485,12 @@ mod tests {
     fn build_map_data_parses_open_gta6_categories_rewards_and_cash_mentions() {
         let kinds = vec![
             RawKind {
+                key: "card".into(),
+                name: "Collectible cards".into(),
+                colour: "#ffd166".into(),
+                group: "Collectibles".into(),
+            },
+            RawKind {
                 key: "scoop".into(),
                 name: "SCOOP containers".into(),
                 colour: "#fb8500".into(),
@@ -485,6 +514,7 @@ mod tests {
                 description: "Acid (drugs) inside.".into(),
                 area: "Key Lento".into(),
                 region: "keys".into(),
+                screenshot: Some("screenshots/gta6-scoop-container-054.webp".into()),
             },
             RawLocation {
                 id: "event-024".into(),
@@ -496,18 +526,36 @@ mod tests {
                 description: "Safe beside the bed with $1,100 in it.".into(),
                 area: "Key Lento".into(),
                 region: "keys".into(),
+                screenshot: None,
+            },
+            RawLocation {
+                id: "card-010".into(),
+                kind: "card".into(),
+                x: 436.78,
+                y: 686.87,
+                name: "America's Next Top Hooker card: Chastity".into(),
+                item_type: "Collectible card".into(),
+                description: "In a yellow toolbox on some crates beside the jet ski.".into(),
+                area: "Key Lento".into(),
+                region: "keys".into(),
+                screenshot: Some("screenshots/gta6-card-americas-next-top-hooker-010.webp".into()),
             },
         ];
 
         let data = build_map_data(&kinds, &locs);
-        assert_eq!(data.categories.len(), 2);
-        assert_eq!(data.categories[0].key, "scoop");
-        assert_eq!(data.categories[0].color_rgb, 0x00FB_8500);
-        assert!(data.categories[0].pays_money);
-        assert!(data.categories[0].unlock_note.contains("Cut-Off Tool"));
+        assert_eq!(data.categories.len(), 3);
+        assert_eq!(data.categories[0].key, "card");
+        assert_eq!(data.categories[1].key, "scoop");
+        assert_eq!(data.categories[1].color_rgb, 0x00FB_8500);
+        assert!(data.categories[1].pays_money);
+        assert!(data.categories[1].unlock_note.contains("Cut-Off Tool"));
+        assert_eq!(data.markers[0].screenshot, "screenshots/gta6-scoop-container-054.webp");
         // Event category itself is not cash, but this specific event mentions $1,100 -> marker gets $ pin!
-        assert!(!data.categories[1].pays_money);
+        assert!(!data.categories[2].pays_money);
         assert!(data.markers[1].pays_money);
         assert_eq!(data.markers[1].area, "Key Lento");
+        // Card inside yellow toolbox is flagged as RNG loot container.
+        assert!(data.markers[2].rng_warning);
+        assert!(!data.markers[0].rng_warning);
     }
 }

@@ -12,8 +12,10 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
 const TILE_HOST: &str = "map-tiles.b-cdn.net";
+const SCREENSHOT_HOST: &str = "fbritoferreira.github.io";
 /// Keep at most 64 decoded 256x256 BGRA tiles (~16 MB max) in RAM so memory stays tiny.
 const MAX_MEM_TILES: usize = 64;
+const MAX_MEM_SHOTS: usize = 16;
 const WORKER_THREADS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -207,6 +209,192 @@ fn decode_jpeg_bgra(bytes: &[u8]) -> Option<DecodedTile> {
     Some(DecodedTile {
         width: w as u32,
         height: h as u32,
+        pixels,
+    })
+}
+
+// --- Async WebP marker screenshot cache (pure CPU, 0 MB VRAM) ---
+
+struct ShotState {
+    cache: HashMap<String, (u64, Arc<DecodedTile>)>,
+    lru_clock: u64,
+    in_flight: HashSet<String>,
+    failed: HashSet<String>,
+    queue: VecDeque<String>,
+    shutdown: bool,
+}
+
+pub struct ScreenshotCache {
+    state: Arc<(Mutex<ShotState>, Condvar)>,
+}
+
+impl ScreenshotCache {
+    pub fn new(
+        client: Arc<HttpClient>,
+        cache_dir: PathBuf,
+        hwnd: isize,
+        wm_ready: u32,
+    ) -> Self {
+        let state = Arc::new((
+            Mutex::new(ShotState {
+                cache: HashMap::new(),
+                lru_clock: 0,
+                in_flight: HashSet::new(),
+                failed: HashSet::new(),
+                queue: VecDeque::new(),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let st = Arc::clone(&state);
+        std::thread::spawn(move || shot_worker(st, client, cache_dir, hwnd, wm_ready));
+        Self { state }
+    }
+
+    /// Returns cached decoded screenshot if ready, or enqueues background fetch/decode.
+    pub fn get_or_request(&self, rel_path: &str) -> Option<Arc<DecodedTile>> {
+        if rel_path.is_empty() {
+            return None;
+        }
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        if let Some((_, img)) = st.cache.get(rel_path).cloned() {
+            st.lru_clock += 1;
+            let clk = st.lru_clock;
+            if let Some(entry) = st.cache.get_mut(rel_path) {
+                entry.0 = clk;
+            }
+            return Some(img);
+        }
+        if !st.in_flight.contains(rel_path) && !st.failed.contains(rel_path) {
+            let key = rel_path.to_string();
+            st.in_flight.insert(key.clone());
+            st.queue.push_front(key);
+            if st.queue.len() > 8 {
+                if let Some(dropped) = st.queue.pop_back() {
+                    st.in_flight.remove(&dropped);
+                }
+            }
+            cvar.notify_one();
+        }
+        None
+    }
+
+    pub fn is_failed(&self, rel_path: &str) -> bool {
+        let (lock, _) = &*self.state;
+        lock.lock().unwrap().failed.contains(rel_path)
+    }
+
+    pub fn shutdown(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        st.shutdown = true;
+        cvar.notify_all();
+    }
+}
+
+fn shot_worker(
+    state: Arc<(Mutex<ShotState>, Condvar)>,
+    client: Arc<HttpClient>,
+    cache_dir: PathBuf,
+    hwnd: isize,
+    wm_ready: u32,
+) {
+    let (lock, cvar) = &*state;
+    loop {
+        let rel = {
+            let mut st = lock.lock().unwrap();
+            while st.queue.is_empty() && !st.shutdown {
+                st = cvar.wait(st).unwrap();
+            }
+            if st.shutdown {
+                return;
+            }
+            match st.queue.pop_front() {
+                Some(k) => k,
+                None => continue,
+            }
+        };
+
+        // Sanitize relative path into cache_dir so path traversal cannot escape cache.
+        let safe_name = rel
+            .rsplit('/')
+            .next()
+            .unwrap_or(&rel)
+            .replace(['\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+        let disk_path = cache_dir.join(&safe_name);
+
+        let bytes_res = if let Ok(b) = fs::read(&disk_path) {
+            if !b.is_empty() {
+                Ok(b)
+            } else {
+                Err("empty cached screenshot".into())
+            }
+        } else {
+            let url_path = format!("/gta6/{}", rel.trim_start_matches('/'));
+            let res = client.get_https(SCREENSHOT_HOST, &url_path);
+            if let Ok(ref b) = res {
+                let _ = fs::create_dir_all(&cache_dir);
+                let _ = fs::write(&disk_path, b);
+            }
+            res
+        };
+
+        let decoded = bytes_res.ok().and_then(|b| decode_webp_bgra(&b));
+
+        {
+            let mut st = lock.lock().unwrap();
+            st.in_flight.remove(&rel);
+            if let Some(img) = decoded {
+                st.lru_clock += 1;
+                let clk = st.lru_clock;
+                st.cache.insert(rel, (clk, Arc::new(img)));
+                if st.cache.len() > MAX_MEM_SHOTS {
+                    if let Some(oldest) = st
+                        .cache
+                        .iter()
+                        .min_by_key(|(_, (c, _))| *c)
+                        .map(|(k, _)| k.clone())
+                    {
+                        st.cache.remove(&oldest);
+                    }
+                }
+                drop(st);
+                if hwnd != 0 {
+                    unsafe {
+                        PostMessageW(hwnd as HWND, wm_ready, 0, 0);
+                    }
+                }
+            } else {
+                st.failed.insert(rel);
+            }
+        }
+    }
+}
+
+fn decode_webp_bgra(bytes: &[u8]) -> Option<DecodedTile> {
+    let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let (w, h) = dec.dimensions();
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return None;
+    }
+    let bpp = if dec.has_alpha() { 4usize } else { 3usize };
+    let mut raw = vec![0u8; dec.output_buffer_size()?];
+    dec.read_image(&mut raw).ok()?;
+    let count = (w as usize) * (h as usize);
+    if raw.len() < count * bpp {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity(count);
+    for chunk in raw.chunks_exact(bpp).take(count) {
+        let r = chunk[0] as u32;
+        let g = chunk[1] as u32;
+        let b = chunk[2] as u32;
+        pixels.push((r << 16) | (g << 8) | b);
+    }
+    Some(DecodedTile {
+        width: w,
+        height: h,
         pixels,
     })
 }

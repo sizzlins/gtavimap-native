@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Arc, Mutex};
-use tiles::TileManager;
+use tiles::{ScreenshotCache, TileManager};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -88,6 +88,7 @@ struct AppState {
 
     client: Arc<HttpClient>,
     tiles: TileManager,
+    screenshots: ScreenshotCache,
     data: MapData,
     pending_data: Arc<Mutex<Option<Result<MapData, String>>>>,
     loading_msg: String,
@@ -768,10 +769,35 @@ impl AppState {
         } else {
             ""
         };
-        let unlock_txt = if cat.unlock_note.is_empty() {
+        let mut note_parts: Vec<&str> = Vec::new();
+        if m.rng_warning {
+            note_parts.push("RNG loot container — card drop not guaranteed");
+        }
+        if !cat.unlock_note.is_empty() {
+            note_parts.push(cat.unlock_note);
+        }
+        let unlock_txt = if note_parts.is_empty() {
             String::new()
         } else {
-            format!("Note: {}", cat.unlock_note)
+            format!("Note: {}", note_parts.join(" · "))
+        };
+
+        let shot_img = if !m.screenshot.is_empty() {
+            self.screenshots.get_or_request(&m.screenshot)
+        } else {
+            None
+        };
+        let shot_loading = !m.screenshot.is_empty()
+            && shot_img.is_none()
+            && !self.screenshots.is_failed(&m.screenshot);
+        let shot_h = if let Some(ref img) = shot_img {
+            ((inner_w as f64) * (img.height as f64 / img.width.max(1) as f64))
+                .round()
+                .clamp(80.0, 196.0) as i32
+        } else if shot_loading {
+            18
+        } else {
+            0
         };
 
         SelectObject(hdc, self.font_bold);
@@ -803,6 +829,9 @@ impl AppState {
         }
         if desc_h > 0 {
             card_h += desc_h + 6;
+        }
+        if shot_h > 0 {
+            card_h += shot_h + 6;
         }
         card_h += 18 + 8; // click hint + bottom padding
 
@@ -856,6 +885,48 @@ impl AppState {
             SetTextColor(hdc, rgb_to_colorref(0xCBD5E1));
             draw_text_wrapped(hdc, &m.desc, tx + pad, y, tx + card_w - pad, y + desc_h);
             y += desc_h + 6;
+        }
+
+        if let Some(ref img) = shot_img {
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: img.width as i32,
+                    biHeight: -(img.height as i32), // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [RGBQUAD { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbReserved: 0 }],
+            };
+            let prev_mode = SetStretchBltMode(hdc, HALFTONE as i32);
+            StretchDIBits(
+                hdc,
+                tx + pad,
+                y,
+                inner_w,
+                shot_h,
+                0,
+                0,
+                img.width as i32,
+                img.height as i32,
+                img.pixels.as_ptr().cast(),
+                &bmi,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+            SetStretchBltMode(hdc, prev_mode);
+            frame_rect_rgb(hdc, tx + pad, y, tx + pad + inner_w, y + shot_h, COL_BORDER);
+            y += shot_h + 6;
+        } else if shot_loading {
+            SetTextColor(hdc, rgb_to_colorref(COL_MUTED));
+            draw_text_line(hdc, "Loading screenshot...", tx + pad, y, tx + card_w - pad, y + 18, DT_LEFT);
+            y += 18 + 6;
         }
 
         SetTextColor(hdc, rgb_to_colorref(COL_MUTED));
@@ -1207,6 +1278,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             KillTimer(hwnd, IDT_LIVE_POLL);
             state.save_progress();
             state.tiles.shutdown();
+            state.screenshots.shutdown();
             DestroyWindow(hwnd);
             0
         }
@@ -1317,6 +1389,12 @@ fn main() {
         hwnd as isize,
         WM_TILE_READY,
     );
+    let screenshots = ScreenshotCache::new(
+        Arc::clone(&client),
+        exe_dir.join("cache").join("screenshots"),
+        hwnd as isize,
+        WM_TILE_READY,
+    );
 
     let mut rc = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
     unsafe { GetClientRect(hwnd, &mut rc) };
@@ -1330,6 +1408,7 @@ fn main() {
         edit_bg_brush,
         client,
         tiles,
+        screenshots,
         data: MapData::default(),
         pending_data: Arc::new(Mutex::new(None)),
         loading_msg: "Starting...".into(),
