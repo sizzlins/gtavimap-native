@@ -2,6 +2,8 @@
 
 Ultra-lightweight (~811 KB) native Windows Rust collectible tracker using pure Win32 + GDI CPU rendering (**0 MB Dedicated GPU VRAM**, ~26–40 MB RAM) so you can `Alt+Tab` to it alongside LarpCity without triggering 8 GB VRAM spillover.
 
+![GTAVIMap Native live tracking preview](assets/preview.png)
+
 ## Features
 - Pure CPU/GDI rendering (no Chromium, WebView2, OpenGL, DX12, or Vulkan)
 - Fetches high-zoom Day/Night map tiles and the community-verified [Open GTA 6 Map](https://github.com/fbritoferreira/gta6) dataset (`categories.json` + `locations.json`, cached locally in `cache/`)
