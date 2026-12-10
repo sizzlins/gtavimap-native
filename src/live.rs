@@ -38,6 +38,9 @@ pub struct SaveInfo {
     pub mission: String,
     pub slot: String,
     pub chapter_hint: Option<u8>,
+    pub completion_pct: f32,
+    pub path: PathBuf,
+    pub modified: SystemTime,
 }
 
 pub struct LiveTracker {
@@ -495,12 +498,18 @@ fn read_latest_save(larp_root: &Path, title_id: &str) -> Option<SaveInfo> {
         }
     }
 
-    let (_, slot, hdr_path) = newest?;
+    let (modified, slot, hdr_path) = newest?;
     let mut buf = [0u8; 0x160];
     use std::io::Read;
-    let mut f = fs::File::open(hdr_path).ok()?;
+    let mut f = fs::File::open(&hdr_path).ok()?;
     let n = f.read(&mut buf).ok()?;
     let raw_title = parse_asav_title(&buf[..n])?;
+    let completion_pct = if n >= 0x15C {
+        let v = f32::from_le_bytes([buf[0x158], buf[0x159], buf[0x15A], buf[0x15B]]);
+        if v.is_finite() { v } else { 0.0 }
+    } else {
+        0.0
+    };
     let clean_mission = raw_title
         .trim_start_matches("(Autosave)")
         .trim()
@@ -510,6 +519,9 @@ fn read_latest_save(larp_root: &Path, title_id: &str) -> Option<SaveInfo> {
         mission: clean_mission,
         slot,
         chapter_hint,
+        completion_pct,
+        path: hdr_path,
+        modified,
     })
 }
 

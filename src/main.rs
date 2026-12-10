@@ -5,6 +5,7 @@ mod data;
 mod http;
 mod live;
 mod render;
+mod save;
 mod tiles;
 
 use coords::{hit_test, Camera};
@@ -12,10 +13,12 @@ use data::{load_map_data, MapData, UserProgress};
 use http::HttpClient;
 use live::LiveTracker;
 use render::{rgb_to_colorref, PixelCanvas};
+use save::{load_crypto_params, read_save_collectibles, CryptoParams, SaveBridge};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 use tiles::{ScreenshotCache, TileManager};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -30,6 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TILE_READY: u32 = WM_APP + 1;
 const WM_DATA_READY: u32 = WM_APP + 2;
+const WM_SAVE_SYNC: u32 = WM_APP + 3;
 const IDT_LIVE_POLL: usize = 1;
 
 const IDC_SEARCH_EDIT: isize = 101;
@@ -128,6 +132,12 @@ struct AppState {
     auto_followed_session: bool,
     show_follow_tip: bool,
     seen_follow_tip: bool,
+
+    save_bridge: Arc<Mutex<Option<Arc<SaveBridge>>>>,
+    save_crypto: Arc<Mutex<Option<CryptoParams>>>,
+    pending_save_sync: Arc<Mutex<Option<HashSet<String>>>>,
+    last_synced_save: Option<(PathBuf, SystemTime)>,
+    save_sync_in_flight: bool,
 }
 
 impl AppState {
@@ -319,12 +329,104 @@ impl AppState {
                     "Loaded {total_markers} markers ({total_cats} categories) · Data: Open GTA 6 Map (CC BY 4.0)"
                 );
                 self.rebuild_list_rows();
+                self.start_save_bridge_init();
                 self.invalidate();
             }
             Err(e) => {
                 self.loading_msg = format!("Data load failed: {e}");
                 self.invalidate();
             }
+        }
+    }
+
+    fn start_save_bridge_init(&mut self) {
+        let client = Arc::clone(&self.client);
+        let cache_dir = self.exe_dir.join("cache");
+        let markers = self.data.markers.clone();
+        let categories = self.data.categories.clone();
+        let bridge_slot = Arc::clone(&self.save_bridge);
+        let crypto_slot = Arc::clone(&self.save_crypto);
+        let save_path = self.live.save.as_ref().map(|s| (s.path.clone(), s.modified));
+        let pending_slot = Arc::clone(&self.pending_save_sync);
+        let hwnd_val = self.hwnd as isize;
+        self.save_sync_in_flight = save_path.is_some();
+        if let Some(ref sp) = save_path {
+            self.last_synced_save = Some(sp.clone());
+        }
+        std::thread::spawn(move || {
+            let bridge = Arc::new(SaveBridge::build(&client, &cache_dir, &markers, &categories));
+            *bridge_slot.lock().unwrap() = Some(Arc::clone(&bridge));
+            if let Ok(params) = load_crypto_params(&client, &cache_dir) {
+                *crypto_slot.lock().unwrap() = Some(params.clone());
+                if let Some((path, _)) = save_path {
+                    if let Ok(raw) = std::fs::read(&path) {
+                        if let Ok(dec) = read_save_collectibles(&params, &raw) {
+                            let matched = bridge.match_save(&dec);
+                            *pending_slot.lock().unwrap() = Some(matched);
+                            unsafe {
+                                PostMessageW(hwnd_val as HWND, WM_SAVE_SYNC, 0, 0);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            // Clear in-flight even if no save/crypto available
+            *pending_slot.lock().unwrap() = Some(HashSet::new());
+            unsafe {
+                PostMessageW(hwnd_val as HWND, WM_SAVE_SYNC, 0, 0);
+            }
+        });
+    }
+
+    fn maybe_start_save_sync(&mut self) {
+        if self.save_sync_in_flight {
+            return;
+        }
+        let Some(ref s) = self.live.save else {
+            return;
+        };
+        let stamp = (s.path.clone(), s.modified);
+        if self.last_synced_save.as_ref() == Some(&stamp) {
+            return;
+        }
+        let bridge = self.save_bridge.lock().unwrap().clone();
+        let params = self.save_crypto.lock().unwrap().clone();
+        let (Some(bridge), Some(params)) = (bridge, params) else {
+            return;
+        };
+        self.last_synced_save = Some(stamp.clone());
+        self.save_sync_in_flight = true;
+        let pending_slot = Arc::clone(&self.pending_save_sync);
+        let hwnd_val = self.hwnd as isize;
+        std::thread::spawn(move || {
+            let matched = std::fs::read(&stamp.0)
+                .ok()
+                .and_then(|raw| read_save_collectibles(&params, &raw).ok())
+                .map(|dec| bridge.match_save(&dec))
+                .unwrap_or_default();
+            *pending_slot.lock().unwrap() = Some(matched);
+            unsafe {
+                PostMessageW(hwnd_val as HWND, WM_SAVE_SYNC, 0, 0);
+            }
+        });
+    }
+
+    fn apply_save_sync(&mut self) {
+        self.save_sync_in_flight = false;
+        let Some(matched) = self.pending_save_sync.lock().unwrap().take() else {
+            return;
+        };
+        let mut added = 0usize;
+        for key in matched {
+            if self.collected.insert(key) {
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.loading_msg = format!("Auto-synced +{added} found item(s) from save");
+            self.save_progress();
+            self.invalidate();
         }
     }
 
@@ -667,10 +769,15 @@ impl AppState {
         frame_rect_rgb(hdc, 10, 148, sw - 10, 170, COL_BORDER);
         let (dot_col, live_txt) = if let Some(ref p) = self.live.player {
             let save_part = self.live.save.as_ref().map(|s| {
-                if let Some(ch) = s.chapter_hint {
-                    format!(" · Ch.{ch} {}", s.mission)
+                let pct = if s.completion_pct > 0.0 {
+                    format!(" · {:.1}%", s.completion_pct)
                 } else {
-                    format!(" · {}", s.mission)
+                    String::new()
+                };
+                if let Some(ch) = s.chapter_hint {
+                    format!("{pct} · Ch.{ch} {}", s.mission)
+                } else {
+                    format!("{pct} · {}", s.mission)
                 }
             }).unwrap_or_default();
             (COL_GREEN, format!("LIVE ({:.0}, {:.0}){save_part}", p.x, p.y))
@@ -679,7 +786,12 @@ impl AppState {
             (COL_AMBER, format!("Game running (menu){save_part}"))
         } else if let Some(ref s) = self.live.save {
             let ch = s.chapter_hint.map(|c| format!("Ch.{c} ")).unwrap_or_default();
-            (COL_MUTED, format!("Save: {ch}{} ({})", s.mission, s.slot))
+            let pct = if s.completion_pct > 0.0 {
+                format!(" ({:.1}%)", s.completion_pct)
+            } else {
+                format!(" ({})", s.slot)
+            };
+            (COL_MUTED, format!("Save: {ch}{}{pct}", s.mission))
         } else {
             (COL_MUTED, "Live: waiting for larp.exe".into())
         };
@@ -1129,9 +1241,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             state.apply_loaded_data();
             0
         }
+        WM_SAVE_SYNC => {
+            state.apply_save_sync();
+            0
+        }
         WM_TIMER => {
             if wparam == IDT_LIVE_POLL {
                 let mut dirty = state.live.poll();
+                state.maybe_start_save_sync();
                 if let Some((pu, pv)) = state.live.player.as_ref().map(|p| (p.u, p.v)) {
                     if state.show_follow_tip {
                         state.dismiss_follow_tip();
@@ -1500,6 +1617,11 @@ fn main() {
         auto_followed_session: false,
         show_follow_tip: false,
         seen_follow_tip: progress.seen_follow_tip,
+        save_bridge: Arc::new(Mutex::new(None)),
+        save_crypto: Arc::new(Mutex::new(None)),
+        pending_save_sync: Arc::new(Mutex::new(None)),
+        last_synced_save: None,
+        save_sync_in_flight: false,
     });
 
     state.live.poll();
