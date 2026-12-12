@@ -811,7 +811,7 @@ impl AppState {
                 SetTextColor(mem_dc, rgb_to_colorref(COL_MUTED));
                 draw_text_wrapped(
                     mem_dc,
-                    "Launch GTA via LarpCity to auto-track your live position & arrow. Click to dismiss.",
+                    "Launch GTA via VODKA or LarpCity to auto-track your live position & arrow. Click to dismiss.",
                     tx + 10,
                     ty + 24,
                     tx + tw - 10,
@@ -901,7 +901,7 @@ impl AppState {
             };
             (COL_MUTED, format!("Save: {ch}{}{pct}", s.mission))
         } else {
-            (COL_MUTED, "Live: waiting for larp.exe".into())
+            (COL_MUTED, "Live: waiting for vodka.exe / larp.exe".into())
         };
         fill_rect_rgb(hdc, 16, 155, 24, 163, dot_col);
         SelectObject(hdc, self.font_small);
