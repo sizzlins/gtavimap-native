@@ -12,12 +12,22 @@ use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::Memory::{
+    VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
+    PAGE_READWRITE, PAGE_WRITECOPY,
+};
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 
-/// GTA VI Xbox Series build 1.0.2.1 BLAKE3 prefix & LOCAL_PLAYER RVA (matches LarpCity vehicle.rs).
+/// Supported runner executables (VODKA and upstream LarpCity).
+const TARGET_EXES: &[&str] = &["vodka.exe", "larp.exe"];
+/// GTA VI Xbox Series build 1.0.2.1 BLAKE3 prefix & PE header fingerprints.
 const BUILD_1_0_2_1_PREFIX: &str = "b99f876b74d4a77f";
+const BUILD_1_0_2_1_COFF_TIMESTAMP: u32 = 0x6AF7_83D4;
+const BUILD_1_0_2_1_PE_IMAGE_SIZE: u32 = 184_995_840; // 0x0B06_D000
 const LOCAL_PLAYER_RVA: usize = 0x0ab5_6e38;
 /// CCollectableManager* singleton RVA for build 1.0.2.1 (from COLLECTABLE::_COLLECTABLE_GET_NUM_FOUND).
 const COLLECTABLE_MGR_RVA: usize = 0x09dc_62b8;
@@ -58,6 +68,7 @@ pub struct LivePickup {
 pub struct LiveTracker {
     proc_handle: HANDLE,
     pid: u32,
+    exe_name: &'static str,
     game_base: usize,
     title_id: String,
     larp_root: Option<PathBuf>,
@@ -86,13 +97,30 @@ impl LiveTracker {
             .map(PathBuf::from)
             .filter(|p| p.exists())
             .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+                    .filter(|p| p.join("data").join("7952987A").exists())
+            })
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .filter(|p| p.join("data").join("7952987A").exists())
+            })
+            .or_else(|| {
                 let p = PathBuf::from(r"D:\Games\Larp");
                 p.exists().then_some(p)
+            })
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(|d| PathBuf::from(d).join("larp"))
+                    .filter(|p| p.join("data").join("7952987A").exists())
             });
         let now = Instant::now();
         Self {
             proc_handle: ptr::null_mut(),
             pid: 0,
+            exe_name: "",
             game_base: 0,
             title_id: "7952987A".into(),
             larp_root: default_root,
@@ -119,6 +147,7 @@ impl LiveTracker {
         }
         self.proc_handle = ptr::null_mut();
         self.pid = 0;
+        self.exe_name = "";
         self.game_base = 0;
         self.vtable_kind.clear();
         self.collectibles_seeded = false;
@@ -226,11 +255,16 @@ impl LiveTracker {
     }
 
     fn try_attach(&mut self) -> bool {
-        let Some(pid) = find_process_pid("larp.exe") else {
+        let Some((pid, exe_name)) = find_game_process() else {
             return false;
         };
         let handle = unsafe {
-            OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+            let h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, 0, pid);
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+            } else {
+                h
+            }
         };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             return false;
@@ -238,30 +272,35 @@ impl LiveTracker {
         let exe_path = query_process_path(handle);
         let root = exe_path
             .as_deref()
-            .and_then(|p| p.parent())
-            .and_then(|bin| bin.parent())
-            .map(Path::to_path_buf)
+            .and_then(resolve_root_from_exe)
             .or_else(|| self.larp_root.clone());
 
-        let Some(larp_root) = root else {
-            unsafe { CloseHandle(handle) };
-            return false;
-        };
-        let log_path = larp_root.join("logs").join("play.log");
-        let Ok(log_txt) = read_prefix_utf8(&log_path, 8192) else {
-            unsafe { CloseHandle(handle) };
-            return false;
-        };
-        let Some(parsed) = parse_play_log(&log_txt) else {
+        // 1. Try LarpCity's logs/play.log first if present.
+        let from_log = root.as_deref().and_then(|r| {
+            let log_path = r.join("logs").join("play.log");
+            let log_txt = read_prefix_utf8(&log_path, 8192).ok()?;
+            parse_play_log(&log_txt)
+        });
+
+        // 2. Fallback (required for VODKA, which doesn't write logs/play.log):
+        //    scan the target process's virtual memory for the mapped GTA VI 1.0.2.1 PE image.
+        let (mapped_base, title_id) = if let Some(parsed) = from_log {
+            (parsed.mapped_base, parsed.title_id)
+        } else if let Some(base) = find_game_base_in_memory(handle) {
+            (base, "7952987A".to_string())
+        } else {
             unsafe { CloseHandle(handle) };
             return false;
         };
 
         self.proc_handle = handle;
         self.pid = pid;
-        self.game_base = parsed.mapped_base;
-        self.title_id = parsed.title_id;
-        self.larp_root = Some(larp_root);
+        self.exe_name = exe_name;
+        self.game_base = mapped_base;
+        self.title_id = title_id;
+        if let Some(r) = root {
+            self.larp_root = Some(r);
+        }
         self.game_running = true;
         true
     }
@@ -288,7 +327,8 @@ impl LiveTracker {
     fn read_live_player(&mut self) -> ReadStatus {
         let Some(player_ptr) = self.read_u64(self.game_base + LOCAL_PLAYER_RVA) else {
             // Confirm whether the process actually exited or game_base wasn't mapped yet.
-            return if find_process_pid("larp.exe") == Some(self.pid) {
+            return if !self.exe_name.is_empty() && find_process_pid(self.exe_name) == Some(self.pid)
+            {
                 ReadStatus::NotInPlay
             } else {
                 ReadStatus::ProcessGone
@@ -573,6 +613,112 @@ fn read_prefix_utf8(path: &Path, max_bytes: usize) -> Result<String, std::io::Er
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+fn find_game_process() -> Option<(u32, &'static str)> {
+    for &exe in TARGET_EXES {
+        if let Some(pid) = find_process_pid(exe) {
+            return Some((pid, exe));
+        }
+    }
+    None
+}
+
+fn resolve_root_from_exe(exe_path: &Path) -> Option<PathBuf> {
+    let exe_dir = exe_path.parent()?;
+    // VODKA layout: vodka.exe sits directly beside data/
+    if exe_dir.join("data").exists() || exe_dir.join("logs").exists() {
+        return Some(exe_dir.to_path_buf());
+    }
+    // LarpCity layout: bin/larp.exe sits one level below data/ and logs/
+    if let Some(parent) = exe_dir.parent() {
+        if parent.join("data").exists() || parent.join("logs").exists() {
+            return Some(parent.to_path_buf());
+        }
+    }
+    None
+}
+
+fn is_gta_vi_1_0_2_1_pe_header(buf: &[u8]) -> bool {
+    if buf.len() < 0x100 || &buf[0..2] != b"MZ" {
+        return false;
+    }
+    let e_lfanew = u32::from_le_bytes(buf[0x3C..0x40].try_into().unwrap()) as usize;
+    if e_lfanew < 0x40 || e_lfanew + 0x54 > buf.len() {
+        return false;
+    }
+    if &buf[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        return false;
+    }
+    let machine = u16::from_le_bytes(buf[e_lfanew + 4..e_lfanew + 6].try_into().unwrap());
+    let coff_ts = u32::from_le_bytes(buf[e_lfanew + 8..e_lfanew + 12].try_into().unwrap());
+    let opt_magic = u16::from_le_bytes(buf[e_lfanew + 24..e_lfanew + 26].try_into().unwrap());
+    let size_of_image = u32::from_le_bytes(buf[e_lfanew + 0x50..e_lfanew + 0x54].try_into().unwrap());
+    machine == 0x8664
+        && opt_magic == 0x020B
+        && coff_ts == BUILD_1_0_2_1_COFF_TIMESTAMP
+        && size_of_image == BUILD_1_0_2_1_PE_IMAGE_SIZE
+}
+
+/// Scan the target process's virtual memory for the mapped GTA VI 1.0.2.1 PE image.
+/// Read-only (VirtualQueryEx + ReadProcessMemory) and independent of launcher log files.
+fn find_game_base_in_memory(handle: HANDLE) -> Option<usize> {
+    let mut addr: usize = 0x1_0000;
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let mbi_size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+    let mut header = [0u8; 0x1000];
+
+    while addr < 0x0000_7FFF_FFFF_0000 {
+        let queried = unsafe { VirtualQueryEx(handle, addr as *const _, &mut mbi, mbi_size) };
+        if queried == 0 || mbi.RegionSize == 0 {
+            break;
+        }
+        let base = mbi.BaseAddress as usize;
+        let next = match base.checked_add(mbi.RegionSize) {
+            Some(n) if n > addr => n,
+            _ => break,
+        };
+        addr = next;
+
+        if mbi.State != MEM_COMMIT || mbi.RegionSize < 0x1000 {
+            continue;
+        }
+        if mbi.BaseAddress != mbi.AllocationBase {
+            continue;
+        }
+        let prot = mbi.Protect;
+        if (prot & (PAGE_GUARD | PAGE_NOACCESS)) != 0 {
+            continue;
+        }
+        let base_prot = prot & 0xFF;
+        let readable = matches!(
+            base_prot,
+            PAGE_READONLY
+                | PAGE_READWRITE
+                | PAGE_WRITECOPY
+                | PAGE_EXECUTE_READ
+                | PAGE_EXECUTE_READWRITE
+                | PAGE_EXECUTE_WRITECOPY
+        );
+        if !readable {
+            continue;
+        }
+
+        let mut read_n: usize = 0;
+        let ok = unsafe {
+            ReadProcessMemory(
+                handle,
+                base as *const _,
+                header.as_mut_ptr().cast(),
+                header.len(),
+                &mut read_n,
+            )
+        };
+        if ok != 0 && read_n >= 0x200 && is_gta_vi_1_0_2_1_pe_header(&header[..read_n]) {
+            return Some(base);
+        }
+    }
+    None
+}
+
 fn find_process_pid(target_exe: &str) -> Option<u32> {
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -789,5 +935,24 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         // Verified live: Marquise card (m38=0x68DFC7F8) matches card/loot, not magazine.
         assert!(ram_category_matches(0x68DF_C7F8, 0xC8CB_CEF0, "card", true));
         assert!(!ram_category_matches(0x68DF_C7F8, 0xC8CB_CEF0, "magazine", true));
+    }
+
+    #[test]
+    fn pe_header_fingerprint_matches_gta_vi_1_0_2_1() {
+        let mut buf = vec![0u8; 0x200];
+        buf[0..2].copy_from_slice(b"MZ");
+        let lfanew: usize = 0x80;
+        buf[0x3C..0x40].copy_from_slice(&(lfanew as u32).to_le_bytes());
+        buf[lfanew..lfanew + 4].copy_from_slice(b"PE\0\0");
+        buf[lfanew + 4..lfanew + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+        buf[lfanew + 8..lfanew + 12].copy_from_slice(&BUILD_1_0_2_1_COFF_TIMESTAMP.to_le_bytes());
+        buf[lfanew + 24..lfanew + 26].copy_from_slice(&0x020Bu16.to_le_bytes());
+        buf[lfanew + 0x50..lfanew + 0x54]
+            .copy_from_slice(&BUILD_1_0_2_1_PE_IMAGE_SIZE.to_le_bytes());
+        assert!(is_gta_vi_1_0_2_1_pe_header(&buf));
+
+        // Wrong image size must not match
+        buf[lfanew + 0x50..lfanew + 0x54].copy_from_slice(&0x1000u32.to_le_bytes());
+        assert!(!is_gta_vi_1_0_2_1_pe_header(&buf));
     }
 }
