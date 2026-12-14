@@ -14,14 +14,20 @@ local WAYPOINT_Y = 0.0
 
 if ENABLED then
     local done = false
+    local logged_fail = false
     vise.on_tick(function()
         if done or not vise.native.available() then
             return
         end
         if CLEAR_WAYPOINT then
             local ok = pcall(vise.native.call, "MAP::_CLEAR_ACTIVE_WAYPOINTS", "->")
-            done = true
-            vise.log("gtavimap_waypoint: cleared ok=" .. tostring(ok))
+            if ok then
+                done = true
+                vise.log("gtavimap_waypoint: cleared ok=true")
+            elseif not logged_fail then
+                logged_fail = true
+                vise.log("gtavimap_waypoint: clear failed, retrying")
+            end
             return
         end
         local ok_ped, ped = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->h")
@@ -39,7 +45,12 @@ if ENABLED then
             z,
             0
         )
-        done = true
-        vise.log("gtavimap_waypoint: set (" .. tostring(WAYPOINT_X) .. ", " .. tostring(WAYPOINT_Y) .. ") ok=" .. tostring(ok))
+        if ok then
+            done = true
+            vise.log("gtavimap_waypoint: set (" .. tostring(WAYPOINT_X) .. ", " .. tostring(WAYPOINT_Y) .. ") ok=true")
+        elseif not logged_fail then
+            logged_fail = true
+            vise.log("gtavimap_waypoint: set failed, retrying")
+        end
     end)
 end

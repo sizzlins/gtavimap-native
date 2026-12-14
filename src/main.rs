@@ -8,6 +8,7 @@ mod live;
 mod render;
 mod save;
 mod tiles;
+mod update;
 
 use coords::{
     aimed_point, distance_m, format_distance, hit_test, nearest_point, route_distance_m, uv_to_game,
@@ -27,13 +28,14 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use tiles::{ScreenshotCache, TileManager};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_DELETE, VK_ESCAPE, VK_RETURN, VK_SHIFT,
@@ -48,6 +50,7 @@ const IDT_LIVE_POLL: usize = 1;
 
 const IDC_SEARCH_EDIT: isize = 101;
 const IDC_FONT_SLIDER: isize = 102;
+const IDC_FIRST_RESULT: isize = 103;
 const SIDEBAR_WIDTH: i32 = 336;
 const BASE_STATUS_HEIGHT: i32 = 26;
 const TEXT_SCALE_MIN: f32 = 0.75;
@@ -60,6 +63,12 @@ const TBM_SETPAGESIZE: u32 = 0x0415;
 
 /// Clamp a persisted text scale into the slider range; anything unusable
 /// (missing key, zero, negative, NaN, a hand-edited file) reads as 100%.
+/// Layout size in physical pixels: the designed-for-96-DPI size times the
+/// user's text scale times the monitor DPI scale.
+fn scaled_px(v: i32, text_scale: f32, dpi_scale: f32) -> i32 {
+    (v as f32 * text_scale * dpi_scale).round() as i32
+}
+
 fn sanitize_text_scale(v: f32) -> f32 {
     if v.is_finite() && v > 0.0 {
         v.clamp(TEXT_SCALE_MIN, TEXT_SCALE_MAX)
@@ -168,6 +177,8 @@ const MENU_AIM_PLAYER: usize = 2;
 struct PendingSaveSync {
     matched: HashSet<String>,
     summary: Option<SaveSummary>,
+    /// The save stamp that actually decoded successfully, if any.
+    synced: Option<(PathBuf, SystemTime)>,
 }
 
 fn save_summary_text(s: &SaveSummary) -> String {
@@ -188,6 +199,7 @@ struct AppState {
     search_hwnd: HWND,
     slider_hwnd: HWND,
     text_scale: f32,
+    dpi_scale: f32,
     waypoint: Option<(f64, f64)>,
     font_regular: HFONT,
     font_bold: HFONT,
@@ -245,7 +257,12 @@ struct AppState {
     pending_save_sync: Arc<Mutex<Option<PendingSaveSync>>>,
     last_synced_save: Option<(PathBuf, SystemTime)>,
     save_sync_in_flight: bool,
+    save_sync_retry_at: Option<Instant>,
     save_summary: Option<SaveSummary>,
+    save_blocked: bool,
+    load_warning: Option<String>,
+    categories_migrated: bool,
+    last_click_toggle: Option<String>,
 
     trail: PlayerTrail,
     show_trail: bool,
@@ -261,15 +278,15 @@ impl AppState {
         if self.sidebar_open {
             // Grow with the text scale so labels keep room, but always leave
             // at least 200 px of map (the original small-window clamp).
-            let scaled_w = (SIDEBAR_WIDTH as f32 * self.text_scale).round() as i32;
-            scaled_w.min((self.win_w - 200).max(0))
+            let scaled_w = (SIDEBAR_WIDTH as f32 * self.text_scale * self.dpi_scale).round() as i32;
+            scaled_w.min((self.win_w - self.scaled(200)).max(0))
         } else {
             0
         }
     }
 
     fn scaled(&self, v: i32) -> i32 {
-        (v as f32 * self.text_scale).round() as i32
+        scaled_px(v, self.text_scale, self.dpi_scale)
     }
 
     fn row_height(&self) -> i32 {
@@ -281,7 +298,7 @@ impl AppState {
     }
 
     fn top_layout(&self) -> TopLayout {
-        compute_top_layout(self.text_scale)
+        compute_top_layout(self.text_scale * self.dpi_scale)
     }
 
     fn list_top(&self) -> i32 {
@@ -291,21 +308,18 @@ impl AppState {
     /// Where the font-size slider sits (label drawn to its left by the paint).
     fn slider_rect(&self) -> (i32, i32, i32, i32) {
         let t = self.top_layout();
-        let label_w = (64.0 * self.text_scale).round() as i32;
-        let x = 14 + label_w;
-        (x, t.slider_y, (self.sidebar_w() - x - 8).max(40), t.slider_h)
+        let label_w = self.scaled(64);
+        let x = self.scaled(14) + label_w;
+        (x, t.slider_y, (self.sidebar_w() - x - self.scaled(8)).max(self.scaled(40)), t.slider_h)
     }
 
     /// Recreate the UI fonts at a new scale and repaint everything through it.
-    unsafe fn apply_text_scale(&mut self, scale: f32, save: bool) {
-        let scale = sanitize_text_scale(scale);
-        if (scale - self.text_scale).abs() < 0.001 {
-            return;
-        }
-        self.text_scale = scale;
-        let regular = make_font((15.0 * scale).round().max(6.0) as i32, false);
-        let bold = make_font((15.0 * scale).round().max(6.0) as i32, true);
-        let small = make_font((13.0 * scale).round().max(6.0) as i32, false);
+    /// Recreate the three UI fonts at the current text × DPI scale.
+    unsafe fn refresh_fonts(&mut self) {
+        let s = self.text_scale * self.dpi_scale;
+        let regular = make_font((15.0 * s).round().max(6.0) as i32, false);
+        let bold = make_font((15.0 * s).round().max(6.0) as i32, true);
+        let small = make_font((13.0 * s).round().max(6.0) as i32, false);
         let (old_regular, old_bold, old_small) =
             (self.font_regular, self.font_bold, self.font_small);
         self.font_regular = regular;
@@ -315,6 +329,18 @@ impl AppState {
         DeleteObject(old_bold);
         DeleteObject(old_small);
         SendMessageW(self.search_hwnd, WM_SETFONT, self.font_regular as WPARAM, 1);
+    }
+
+    unsafe fn apply_text_scale(&mut self, scale: f32, save: bool) {
+        let scale = sanitize_text_scale(scale);
+        if (scale - self.text_scale).abs() < 0.001 {
+            if save {
+                self.save_progress();
+            }
+            return;
+        }
+        self.text_scale = scale;
+        self.refresh_fonts();
         self.layout_controls();
         if self.list_scroll > self.max_list_scroll() {
             self.list_scroll = self.max_list_scroll();
@@ -330,6 +356,20 @@ impl AppState {
         let mw = (self.win_w - sx).max(1);
         let mh = (self.win_h - self.status_height()).max(1);
         (sx, 0, mw, mh)
+    }
+
+    /// Whether a marker passes the current category and Hide Found filters.
+    fn marker_visible(&self, mi: usize) -> bool {
+        let Some(m) = self.data.markers.get(mi) else { return false };
+        let Some(cat) = self.data.categories.get(m.cat_idx) else { return false };
+        if !self.enabled_cats.contains(&cat.key) {
+            return false;
+        }
+        let found = self.collected.contains(&m.key);
+        !(found
+            && self.hide_collected
+            && !crate::data::is_permanent_category(cat)
+            && Some(mi) != self.selected_marker)
     }
 
     fn sidebar_buttons(&self) -> [BtnRect; 6] {
@@ -552,6 +592,8 @@ impl AppState {
             Some(path) => match write_waypoint_request(&path, gx, gy, false) {
                 Ok(()) => {
                     self.waypoint = Some((gx, gy));
+                    // Ignore the last mod report until the mod sees this request.
+                    self.live.mod_waypoint = None;
                     self.save_progress();
                     self.loading_msg =
                         format!("Waypoint requested at ({:.0}, {:.0}) via VISE mod", gx, gy)
@@ -572,6 +614,7 @@ impl AppState {
             return;
         }
         self.waypoint = None;
+        self.live.mod_waypoint = None;
         match self.live.waypoint_script_path() {
             Some(path) => match write_waypoint_request(&path, 0.0, 0.0, true) {
                 Ok(()) => self.loading_msg = "Waypoint cleared".into(),
@@ -653,6 +696,9 @@ impl AppState {
     }
 
     fn save_progress(&self) {
+        if self.save_blocked {
+            return;
+        }
         let p = UserProgress {
             collected: self.collected.clone(),
             enabled_categories: Some(self.enabled_cats.clone()),
@@ -667,6 +713,7 @@ impl AppState {
             aim_with_player: !self.aim_camera,
             text_scale: self.text_scale,
             waypoint: self.waypoint,
+            categories_migrated: self.categories_migrated,
         };
         let _ = p.save(&self.progress_path);
     }
@@ -767,19 +814,46 @@ impl AppState {
             Ok(map_data) => {
                 let total_markers = map_data.markers.len();
                 let total_cats = map_data.categories.len();
-                // Expand pre-v0.4.0 parent keys (weapon/other/vehicle/gang) to their subcategories.
-                self.enabled_cats =
-                    migrate_enabled_categories(&self.enabled_cats, &map_data.categories);
+                // Expand pre-v0.4.0 parent keys (weapon/other/vehicle/gang) once.
+                let legacy_cats = !self.categories_migrated;
+                self.enabled_cats = migrate_enabled_categories(
+                    &self.enabled_cats,
+                    &map_data.categories,
+                    legacy_cats,
+                );
+                let mut progress_dirty = legacy_cats;
+                self.categories_migrated = true;
+                let warn_suffix = map_data
+                    .warning
+                    .as_deref()
+                    .map(|w| format!(" · {w}"))
+                    .unwrap_or_default();
+                let save_warn = self
+                    .load_warning
+                    .as_deref()
+                    .map(|w| format!(" · {w}"))
+                    .unwrap_or_default();
                 self.data = map_data;
                 self.aimed_marker = None;
+                self.hovered_marker = None;
+                self.selected_marker = None;
+                for (old, new) in &self.data.key_aliases {
+                    if self.collected.remove(old) {
+                        self.collected.insert(new.clone());
+                        progress_dirty = true;
+                    }
+                }
                 if self.enabled_cats.is_empty() {
                     self.enable_collectibles_only();
                 }
                 self.loading_msg = format!(
-                    "Loaded {total_markers} markers ({total_cats} categories) · Data: Open GTA 6 Map (CC BY 4.0)"
+                    "Loaded {total_markers} markers ({total_cats} categories) · Data: Open GTA 6 Map (CC BY 4.0){warn_suffix}{save_warn}"
                 );
                 self.rebuild_list_rows();
                 self.start_save_bridge_init();
+                if progress_dirty {
+                    self.save_progress();
+                }
                 self.invalidate();
             }
             Err(e) => {
@@ -801,21 +875,22 @@ impl AppState {
         let force_refresh = self.data_force_refresh;
         let hwnd_val = self.hwnd as isize;
         self.save_sync_in_flight = save_path.is_some();
-        if let Some(ref sp) = save_path {
-            self.last_synced_save = Some(sp.clone());
-        }
         std::thread::spawn(move || {
             let bridge = Arc::new(SaveBridge::build(&client, &cache_dir, &markers, &categories, force_refresh));
             *bridge_slot.lock().unwrap() = Some(Arc::clone(&bridge));
-            let mut outcome = PendingSaveSync { matched: HashSet::new(), summary: None };
+            let mut outcome = PendingSaveSync { matched: HashSet::new(), summary: None, synced: None };
             if let Ok(params) = load_crypto_params(&client, &cache_dir) {
                 *crypto_slot.lock().unwrap() = Some(params.clone());
-                if let Some((path, _)) = save_path {
+                if let Some((path, modified)) = save_path {
                     if let Ok(raw) = std::fs::read(&path) {
                         if let Ok(dec) = read_save_collectibles(&params, &raw) {
                             let matched = bridge.match_save(&dec);
                             let summary = dec.summary(matched.len());
-                            outcome = PendingSaveSync { matched, summary: Some(summary) };
+                            outcome = PendingSaveSync {
+                                matched,
+                                summary: Some(summary),
+                                synced: Some((path, modified)),
+                            };
                         }
                     }
                 }
@@ -839,12 +914,14 @@ impl AppState {
         if self.last_synced_save.as_ref() == Some(&stamp) {
             return;
         }
+        if self.save_sync_retry_at.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
         let bridge = self.save_bridge.lock().unwrap().clone();
         let params = self.save_crypto.lock().unwrap().clone();
         let (Some(bridge), Some(params)) = (bridge, params) else {
             return;
         };
-        self.last_synced_save = Some(stamp.clone());
         self.save_sync_in_flight = true;
         let pending_slot = Arc::clone(&self.pending_save_sync);
         let hwnd_val = self.hwnd as isize;
@@ -855,9 +932,9 @@ impl AppState {
                 .map(|dec| {
                     let matched = bridge.match_save(&dec);
                     let summary = dec.summary(matched.len());
-                    PendingSaveSync { matched, summary: Some(summary) }
+                    PendingSaveSync { matched, summary: Some(summary), synced: Some(stamp.clone()) }
                 })
-                .unwrap_or(PendingSaveSync { matched: HashSet::new(), summary: None });
+                .unwrap_or(PendingSaveSync { matched: HashSet::new(), summary: None, synced: None });
             *pending_slot.lock().unwrap() = Some(outcome);
             unsafe {
                 PostMessageW(hwnd_val as HWND, WM_SAVE_SYNC, 0, 0);
@@ -870,6 +947,12 @@ impl AppState {
         let Some(outcome) = self.pending_save_sync.lock().unwrap().take() else {
             return;
         };
+        if let Some(stamp) = outcome.synced.clone() {
+            self.last_synced_save = Some(stamp);
+            self.save_sync_retry_at = None;
+        } else {
+            self.save_sync_retry_at = Some(Instant::now() + Duration::from_secs(5));
+        }
         let had_summary = outcome.summary.is_some();
         if let Some(summary) = outcome.summary {
             self.save_summary = Some(summary);
@@ -937,15 +1020,14 @@ impl AppState {
             if let Some(ref b) = bridge {
                 self.live.live_found_dirty = false;
                 for &h in self.live.live_found_counts.keys() {
-                    let mut hit_new = false;
-                    for key in b.match_hashes(std::iter::once(&h)) {
+                    let keys = b.match_hashes(std::iter::once(&h));
+                    if !keys.is_empty() {
+                        exact_added_hashes.insert(h);
+                    }
+                    for key in keys {
                         if self.collected.insert(key) {
                             added += 1;
-                            hit_new = true;
                         }
-                    }
-                    if hit_new {
-                        exact_added_hashes.insert(h);
                     }
                 }
             }
@@ -1020,6 +1102,13 @@ impl AppState {
         }
         let prev_row = self.hovered_row;
         self.hovered_row = None;
+        if x >= mx + mw || y < my || y >= my + mh {
+            let changed = self.hovered_marker.take().is_some() || prev_row.is_some();
+            if changed {
+                self.invalidate();
+            }
+            return;
+        }
         let vx = (x - mx) as f64;
         let vy = (y - my) as f64;
         let vp_w = mw as f64;
@@ -1040,6 +1129,7 @@ impl AppState {
                 if self.hide_collected
                     && self.collected.contains(&m.key)
                     && !is_permanent_category(cat)
+                    && Some(i) != self.selected_marker
                 {
                     return None;
                 }
@@ -1080,6 +1170,13 @@ impl AppState {
         }
     }
 
+    fn jump_first_result(&mut self) {
+        if let Some(ListRow::Marker(mi)) = self.list_rows.iter().find(|r| matches!(r, ListRow::Marker(_))) {
+            let mi = *mi;
+            self.jump_to_marker(mi);
+        }
+    }
+
     fn jump_to_marker(&mut self, marker_idx: usize) {
         if let Some(m) = self.data.markers.get(marker_idx) {
             self.follow_player = false;
@@ -1103,7 +1200,7 @@ impl AppState {
             if !self.search_hwnd.is_null() {
                 if self.sidebar_open {
                     ShowWindow(self.search_hwnd, SW_SHOW);
-                    MoveWindow(self.search_hwnd, 10, t.edit_y, self.sidebar_w() - 20, t.edit_h, 1);
+                    MoveWindow(self.search_hwnd, 10, t.edit_y, (self.sidebar_w() - 20).max(0), t.edit_h, 1);
                 } else {
                     ShowWindow(self.search_hwnd, SW_HIDE);
                 }
@@ -1237,8 +1334,9 @@ impl AppState {
             if let Some(mi) = self.hovered_marker {
                 let key = self.data.markers[mi].key.clone();
                 if !self.collected.remove(&key) {
-                    self.collected.insert(key);
+                    self.collected.insert(key.clone());
                 }
+                self.last_click_toggle = Some(key);
                 self.selected_marker = Some(mi);
                 self.save_progress();
                 self.invalidate();
@@ -1371,10 +1469,13 @@ impl AppState {
             }
 
             // 3. Hover tooltip card over map
-            if let Some(mi) = self.hovered_marker {
+            if let Some(mi) = self.hovered_marker.filter(|&mi| self.marker_visible(mi)) {
                 self.draw_tooltip(mem_dc, mi, mx, my, mw, mh, false);
             }
-            if let Some(mi) = self.aimed_marker.filter(|&mi| Some(mi) != self.hovered_marker) {
+            if let Some(mi) = self
+                .aimed_marker
+                .filter(|&mi| Some(mi) != self.hovered_marker && self.marker_visible(mi))
+            {
                 self.draw_tooltip(mem_dc, mi, mx, my, mw, mh, true);
             }
 
@@ -1527,8 +1628,9 @@ impl AppState {
                     }
 
                     let row_bg = if self.hovered_row == Some(idx) { COL_ROW_HOVER } else { COL_PANEL };
+                    let icon_sz = self.scaled(16);
                     let icon_x = bx + cb + self.scaled(3);
-                    blit_icon(hdc, icon_x, ry + (row_h - 16) / 2, icons::icon_row(&c.key), row_bg);
+                    blit_icon(hdc, icon_x, ry + (row_h - icon_sz) / 2, icons::icon_row(&c.key), row_bg, icon_sz);
 
                     // Category name + optional $ / lock tag before count
                     let is_ch_locked = c.unlock_note.starts_with("Locked");
@@ -1543,7 +1645,7 @@ impl AppState {
                     let name_right = sw - 10 - count_w - badge_space;
                     SelectObject(hdc, if c.collectible { self.font_bold } else { self.font_regular });
                     SetTextColor(hdc, rgb_to_colorref(if enabled { COL_TEXT } else { COL_MUTED }));
-                    draw_text_line(hdc, &c.name, icon_x + 16 + self.scaled(3), ry, name_right, ry + row_h, DT_LEFT | DT_END_ELLIPSIS);
+                    draw_text_line(hdc, &c.name, icon_x + icon_sz + self.scaled(3), ry, name_right, ry + row_h, DT_LEFT | DT_END_ELLIPSIS);
 
                     let mut bx_tag = name_right + 2;
                     SelectObject(hdc, self.font_small);
@@ -1568,11 +1670,13 @@ impl AppState {
                     let cat = &self.data.categories[m.cat_idx];
                     let found = self.collected.contains(&m.key);
                     let row_bg = if self.hovered_row == Some(idx) { COL_ROW_HOVER } else { COL_PANEL };
-                    blit_icon(hdc, 9, ry + (row_h - 16) / 2, icons::icon_row(&cat.key), row_bg);
+                    let icon_sz = self.scaled(16);
+                    let ix = self.scaled(9);
+                    blit_icon(hdc, ix, ry + (row_h - icon_sz) / 2, icons::icon_row(&cat.key), row_bg, icon_sz);
                     SelectObject(hdc, self.font_small);
                     SetTextColor(hdc, rgb_to_colorref(if found { COL_GREEN } else { COL_TEXT }));
                     let label = format!("{} ({})", m.name, cat.name);
-                    draw_text_line(hdc, &label, 28, ry, sw - 10, ry + row_h, DT_LEFT | DT_END_ELLIPSIS);
+                    draw_text_line(hdc, &label, ix + icon_sz + self.scaled(3), ry, sw - 10, ry + row_h, DT_LEFT | DT_END_ELLIPSIS);
                 }
             }
         }
@@ -1582,7 +1686,7 @@ impl AppState {
     }
 
     unsafe fn draw_tooltip(&self, hdc: HDC, mi: usize, mx: i32, my: i32, mw: i32, mh: i32, bottom_right: bool) {
-        let m = &self.data.markers[mi];
+        let Some(m) = self.data.markers.get(mi) else { return };
         let cat = &self.data.categories[m.cat_idx];
         let found = self.collected.contains(&m.key);
 
@@ -1636,7 +1740,7 @@ impl AppState {
                 .round()
                 .clamp(80.0, 196.0) as i32
         } else if shot_loading {
-            18
+            self.scaled(18)
         } else {
             0
         };
@@ -1674,7 +1778,7 @@ impl AppState {
         if shot_h > 0 {
             card_h += shot_h + 6;
         }
-        card_h += 18 + 8; // click hint + bottom padding
+        card_h += self.scaled(18) + 8; // click hint + bottom padding
 
         let mut tx = self.mouse_x + 16;
         let mut ty = self.mouse_y + 16;
@@ -1818,7 +1922,7 @@ impl AppState {
                 }
                 None => self.loading_msg.clone(),
             }
-        } else if let Some(mi) = self.selected_marker {
+        } else if let Some(mi) = self.selected_marker.filter(|&mi| self.marker_visible(mi)) {
             let m = &self.data.markers[mi];
             let c = &self.data.categories[m.cat_idx];
             let st = if self.collected.contains(&m.key) { "FOUND" } else { "NOT FOUND" };
@@ -1848,8 +1952,8 @@ unsafe fn fill_rect_rgb(hdc: HDC, l: i32, t: i32, r: i32, b: i32, rgb: u32) {
     DeleteObject(brush);
 }
 
-/// Draw a 16px category icon with its top-left at (x, y), pre-blended over the solid `bg`.
-unsafe fn blit_icon(hdc: HDC, x: i32, y: i32, row: usize, bg: u32) {
+/// Draw a category icon with its top-left at (x, y), pre-blended over the solid `bg`.
+unsafe fn blit_icon(hdc: HDC, x: i32, y: i32, row: usize, bg: u32, size: i32) {
     let mut px = [bg; 16 * 16];
     icons::blit(&mut px, 16, 16, row, 0, 8, 8);
     let bmi = BITMAPINFO {
@@ -1868,7 +1972,7 @@ unsafe fn blit_icon(hdc: HDC, x: i32, y: i32, row: usize, bg: u32) {
         },
         bmiColors: [RGBQUAD { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbReserved: 0 }],
     };
-    StretchDIBits(hdc, x, y, 16, 16, 0, 0, 16, 16, px.as_ptr().cast(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+    StretchDIBits(hdc, x, y, size, size, 0, 0, 16, 16, px.as_ptr().cast(), &bmi, DIB_RGB_COLORS, SRCCOPY);
 }
 
 unsafe fn frame_rect_rgb(hdc: HDC, l: i32, t: i32, r: i32, b: i32, rgb: u32) {
@@ -1909,54 +2013,23 @@ unsafe fn draw_text_wrapped(hdc: HDC, s: &str, l: i32, t: i32, r: i32, b: i32) {
 /// hot-reloads it on change and the fresh copy places the waypoint once.
 /// Keep the body in sync with `mod/gtavimap_waypoint.luau`.
 fn waypoint_script(gx: f64, gy: f64, clear: bool) -> String {
-    format!(
-        r##"--!strict
--- GTAVIMap waypoint bridge for VISE v0.4.x (GTA VI 1.0.2.1).
--- GTAVIMap rewrites this file when you double-click its map (or press Delete
--- to clear), with the requested coordinates baked in below. VISE hot-reloads
--- it, and the fresh copy acts once on its first tick. The shipped copy is
--- disabled.
---
--- Install: copy this file to <runner>/scripts/ (VODKA: vodka\scripts\,
--- LarpCity: bin\scripts\), next to gtavimap_sync.luau.
-local ENABLED = true
-local CLEAR_WAYPOINT = {clear}
-local WAYPOINT_X = {gx:.1}
-local WAYPOINT_Y = {gy:.1}
-
-if ENABLED then
-    local done = false
-    vise.on_tick(function()
-        if done or not vise.native.available() then
-            return
-        end
-        if CLEAR_WAYPOINT then
-            local ok = pcall(vise.native.call, "MAP::_CLEAR_ACTIVE_WAYPOINTS", "->")
-            done = true
-            vise.log("gtavimap_waypoint: cleared ok=" .. tostring(ok))
-            return
-        end
-        local ok_ped, ped = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->h")
-        if not ok_ped or type(ped) ~= "string" then
-            return
-        end
-        local ok_pos, _, _, pz = pcall(vise.native.call, "ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
-        local z = if ok_pos and type(pz) == "number" then pz else 0.0
-        local ok = pcall(
-            vise.native.call,
-            "HUD::_SET_NEW_WAYPOINT_AT_COORD",
-            "f32,f32,f32,i32->",
-            WAYPOINT_X,
-            WAYPOINT_Y,
-            z,
-            0
+    include_str!("../mod/gtavimap_waypoint.luau")
+        .replacen("local ENABLED = false", "local ENABLED = true", 1)
+        .replacen(
+            "local CLEAR_WAYPOINT = false",
+            &format!("local CLEAR_WAYPOINT = {clear}"),
+            1,
         )
-        done = true
-        vise.log("gtavimap_waypoint: set (" .. tostring(WAYPOINT_X) .. ", " .. tostring(WAYPOINT_Y) .. ") ok=" .. tostring(ok))
-    end)
-end
-"##
-    )
+        .replacen(
+            "local WAYPOINT_X = 0.0",
+            &format!("local WAYPOINT_X = {gx:.1}"),
+            1,
+        )
+        .replacen(
+            "local WAYPOINT_Y = 0.0",
+            &format!("local WAYPOINT_Y = {gy:.1}"),
+            1,
+        )
 }
 
 /// Atomically replace the bridge script (temp file plus rename in the same
@@ -2009,6 +2082,50 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     let state = &mut *state_ptr;
 
     match msg {
+        WM_GETMINMAXINFO => {
+            let mmi = &mut *(lparam as *mut MINMAXINFO);
+            mmi.ptMinTrackSize.x = state.scaled(336) + state.scaled(200);
+            mmi.ptMinTrackSize.y =
+                state.list_top() + state.row_height() * 2 + state.status_height();
+            0
+        }
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam >> 16) & 0xFFFF) as f32 / 96.0;
+            if new_dpi > 0.0 && (new_dpi - state.dpi_scale).abs() > 0.001 {
+                let rect = unsafe { &*(lparam as *const RECT) };
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        ptr::null_mut(),
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                state.dpi_scale = new_dpi;
+                state.refresh_fonts();
+                state.layout_controls();
+                if state.list_scroll > state.max_list_scroll() {
+                    state.list_scroll = state.max_list_scroll();
+                }
+                state.invalidate();
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            if state.dragging {
+                state.dragging = false;
+                if state.drag_moved {
+                    state.save_progress();
+                }
+                let (mx, my) = (state.mouse_x, state.mouse_y);
+                state.update_hover(mx, my);
+                state.invalidate();
+            }
+            0
+        }
         WM_SIZE => {
             state.win_w = (lparam & 0xFFFF) as i32;
             state.win_h = ((lparam >> 16) & 0xFFFF) as i32;
@@ -2084,6 +2201,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         state.cam.center_u = pu;
                         state.cam.center_v = pv;
                         state.cam.clamp();
+                        if state.hovered_marker.is_some() {
+                            let (mx, my) = (state.mouse_x, state.mouse_y);
+                            state.update_hover(mx, my);
+                        }
                         dirty = true;
                     }
                 } else {
@@ -2105,7 +2226,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as isize;
             let code = ((wparam >> 16) & 0xFFFF) as u32;
-            if id == IDC_SEARCH_EDIT && code == EN_CHANGE {
+            if id == IDC_FIRST_RESULT {
+                state.jump_first_result();
+            } else if id == IDC_SEARCH_EDIT && code == EN_CHANGE {
                 let mut buf = [0u16; 256];
                 let len = GetWindowTextW(state.search_hwnd, buf.as_mut_ptr(), buf.len() as i32);
                 state.search_text = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
@@ -2128,6 +2251,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_LBUTTONDOWN => {
             let x = loword_i16(lparam);
             let y = hiword_i16(lparam);
+            state.last_click_toggle = None;
             SetFocus(hwnd);
             let tb = state.toggle_btn_rect();
             let fb = state.follow_btn_rect();
@@ -2174,12 +2298,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 && !hit_rect(ab, x, y)
                 && !hit_rect(amb, x, y)
             {
+                // The first click of a double-click toggled a marker; undo it.
+                if let Some(key) = state.last_click_toggle.take() {
+                    if !state.collected.remove(&key) {
+                        state.collected.insert(key);
+                    }
+                    state.save_progress();
+                }
                 let (mx, my, mw, mh) = state.map_rect();
                 let (u, v) = state
                     .cam
                     .viewport_to_uv((x - mx) as f64, (y - my) as f64, mw as f64, mh as f64);
-                let (gx, gy) = uv_to_game(u, v);
-                state.set_waypoint(gx, gy);
+                if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                    let (gx, gy) = uv_to_game(u, v);
+                    state.set_waypoint(gx, gy);
+                }
             }
             0
         }
@@ -2193,6 +2326,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     state.handle_click(x, y, false);
                 } else {
                     state.save_progress();
+                    state.update_hover(x, y);
                 }
             }
             0
@@ -2213,7 +2347,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     mw as f64,
                     mh as f64,
                 );
-                state.add_custom_pin_at(u, v);
+                if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                    state.add_custom_pin_at(u, v);
+                }
             } else {
                 state.handle_click(x, y, true);
             }
@@ -2235,6 +2371,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 state.cam.clamp();
                 state.drag_last_x = x;
                 state.drag_last_y = y;
+                state.update_hover(x, y);
                 state.invalidate();
             } else {
                 let prev_row = state.hovered_row;
@@ -2290,10 +2427,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 x if x == VK_RETURN => {
                     // Jump to first matched marker if searching
-                    if let Some(ListRow::Marker(mi)) = state.list_rows.iter().find(|r| matches!(r, ListRow::Marker(_))) {
-                        let mi = *mi;
-                        state.jump_to_marker(mi);
-                    }
+                    state.jump_first_result();
                 }
                 0x44 => {
                     // D -> Day/Night toggle
@@ -2362,6 +2496,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             state.save_progress();
             state.tiles.shutdown();
             state.screenshots.shutdown();
+            if let Ok(exe) = std::env::current_exe() {
+                update::spawn_swap_on_exit(&exe);
+            }
             DestroyWindow(hwnd);
             0
         }
@@ -2377,15 +2514,25 @@ fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    let mut dpi_scale = {
+        let d = unsafe { GetDpiForSystem() } as f32 / 96.0;
+        if d.is_finite() && d > 0.0 { d } else { 1.0 }
+    };
 
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
     let progress_path = exe_dir.join("progress.json");
-    let progress = UserProgress::load(&progress_path);
+    let (progress, load_warning) = UserProgress::load(&progress_path);
 
     let client = Arc::new(HttpClient::new().expect("WinHTTP init failed"));
+    if let Ok(exe_path) = std::env::current_exe() {
+        let version = env!("CARGO_PKG_VERSION").to_string();
+        std::thread::spawn(move || {
+            let _ = update::check_and_stage(&exe_path, &version);
+        });
+    }
 
     let class_name = to_wide("GTAVIMapNativeClass");
     let title = to_wide("GTA VI Collectible Tracker");
@@ -2415,8 +2562,8 @@ fn main() {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1280,
-            800,
+            (1280.0 * dpi_scale) as i32,
+            (800.0 * dpi_scale) as i32,
             ptr::null_mut(),
             ptr::null_mut(),
             hinst,
@@ -2426,11 +2573,26 @@ fn main() {
     if hwnd.is_null() {
         return;
     }
+    let win_dpi = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
+    if win_dpi.is_finite() && win_dpi > 0.0 && (win_dpi - dpi_scale).abs() > 0.001 {
+        dpi_scale = win_dpi;
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                0,
+                0,
+                (1280.0 * dpi_scale) as i32,
+                (800.0 * dpi_scale) as i32,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
 
     let text_scale = sanitize_text_scale(progress.text_scale);
-    let font_regular = unsafe { make_font((15.0 * text_scale).round().max(6.0) as i32, false) };
-    let font_bold = unsafe { make_font((15.0 * text_scale).round().max(6.0) as i32, true) };
-    let font_small = unsafe { make_font((13.0 * text_scale).round().max(6.0) as i32, false) };
+    let font_regular = unsafe { make_font((15.0 * text_scale * dpi_scale).round().max(6.0) as i32, false) };
+    let font_bold = unsafe { make_font((15.0 * text_scale * dpi_scale).round().max(6.0) as i32, true) };
+    let font_small = unsafe { make_font((13.0 * text_scale * dpi_scale).round().max(6.0) as i32, false) };
     let edit_bg_brush = unsafe { CreateSolidBrush(rgb_to_colorref(COL_BG)) };
 
     let edit_cls = to_wide("EDIT");
@@ -2511,6 +2673,7 @@ fn main() {
         search_hwnd,
         slider_hwnd,
         text_scale,
+        dpi_scale,
         waypoint: progress.waypoint,
         font_regular,
         font_bold,
@@ -2522,7 +2685,9 @@ fn main() {
         data: MapData::default(),
         pending_data: Arc::new(Mutex::new(None)),
         data_force_refresh: false,
-        loading_msg: "Starting...".into(),
+        loading_msg: load_warning
+            .clone()
+            .unwrap_or_else(|| "Starting...".into()),
         exe_dir,
         progress_path,
         collected: progress.collected,
@@ -2558,7 +2723,12 @@ fn main() {
         pending_save_sync: Arc::new(Mutex::new(None)),
         last_synced_save: None,
         save_sync_in_flight: false,
+        save_sync_retry_at: None,
         save_summary: None,
+        save_blocked: load_warning.is_some(),
+        load_warning,
+        categories_migrated: progress.categories_migrated,
+        last_click_toggle: None,
         trail: PlayerTrail::default(),
         show_trail: true,
         custom_pins: progress.custom_pins.clone(),
@@ -2593,10 +2763,18 @@ fn main() {
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
 
+        let accel = ACCEL { fVirt: 1, key: VK_RETURN as u16, cmd: IDC_FIRST_RESULT as u16 };
+        let accel_table = CreateAcceleratorTableW(&accel, 1);
         let mut msg = std::mem::zeroed::<MSG>();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            if !accel_table.is_null() && TranslateAcceleratorW(hwnd, accel_table, &msg) != 0 {
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        if !accel_table.is_null() {
+            DestroyAcceleratorTable(accel_table);
         }
 
         // Clean up boxed state and GDI handles.
@@ -2622,6 +2800,14 @@ mod font_scale_tests {
         assert_eq!(sanitize_text_scale(0.5), TEXT_SCALE_MIN);
         assert_eq!(sanitize_text_scale(9.0), TEXT_SCALE_MAX);
         assert_eq!(sanitize_text_scale(1.5), 1.5);
+    }
+
+    #[test]
+    fn scaled_px_combines_text_and_dpi_scales() {
+        assert_eq!(scaled_px(100, 1.0, 1.0), 100);
+        assert_eq!(scaled_px(100, 1.0, 1.25), 125);
+        assert_eq!(scaled_px(100, 2.0, 1.0), 200);
+        assert_eq!(scaled_px(26, 0.75, 1.5), 29);
     }
 
     #[test]

@@ -107,6 +107,9 @@ impl HttpClient {
                 break;
             }
             let old_len = out.len();
+            if old_len.saturating_add(avail as usize) > 64 * 1024 * 1024 {
+                return Err("response too large".into());
+            }
             out.resize(old_len + avail as usize, 0);
             let mut read: u32 = 0;
             if unsafe { WinHttpReadData(req, out[old_len..].as_mut_ptr().cast(), avail, &mut read) }

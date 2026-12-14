@@ -289,6 +289,12 @@ impl PixelCanvas {
             if let Some(m) = data.markers.get(special) {
                 let cat = &data.categories[m.cat_idx];
                 let is_found = collected.contains(&m.key);
+                if !enabled_cats.contains(&cat.key) {
+                    continue;
+                }
+                if is_found && hide_collected && !is_permanent_category(cat) && Some(special) != selected {
+                    continue;
+                }
                 let (sx, sy) = cam.uv_to_viewport(m.u, m.v, w, h);
                 if sx >= -16.0 && sy >= -16.0 && sx <= w + 16.0 && sy <= h + 16.0 {
                     let cx = sx.round() as i32;
@@ -398,6 +404,42 @@ impl PixelCanvas {
     }
 
     fn draw_line_px(&mut self, a: (f64, f64), b: (f64, f64), color: u32) {
+        // Clip to the canvas first (Liang-Barsky): route and trail segments
+        // can span tens of thousands of off-screen pixels at high zoom, and
+        // stepping through all of them every repaint is wasted work.
+        let (minx, miny) = (-1.0f64, -1.0f64);
+        let (maxx, maxy) = (self.width as f64, self.height as f64);
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let (mut t0, mut t1) = (0.0f64, 1.0f64);
+        for (p, q) in [(-dx, a.0 - minx), (dx, maxx - a.0), (-dy, a.1 - miny), (dy, maxy - a.1)] {
+            if p == 0.0 {
+                if q < 0.0 {
+                    return;
+                }
+            } else {
+                let r = q / p;
+                if p < 0.0 {
+                    if r > t1 {
+                        return;
+                    }
+                    if r > t0 {
+                        t0 = r;
+                    }
+                } else {
+                    if r < t0 {
+                        return;
+                    }
+                    if r < t1 {
+                        t1 = r;
+                    }
+                }
+            }
+        }
+        let (ax, ay) = (a.0 + dx * t0, a.1 + dy * t0);
+        let (bx, by) = (a.0 + dx * t1, a.1 + dy * t1);
+        let a = (ax, ay);
+        let b = (bx, by);
         let dist = (b.0 - a.0).hypot(b.1 - a.1);
         let steps = (dist.ceil() as usize).max(1);
         for i in 0..=steps {
@@ -659,6 +701,8 @@ mod tests {
                 u: 0.5,
                 v: 0.5,
             }],
+            warning: None,
+            key_aliases: std::collections::HashMap::new(),
         }
     }
 
@@ -728,6 +772,16 @@ mod tests {
         c.draw_waypoint(&cam, gx, gy, 9);
         assert_eq!(c.pixels[32 * 64 + 32], 0x00FF_FFFF); // white center
         assert_eq!(c.pixels[38 * 64 + 32], 0x002E_E6C8); // teal head below center
+    }
+
+    #[test]
+    fn clipped_line_stops_at_its_real_endpoint() {
+        let mut c = PixelCanvas::new();
+        c.resize(100, 50);
+        c.draw_line_px((-100.0, 25.0), (20.0, 25.0), 0x00FF_0000);
+        assert_eq!(c.pixels[25 * 100 + 10], 0x00FF_0000);
+        assert_eq!(c.pixels[25 * 100 + 50], DAY_BG);
+        assert_eq!(c.pixels[25 * 100 + 99], DAY_BG);
     }
 
     #[test]

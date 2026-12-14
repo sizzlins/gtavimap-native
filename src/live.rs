@@ -180,6 +180,9 @@ impl LiveTracker {
         self.access_denied = false;
         self.attached_at = None;
         self.cam_fwd = None;
+        self.mod_waypoint = None;
+        self.mod_done.clear();
+        self.mod_file_mtime = None;
     }
 
     /// Poll live player position (every call) and latest save header (every 3s).
@@ -285,26 +288,30 @@ impl LiveTracker {
         if let Some(path) = self.mod_file.as_ref() {
             let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
             if mtime != self.mod_file_mtime {
-                self.mod_file_mtime = mtime;
                 if let Ok(bytes) = fs::read(path) {
-                    if let Some(done) = parse_mod_storage(&bytes) {
-                        if done != self.mod_done {
-                            self.mod_done = done;
-                            self.mod_done_dirty = true;
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        // Only now consume this mtime: a failed read or parse
+                        // retries next poll instead of losing the update.
+                        self.mod_file_mtime = mtime;
+                        if let Some(done) = parse_mod_storage_value(&v) {
+                            if done != self.mod_done {
+                                self.mod_done = done;
+                                self.mod_done_dirty = true;
+                            }
                         }
-                    }
-                    // A yaw left over from an earlier session would point the wrong way.
-                    let fresh = matches!((mtime, self.attached_at), (Some(m), Some(a)) if m >= a);
-                    let cam_fwd = parse_mod_cam_yaw(&bytes).filter(|_| fresh).map(yaw_to_fwd);
-                    if cam_fwd != self.cam_fwd {
-                        self.cam_fwd = cam_fwd;
-                        changed = true;
-                    }
-                    if fresh {
-                        if let Some(wp) = parse_mod_waypoint(&bytes) {
-                            if self.mod_waypoint != Some(wp) {
-                                self.mod_waypoint = Some(wp);
-                                changed = true;
+                        // A yaw left over from an earlier session would point the wrong way.
+                        let fresh = matches!((mtime, self.attached_at), (Some(m), Some(a)) if m >= a);
+                        let cam_fwd = parse_mod_cam_yaw_value(&v).filter(|_| fresh).map(yaw_to_fwd);
+                        if cam_fwd != self.cam_fwd {
+                            self.cam_fwd = cam_fwd;
+                            changed = true;
+                        }
+                        if fresh {
+                            if let Some(wp) = parse_mod_waypoint_value(&v) {
+                                if self.mod_waypoint != Some(wp) {
+                                    self.mod_waypoint = Some(wp);
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -465,12 +472,17 @@ impl LiveTracker {
             let mut guard = 0u32;
             while ptr_ok(node) && guard < 64 {
                 if !self.read_mem(node as usize, &mut node_buf) {
-                    break;
+                    // Partial snapshot: the caller must keep its old baseline,
+                    // or missing entries look like un-collect then re-collect.
+                    return None;
                 }
                 let key = u32::from_le_bytes(node_buf[0..4].try_into().unwrap());
                 let val = u64::from_le_bytes(node_buf[8..16].try_into().unwrap());
                 let next = u64::from_le_bytes(node_buf[16..24].try_into().unwrap());
-                if ptr_ok(val) && self.read_mem(val as usize, &mut obj_buf) {
+                if ptr_ok(val) {
+                    if !self.read_mem(val as usize, &mut obj_buf) {
+                        return None;
+                    }
                     let vt = u64::from_le_bytes(obj_buf[0..8].try_into().unwrap());
                     let kind = self.classify_collectable_vtable(vt);
                     let cnt = collectable_found_count(kind, &obj_buf);
@@ -481,6 +493,10 @@ impl LiveTracker {
                 }
                 node = next;
                 guard += 1;
+            }
+            if node != 0 {
+                // Chain too long or a garbage non-null pointer: snapshot would be partial.
+                return None;
             }
         }
         Some(found)
@@ -522,23 +538,20 @@ impl LiveTracker {
 }
 
 /// Parse VISE storage `{"done_json": "[\"0179139d\", ...]", ...}` written by `gtavimap_sync.luau`.
-fn parse_mod_storage(bytes: &[u8]) -> Option<HashSet<u32>> {
-    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+fn parse_mod_storage_value(v: &serde_json::Value) -> Option<HashSet<u32>> {
     let ids: Vec<String> = serde_json::from_str(v.get("done_json")?.as_str()?).ok()?;
     Some(ids.iter().filter_map(|h| u32::from_str_radix(h, 16).ok()).collect())
 }
 
 /// Parse the camera yaw (degrees) the mod stores as `"cam_yaw": "-87.5"`.
-fn parse_mod_cam_yaw(bytes: &[u8]) -> Option<f64> {
-    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+fn parse_mod_cam_yaw_value(v: &serde_json::Value) -> Option<f64> {
     v.get("cam_yaw")?.as_str()?.parse::<f64>().ok().filter(|y| y.is_finite())
 }
 
 /// Parse the mod's `"waypoint"` report: `"x,y"` for an active destination or
 /// `"none"` when the game has none. `None` (outer) means the key is absent,
 /// so older sync mods simply never report and the saved pin stands.
-fn parse_mod_waypoint(bytes: &[u8]) -> Option<Option<(f64, f64)>> {
-    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+fn parse_mod_waypoint_value(v: &serde_json::Value) -> Option<Option<(f64, f64)>> {
     let raw = v.get("waypoint")?.as_str()?;
     if raw.is_empty() || raw == "none" {
         return Some(None);
@@ -939,7 +952,7 @@ fn infer_chapter(mission: &str) -> Option<u8> {
 
 fn read_latest_save(larp_root: &Path, title_id: &str) -> Option<SaveInfo> {
     let save_dir = larp_root.join("data").join(title_id).join(SAVE_TITLE_SUBDIR);
-    let mut newest: Option<(SystemTime, String, PathBuf)> = None;
+    let mut candidates: Vec<(SystemTime, String, PathBuf)> = Vec::new();
 
     for slot_entry in fs::read_dir(&save_dir).ok()?.flatten() {
         let slot_name = slot_entry.file_name().to_string_lossy().into_owned();
@@ -962,37 +975,40 @@ fn read_latest_save(larp_root: &Path, title_id: &str) -> Option<SaveInfo> {
             let hdr = ver.path().join("0");
             let Ok(meta) = fs::metadata(&hdr) else { continue };
             let Ok(mtime) = meta.modified() else { continue };
-            if newest.as_ref().map_or(true, |(best_t, _, _)| mtime > *best_t) {
-                newest = Some((mtime, slot_label.clone(), hdr));
-            }
+            candidates.push((mtime, slot_label.clone(), hdr));
         }
     }
 
-    let (modified, slot, hdr_path) = newest?;
-    let mut buf = [0u8; 0x160];
+    // Newest first, but a corrupt or truncated newest header must not hide
+    // older valid slots: take the first candidate whose title parses.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
     use std::io::Read;
-    let mut f = fs::File::open(&hdr_path).ok()?;
-    let n = f.read(&mut buf).ok()?;
-    let raw_title = parse_asav_title(&buf[..n])?;
-    let completion_pct = if n >= 0x15C {
-        let v = f32::from_le_bytes([buf[0x158], buf[0x159], buf[0x15A], buf[0x15B]]);
-        if v.is_finite() { v } else { 0.0 }
-    } else {
-        0.0
-    };
-    let clean_mission = raw_title
-        .trim_start_matches("(Autosave)")
-        .trim()
-        .to_string();
-    let chapter_hint = infer_chapter(&clean_mission);
-    Some(SaveInfo {
-        mission: clean_mission,
-        slot,
-        chapter_hint,
-        completion_pct,
-        path: hdr_path,
-        modified,
-    })
+    for (modified, slot, hdr_path) in candidates {
+        let mut buf = [0u8; 0x160];
+        let Ok(mut f) = fs::File::open(&hdr_path) else { continue };
+        let Ok(n) = f.read(&mut buf) else { continue };
+        let Some(raw_title) = parse_asav_title(&buf[..n]) else { continue };
+        let completion_pct = if n >= 0x15C {
+            let v = f32::from_le_bytes([buf[0x158], buf[0x159], buf[0x15A], buf[0x15B]]);
+            if v.is_finite() { v } else { 0.0 }
+        } else {
+            0.0
+        };
+        let clean_mission = raw_title
+            .trim_start_matches("(Autosave)")
+            .trim()
+            .to_string();
+        let chapter_hint = infer_chapter(&clean_mission);
+        return Some(SaveInfo {
+            mission: clean_mission,
+            slot,
+            chapter_hint,
+            completion_pct,
+            path: hdr_path,
+            modified,
+        });
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1001,28 +1017,36 @@ mod tests {
 
     #[test]
     fn parse_mod_storage_reads_done_ids() {
-        let file = br#"{"done_json":"[\"0179139d\",\"9164bfef\"]"}"#;
-        assert_eq!(parse_mod_storage(file).unwrap(), HashSet::from([0x0179_139D, 0x9164_BFEF]));
-        assert!(parse_mod_storage(br#"{"seq":0}"#).is_none());
+        let v: serde_json::Value =
+            serde_json::from_slice(br#"{"done_json":"[\"0179139d\",\"9164bfef\"]"}"#).unwrap();
+        assert_eq!(parse_mod_storage_value(&v).unwrap(), HashSet::from([0x0179_139D, 0x9164_BFEF]));
+        let v: serde_json::Value = serde_json::from_slice(br#"{"seq":0}"#).unwrap();
+        assert!(parse_mod_storage_value(&v).is_none());
     }
 
     #[test]
     fn parse_mod_cam_yaw_reads_yaw_and_maps_rage_heading() {
-        let file = br#"{"done_json":"[]","cam_yaw":"90.0"}"#;
-        let (x, y) = yaw_to_fwd(parse_mod_cam_yaw(file).unwrap());
+        let v: serde_json::Value =
+            serde_json::from_slice(br#"{"done_json":"[]","cam_yaw":"90.0"}"#).unwrap();
+        let (x, y) = yaw_to_fwd(parse_mod_cam_yaw_value(&v).unwrap());
         assert!((x + 1.0).abs() < 1e-9 && y.abs() < 1e-9, "90 deg faces West: ({x}, {y})");
-        assert!(parse_mod_cam_yaw(br#"{"done_json":"[]"}"#).is_none());
+        let v: serde_json::Value = serde_json::from_slice(br#"{"done_json":"[]"}"#).unwrap();
+        assert!(parse_mod_cam_yaw_value(&v).is_none());
     }
 
     #[test]
     fn parse_mod_waypoint_reports_active_cleared_and_absent() {
-        assert_eq!(parse_mod_waypoint(br#"{"done_json":"[]"}"#), None);
-        assert_eq!(parse_mod_waypoint(br#"{"waypoint":"none"}"#), Some(None));
+        let wp = |b: &[u8]| {
+            let v: serde_json::Value = serde_json::from_slice(b).unwrap();
+            parse_mod_waypoint_value(&v)
+        };
+        assert_eq!(wp(br#"{"done_json":"[]"}"#), None);
+        assert_eq!(wp(br#"{"waypoint":"none"}"#), Some(None));
         assert_eq!(
-            parse_mod_waypoint(br#"{"waypoint":"-525.3,1016.6"}"#),
+            wp(br#"{"waypoint":"-525.3,1016.6"}"#),
             Some(Some((-525.3, 1016.6)))
         );
-        assert_eq!(parse_mod_waypoint(br#"{"waypoint":"garbage"}"#), None);
+        assert_eq!(wp(br#"{"waypoint":"garbage"}"#), None);
     }
 
     #[test]

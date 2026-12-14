@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -39,6 +40,10 @@ const SHOT_WORKERS: usize = 4;
 /// Tooltip previews render <= 360px wide; downscaling on decode plus the
 /// byte budget above keeps screenshot RAM bounded.
 const MAX_SHOT_PREVIEW_W: u32 = 360;
+/// Failed fetches retry after this long instead of staying blank until restart.
+const RETRY_COOLDOWN: Duration = Duration::from_secs(60);
+/// Disk budget for the tile cache; pruned oldest-first at startup.
+const TILE_DISK_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Tile budget for a view showing `visible` tiles: the visible set, plus
 /// room for the parent tiles used as fallbacks while children load
@@ -79,7 +84,7 @@ struct SharedState {
     /// Live cap from the current view, at most `MAX_MEM_TILES`.
     tile_budget: usize,
     in_flight: HashSet<TileKey>,
-    failed: HashSet<TileKey>,
+    failed: HashMap<TileKey, Instant>,
     queue: VecDeque<TileKey>,
     shutdown: bool,
 }
@@ -101,12 +106,14 @@ impl TileManager {
                 lru_clock: 0,
                 tile_budget: MAX_MEM_TILES,
                 in_flight: HashSet::new(),
-                failed: HashSet::new(),
+                failed: HashMap::new(),
                 queue: VecDeque::new(),
                 shutdown: false,
             }),
             Condvar::new(),
         ));
+
+        prune_tile_cache(&cache_dir);
 
         for _ in 0..WORKER_THREADS {
             let st = Arc::clone(&state);
@@ -131,7 +138,12 @@ impl TileManager {
             }
             return Some(tile);
         }
-        if !st.in_flight.contains(&key) && !st.failed.contains(&key) {
+        let failed_recently = st
+            .failed
+            .get(&key)
+            .is_some_and(|t| t.elapsed() < RETRY_COOLDOWN);
+        if !st.in_flight.contains(&key) && !failed_recently {
+            st.failed.remove(&key);
             st.in_flight.insert(key);
             // Push to front so most recently visible tiles load first.
             st.queue.push_front(key);
@@ -180,6 +192,37 @@ impl TileManager {
     }
 }
 
+// shortcut: pruning runs at startup only, so one very long session can still
+// exceed the budget; upgrade to periodic pruning if disk use is ever reported.
+fn prune_tile_cache(cache_dir: &PathBuf) {
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total: u64 = 0;
+    for style in ["day", "night"] {
+        let Ok(z_dirs) = fs::read_dir(cache_dir.join(style)) else { continue };
+        for z in z_dirs.flatten() {
+            let Ok(entries) = fs::read_dir(z.path()) else { continue };
+            for f in entries.flatten() {
+                let Ok(meta) = f.metadata() else { continue };
+                let Ok(mtime) = meta.modified() else { continue };
+                total += meta.len();
+                files.push((mtime, meta.len(), f.path()));
+            }
+        }
+    }
+    if total <= TILE_DISK_BUDGET_BYTES {
+        return;
+    }
+    files.sort_by_key(|(t, _, _)| *t);
+    for (_, size, path) in files {
+        if total <= TILE_DISK_BUDGET_BYTES {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
+}
+
 fn worker_loop(
     state: Arc<(Mutex<SharedState>, Condvar)>,
     client: Arc<HttpClient>,
@@ -209,25 +252,30 @@ fn worker_loop(
             .join(key.z.to_string())
             .join(format!("{}_{}.jpg", key.x, key.y));
 
-        let bytes_res = if let Ok(b) = fs::read(&disk_path) {
-            if !b.is_empty() {
-                Ok(b)
-            } else {
-                Err("empty cached tile".into())
-            }
-        } else {
-            let url_path = format!("/assets/gtavi/{style}/{}/{}_{}.jpg", key.z, key.x, key.y);
-            let res = client.get_https(TILE_HOST, &url_path);
-            if let Ok(ref b) = res {
-                if let Some(parent) = disk_path.parent() {
-                    let _ = fs::create_dir_all(parent);
+        // Decode first, persist second: bad bytes (an HTML error page or a
+        // truncated download) must never poison the disk cache. A bad disk
+        // entry is deleted and refetched once instead of failing forever.
+        let decoded = (|| -> Option<DecodedTile> {
+            if let Ok(b) = fs::read(&disk_path) {
+                if !b.is_empty() {
+                    if let Some(t) = decode_jpeg_bgra(&b) {
+                        return Some(t);
+                    }
                 }
-                let _ = fs::write(&disk_path, b);
+                let _ = fs::remove_file(&disk_path);
             }
-            res
-        };
-
-        let decoded = bytes_res.ok().and_then(|b| decode_jpeg_bgra(&b));
+            let url_path = format!("/assets/gtavi/{style}/{}/{}_{}.jpg", key.z, key.x, key.y);
+            let b = client.get_https(TILE_HOST, &url_path).ok()?;
+            let t = decode_jpeg_bgra(&b)?;
+            if let Some(parent) = disk_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let tmp = disk_path.with_extension("jpg.tmp");
+            if fs::write(&tmp, &b).is_ok() {
+                let _ = fs::rename(&tmp, &disk_path);
+            }
+            Some(t)
+        })();
 
         {
             let mut st = lock.lock().unwrap();
@@ -245,7 +293,10 @@ fn worker_loop(
                     }
                 }
             } else {
-                st.failed.insert(key);
+                if st.failed.len() > 8192 {
+                    st.failed.clear();
+                }
+                st.failed.insert(key, Instant::now());
             }
         }
     }
@@ -254,10 +305,15 @@ fn worker_loop(
 fn decode_jpeg_bgra(bytes: &[u8]) -> Option<DecodedTile> {
     let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
     let mut decoder = JpegDecoder::new_with_options(bytes, opts);
-    let raw = decoder.decode().ok()?;
+    // info() is empty until headers are parsed; parse them before checking size.
+    decoder.decode_headers().ok()?;
     let info = decoder.info()?;
     let w = info.width as usize;
     let h = info.height as usize;
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return None;
+    }
+    let raw = decoder.decode().ok()?;
     if raw.len() < w * h * 4 {
         return None;
     }
@@ -281,7 +337,7 @@ struct ShotState {
     /// Sum of decoded pixel bytes currently cached, for the byte budget.
     cache_bytes: usize,
     in_flight: HashSet<String>,
-    failed: HashSet<String>,
+    failed: HashMap<String, Instant>,
     queue: VecDeque<String>,
     shutdown: bool,
 }
@@ -338,7 +394,7 @@ impl ScreenshotCache {
                 lru_clock: 0,
                 cache_bytes: 0,
                 in_flight: HashSet::new(),
-                failed: HashSet::new(),
+                failed: HashMap::new(),
                 queue: VecDeque::new(),
                 shutdown: false,
             }),
@@ -368,9 +424,14 @@ impl ScreenshotCache {
             }
             return Some(img);
         }
-        if st.failed.contains(rel_path) {
+        if st
+            .failed
+            .get(rel_path)
+            .is_some_and(|t| t.elapsed() < RETRY_COOLDOWN)
+        {
             return None;
         }
+        st.failed.remove(rel_path);
         if st.in_flight.contains(rel_path) {
             // If already queued as a low-priority prefetch, bump it to the front.
             if let Some(pos) = st.queue.iter().position(|k| k == rel_path) {
@@ -401,9 +462,13 @@ impl ScreenshotCache {
         }
         let (lock, cvar) = &*self.state;
         let mut st = lock.lock().unwrap();
+        let failed_recently = st
+            .failed
+            .get(rel_path)
+            .is_some_and(|t| t.elapsed() < RETRY_COOLDOWN);
         if st.cache.contains_key(rel_path)
             || st.in_flight.contains(rel_path)
-            || st.failed.contains(rel_path)
+            || failed_recently
             || st.queue.len() >= 12
         {
             return;
@@ -416,7 +481,11 @@ impl ScreenshotCache {
 
     pub fn is_failed(&self, rel_path: &str) -> bool {
         let (lock, _) = &*self.state;
-        lock.lock().unwrap().failed.contains(rel_path)
+        lock.lock()
+            .unwrap()
+            .failed
+            .get(rel_path)
+            .is_some_and(|t| t.elapsed() < RETRY_COOLDOWN)
     }
 
     pub fn shutdown(&self) {
@@ -458,23 +527,26 @@ fn shot_worker(
             .replace(['\\', ':', '*', '?', '"', '<', '>', '|'], "_");
         let disk_path = cache_dir.join(&safe_name);
 
-        let bytes_res = if let Ok(b) = fs::read(&disk_path) {
-            if !b.is_empty() {
-                Ok(b)
-            } else {
-                Err("empty cached screenshot".into())
+        // Same heal-on-decode-failure pattern as the tile worker.
+        let decoded = (|| -> Option<DecodedTile> {
+            if let Ok(b) = fs::read(&disk_path) {
+                if !b.is_empty() {
+                    if let Some(t) = decode_screenshot(&b) {
+                        return Some(t);
+                    }
+                }
+                let _ = fs::remove_file(&disk_path);
             }
-        } else {
             let url_path = format!("/gta6/{}", rel.trim_start_matches('/'));
-            let res = client.get_https(SCREENSHOT_HOST, &url_path);
-            if let Ok(ref b) = res {
-                let _ = fs::create_dir_all(&cache_dir);
-                let _ = fs::write(&disk_path, b);
+            let b = client.get_https(SCREENSHOT_HOST, &url_path).ok()?;
+            let t = decode_screenshot(&b)?;
+            let _ = fs::create_dir_all(&cache_dir);
+            let tmp = disk_path.with_extension("img.tmp");
+            if fs::write(&tmp, &b).is_ok() {
+                let _ = fs::rename(&tmp, &disk_path);
             }
-            res
-        };
-
-        let decoded = bytes_res.ok().and_then(|b| decode_webp_bgra(&b));
+            Some(t)
+        })();
 
         {
             let mut st = lock.lock().unwrap();
@@ -488,9 +560,45 @@ fn shot_worker(
                     }
                 }
             } else {
-                st.failed.insert(rel);
+                if st.failed.len() > 8192 {
+                    st.failed.clear();
+                }
+                st.failed.insert(rel, Instant::now());
             }
         }
+    }
+}
+
+/// Screenshots arrive as WebP or JPEG depending on the dataset entry. Sniff
+/// the magic bytes instead of assuming WebP, and downscale JPEGs to the same
+/// preview width the WebP path uses.
+fn decode_screenshot(bytes: &[u8]) -> Option<DecodedTile> {
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        decode_jpeg_bgra(bytes).map(downscale_shot)
+    } else {
+        decode_webp_bgra(bytes)
+    }
+}
+
+fn downscale_shot(tile: DecodedTile) -> DecodedTile {
+    if tile.width <= MAX_SHOT_PREVIEW_W {
+        return tile;
+    }
+    let dw = MAX_SHOT_PREVIEW_W as usize;
+    let dh = (((tile.height as u64 * dw as u64) / tile.width as u64).max(1)) as usize;
+    let tw = tile.width as usize;
+    let mut pixels = Vec::with_capacity(dw * dh);
+    for dy in 0..dh {
+        let sy = ((dy as u64 * tile.height as u64) / dh as u64) as usize;
+        for dx in 0..dw {
+            let sx = ((dx as u64 * tw as u64) / dw as u64) as usize;
+            pixels.push(tile.pixels[sy * tw + sx]);
+        }
+    }
+    DecodedTile {
+        width: dw as u32,
+        height: dh as u32,
+        pixels,
     }
 }
 
@@ -619,13 +727,23 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_tiles_and_screenshots_decode() {
+        let tile = decode_jpeg_bgra(include_bytes!("../assets/waypoint-sync.jpg"))
+            .expect("JPEG tile decodes");
+        assert_eq!((tile.width, tile.height), (1600, 851));
+        let shot = decode_screenshot(include_bytes!("../assets/waypoint-sync.jpg"))
+            .expect("JPEG screenshot decodes");
+        assert!(shot.width <= MAX_SHOT_PREVIEW_W);
+    }
+
+    #[test]
     fn shot_cache_trims_by_bytes_and_keeps_newest() {
         let mut st = ShotState {
             cache: HashMap::new(),
             lru_clock: 0,
             cache_bytes: 0,
             in_flight: HashSet::new(),
-            failed: HashSet::new(),
+            failed: HashMap::new(),
             queue: VecDeque::new(),
             shutdown: false,
         };

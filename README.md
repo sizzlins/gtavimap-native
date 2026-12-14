@@ -30,7 +30,7 @@ Download the [latest release](https://github.com/sizzlins/gtavimap-native/releas
 
 - Day and Night tiles from the [Open GTA 6 Map](https://github.com/fbritoferreira/gta6) dataset (`categories.json` + `locations.json`, cached in `cache/`), to zoom 17, rendered on the CPU.
 - Collectible pins snap 1-to-1 to exact RPF native coordinates where available. Duplicate same-card pins within 30 m merge, and RNG yellow-box card pins move into Yellow loot boxes.
-- Hover a pin for its wrapped description, screenshot (`.webp`, decoded on the CPU), and distance. `$` marks cash/drug pins, and `!` marks chapter/tool locks.
+- Hover a pin for its wrapped description, screenshot (`.webp` or `.jpg`, decoded on the CPU), and distance. `$` marks cash/drug pins, and `!` marks chapter/tool locks.
 - `T` toggles a 250-point breadcrumb trail (`Shift+T` clears it), `N` jumps to the nearest uncollected pin, and `Shift` + right-click drops a custom pin with a route-distance line (`X` clears custom pins).
 - While Following, `A` (auto-open) shows the nearest marker near where you aim in a bottom-right card and rings it on the map. The menu beside the button aims with the camera (needs the VISE mod) or with your character.
 
@@ -71,14 +71,22 @@ Download the [latest release](https://github.com/sizzlins/gtavimap-native/releas
 | `R` | Reset camera |
 | `Tab` | Collapse sidebar |
 
+## Updates
+
+1. On startup GTAVIMap checks GitHub for a newer release in the background.
+2. A newer exe downloads and verifies (size and SHA-256) in the background.
+3. It swaps in on your next exit. No restart while you play.
+
+Opt out: set `GTAVIMAP_NO_UPDATE=1`.
+
 ## What it tracks
 
-Pin counts come from the current Open GTA 6 Map dataset as the app builds it: 64 categories and 8,786 pins. The Refresh button re-fetches every dataset (Open GTA 6 Map, native coordinates, card and weapon data, hash database), so counts can change after a refresh. In the sidebar, `found/total` next to a category is your own progress. A green `$` means the category pays cash, and `!` means a chapter or tool lock applies.
+Pin counts come from the current Open GTA 6 Map dataset as the app builds it: 64 categories and 8,788 pins. The Refresh button re-fetches every dataset (Open GTA 6 Map, native coordinates, card and weapon data, hash database), so counts can change after a refresh. In the sidebar, `found/total` next to a category is your own progress. A green `$` means the category pays cash, and `!` means a chapter or tool lock applies.
 
 Collectibles auto-sync from your ASAV save and from live game RAM while you play. Gang operations, robberies, stunt jumps, knife flights and under-the-bridge flights also sync from save stats. You track everything else by clicking a pin to mark it found (or unfound). Found state saves to `progress.json`.
 
 <details>
-<summary>Collectibles (4,226 pins)</summary>
+<summary>Collectibles (4,228 pins)</summary>
 
 | Category | Pins | Notes |
 | --- | ---: | --- |
@@ -87,7 +95,7 @@ Collectibles auto-sync from your ASAV save and from live game RAM while you play
 | Book swaps | 8 | Exploration and 100% progress |
 | Clothing pickups | 68 | Wearable gear and clothing pickups |
 | Cocaine flamingos | 125 | $ Destroy a white-beaked flamingo for sellable cocaine. 50 found unlocks a cheat |
-| Collectible cards | 545 | $ Sell cards and sets for milestone rewards and a trophy |
+| Collectible cards | 547 | $ Sell cards and sets for milestone rewards and a trophy |
 | Doubloons | 80 | $ Sell relics to Capt. Kenton. Needs scuba or a metal detector after the Key Lento mission |
 | Hidden packages | 297 | $ Cash, weed, coke and cash stashes |
 | Luxury watches | 43 | Wearable watch styles, plus time cheats at 10 and 20 found. Some sit in safes or hideouts |
