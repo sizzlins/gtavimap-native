@@ -292,7 +292,7 @@ impl PixelCanvas {
                 if !enabled_cats.contains(&cat.key) {
                     continue;
                 }
-                if is_found && hide_collected && !is_permanent_category(cat) {
+                if is_found && hide_collected && !is_permanent_category(cat) && Some(special) != selected {
                     continue;
                 }
                 let (sx, sy) = cam.uv_to_viewport(m.u, m.v, w, h);
@@ -436,8 +436,10 @@ impl PixelCanvas {
                 }
             }
         }
-        let a = (a.0 + dx * t0, a.1 + dy * t0);
-        let b = (a.0 + dx * t1, a.1 + dy * t1);
+        let (ax, ay) = (a.0 + dx * t0, a.1 + dy * t0);
+        let (bx, by) = (a.0 + dx * t1, a.1 + dy * t1);
+        let a = (ax, ay);
+        let b = (bx, by);
         let dist = (b.0 - a.0).hypot(b.1 - a.1);
         let steps = (dist.ceil() as usize).max(1);
         for i in 0..=steps {
@@ -700,6 +702,7 @@ mod tests {
                 v: 0.5,
             }],
             warning: None,
+            key_aliases: std::collections::HashMap::new(),
         }
     }
 
@@ -769,6 +772,16 @@ mod tests {
         c.draw_waypoint(&cam, gx, gy, 9);
         assert_eq!(c.pixels[32 * 64 + 32], 0x00FF_FFFF); // white center
         assert_eq!(c.pixels[38 * 64 + 32], 0x002E_E6C8); // teal head below center
+    }
+
+    #[test]
+    fn clipped_line_stops_at_its_real_endpoint() {
+        let mut c = PixelCanvas::new();
+        c.resize(100, 50);
+        c.draw_line_px((-100.0, 25.0), (20.0, 25.0), 0x00FF_0000);
+        assert_eq!(c.pixels[25 * 100 + 10], 0x00FF_0000);
+        assert_eq!(c.pixels[25 * 100 + 50], DAY_BG);
+        assert_eq!(c.pixels[25 * 100 + 99], DAY_BG);
     }
 
     #[test]

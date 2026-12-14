@@ -305,6 +305,8 @@ fn worker_loop(
 fn decode_jpeg_bgra(bytes: &[u8]) -> Option<DecodedTile> {
     let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
     let mut decoder = JpegDecoder::new_with_options(bytes, opts);
+    // info() is empty until headers are parsed; parse them before checking size.
+    decoder.decode_headers().ok()?;
     let info = decoder.info()?;
     let w = info.width as usize;
     let h = info.height as usize;
@@ -722,6 +724,16 @@ mod tests {
             assert!(cache.contains_key(&key(i)), "newest {i} kept");
         }
         assert!(!cache.contains_key(&key(0)));
+    }
+
+    #[test]
+    fn jpeg_tiles_and_screenshots_decode() {
+        let tile = decode_jpeg_bgra(include_bytes!("../assets/waypoint-sync.jpg"))
+            .expect("JPEG tile decodes");
+        assert_eq!((tile.width, tile.height), (1600, 851));
+        let shot = decode_screenshot(include_bytes!("../assets/waypoint-sync.jpg"))
+            .expect("JPEG screenshot decodes");
+        assert!(shot.width <= MAX_SHOT_PREVIEW_W);
     }
 
     #[test]

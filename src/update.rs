@@ -73,7 +73,7 @@ fn split_https(url: &str) -> Option<(String, String)> {
 /// Background entry point: check, download, verify, stage. Returns the new
 /// version tag when a verified update is sitting next to the exe.
 pub fn check_and_stage(current_exe: &Path, current_version: &str) -> Result<Option<String>, String> {
-    if std::env::var_os("GTAVIMAP_NO_UPDATE").is_some_and(|v| !v.is_empty() && v != "0") {
+    if updates_disabled() {
         return Ok(None);
     }
     let http = HttpClient::new()?;
@@ -107,8 +107,15 @@ pub fn check_and_stage(current_exe: &Path, current_version: &str) -> Result<Opti
 /// If an update is staged, spawn a detached batch file that waits for this
 /// process to exit, swaps the exes (old one kept as `.bak`), and deletes
 /// itself. The next manual launch is the new version.
+fn updates_disabled() -> bool {
+    std::env::var_os("GTAVIMAP_NO_UPDATE").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 pub fn spawn_swap_on_exit(current_exe: &Path) {
     use std::os::windows::process::CommandExt;
+    if updates_disabled() {
+        return;
+    }
     let staged = staged_path(current_exe);
     if !staged.exists() {
         return;
@@ -121,8 +128,12 @@ pub fn spawn_swap_on_exit(current_exe: &Path) {
         "@echo off\n\
          :wait\n\
          tasklist /FI \"PID eq {pid}\" 2>nul | findstr /C:\"{pid}\" >nul && (ping -n 3 127.0.0.1 >nul & goto wait)\n\
+         if not exist \"{staged_s}\" goto done\n\
          move /y \"{exe}\" \"{bak}\"\n\
+         if errorlevel 1 goto done\n\
          move /y \"{staged_s}\" \"{exe}\"\n\
+         if errorlevel 1 move /y \"{bak}\" \"{exe}\"\n\
+         :done\n\
          del /q \"%~f0\"\n",
         pid = std::process::id()
     );

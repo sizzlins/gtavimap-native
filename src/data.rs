@@ -86,6 +86,8 @@ pub struct MapData {
     /// Non-fatal load problems worth showing (for example native-coordinate
     /// snapping unavailable), instead of silently degrading.
     pub warning: Option<String>,
+    /// Dropped card marker key -> surviving marker key (merged duplicates / re-homed RNG pins).
+    pub key_aliases: HashMap<String, String>,
 }
 
 /// Hard cap on user-dropped pins so Shift+Right-Click spam cannot bloat progress.json.
@@ -131,6 +133,10 @@ pub struct UserProgress {
     /// Last waypoint sent to the game (game-world x, y), shown as a pin.
     #[serde(default)]
     pub waypoint: Option<(f64, f64)>,
+    /// Legacy enabled_categories keys have been expanded once; prevents re-expanding
+    /// `vehicle` (which is both a legacy parent and a current category) every launch.
+    #[serde(default)]
+    pub categories_migrated: bool,
 }
 
 fn default_text_scale() -> f32 {
@@ -153,26 +159,51 @@ impl Default for UserProgress {
             aim_with_player: false,
             text_scale: 1.0,
             waypoint: None,
+            categories_migrated: false,
         }
     }
 }
 
 impl UserProgress {
-    pub fn load(path: &Path) -> Self {
+    pub fn load(path: &Path) -> (Self, Option<String>) {
         // Keep a damaged file for manual recovery instead of silently
         // becoming empty progress that the next save overwrites for good.
-        // The original is only moved aside once the backup copy succeeded.
-        let broken = |path: &Path| {
-            let corrupt = path.with_extension("json.corrupt");
-            if fs::copy(path, &corrupt).is_ok() {
-                let _ = fs::remove_file(path);
+        // Rename (not copy+delete) so the original is never lost or overwritten.
+        let broken = |path: &Path| -> (Self, Option<String>) {
+            let base = path.with_extension("json.corrupt");
+            let mut backup = base.clone();
+            let mut n = 1u32;
+            while backup.exists() {
+                let mut name = base.as_os_str().to_os_string();
+                name.push(format!(".{n}"));
+                backup = std::path::PathBuf::from(name);
+                n += 1;
             }
-            Self::default()
+            if fs::rename(path, &backup).is_ok() {
+                (Self::default(), None)
+            } else {
+                (
+                    Self::default(),
+                    Some("progress.json is damaged and could not be backed up; original kept, saving paused".into()),
+                )
+            }
         };
         match fs::read_to_string(path) {
-            Ok(s) => serde_json::from_str(&s).unwrap_or_else(|_| broken(path)),
+            Ok(s) => match serde_json::from_str::<Self>(&s) {
+                Ok(mut p) => {
+                    p.custom_pins.truncate(MAX_CUSTOM_PINS);
+                    p.custom_pins.retain(|pin| {
+                        pin.u.is_finite()
+                            && pin.v.is_finite()
+                            && (0.0..=1.0).contains(&pin.u)
+                            && (0.0..=1.0).contains(&pin.v)
+                    });
+                    (p, None)
+                }
+                Err(_) => broken(path),
+            },
             Err(_) if path.exists() => broken(path),
-            Err(_) => Self::default(),
+            Err(_) => (Self::default(), None),
         }
     }
 
@@ -238,20 +269,17 @@ fn write_cache_atomic(path: &Path, bytes: &[u8]) {
     }
 }
 
-pub(crate) fn valid_json(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(bytes).is_ok()
-}
-
 fn fetch_or_cache(
     client: &HttpClient,
     cache_dir: &Path,
     rel_path: &str,
     force_refresh: bool,
+    valid: fn(&[u8]) -> bool,
 ) -> Result<Vec<u8>, String> {
     let local_path = cache_dir.join("open_gta6").join(rel_path.replace('/', "\\"));
     if !force_refresh {
         if let Ok(bytes) = fs::read(&local_path) {
-            if !bytes.is_empty() && valid_json(&bytes) {
+            if !bytes.is_empty() && valid(&bytes) {
                 return Ok(bytes);
             }
             // Poisoned cache entry: drop it and refetch below.
@@ -260,8 +288,8 @@ fn fetch_or_cache(
     }
     let url_path = format!("{DATA_PREFIX}{}", rel_path.trim_start_matches('/'));
     let bytes = client.get_https(DATA_HOST, &url_path)?;
-    if !valid_json(&bytes) {
-        return Err(format!("invalid JSON from server for {rel_path}"));
+    if !valid(&bytes) {
+        return Err(format!("invalid data from server for {rel_path}"));
     }
     write_cache_atomic(&local_path, &bytes);
     Ok(bytes)
@@ -382,14 +410,10 @@ fn is_rng_container_desc(desc: &str) -> bool {
 fn mentions_cash_or_drugs(name: &str, desc: &str) -> bool {
     let hay = format!("{} {}", name.to_lowercase(), desc.to_lowercase());
     hay.contains('$')
-        || hay.contains("cash")
-        || hay.contains("money")
-        || hay.contains("cocaine")
-        || hay.contains("weed")
-        || hay.contains("drugs")
-        || hay.contains("meth")
-        || hay.contains("pills")
         || hay.contains("acid (drugs)")
+        || hay
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|t| matches!(t, "cash" | "money" | "cocaine" | "weed" | "drugs" | "meth" | "pills"))
 }
 
 /// Load Open GTA 6 Map categories and locations (using disk cache unless `force_refresh` is true).
@@ -398,11 +422,15 @@ pub fn load_map_data(
     cache_dir: &Path,
     force_refresh: bool,
 ) -> Result<MapData, String> {
-    let cat_bytes = fetch_or_cache(&client, cache_dir, "data/categories.json", force_refresh)?;
+    let cat_bytes = fetch_or_cache(&client, cache_dir, "data/categories.json", force_refresh, |b| {
+        serde_json::from_slice::<RawCategories>(b).is_ok()
+    })?;
     let raw_cats: RawCategories =
         serde_json::from_slice(&cat_bytes).map_err(|e| format!("categories.json: {e}"))?;
 
-    let loc_bytes = fetch_or_cache(&client, cache_dir, "data/locations.json", force_refresh)?;
+    let loc_bytes = fetch_or_cache(&client, cache_dir, "data/locations.json", force_refresh, |b| {
+        serde_json::from_slice::<Vec<RawLocation>>(b).is_ok()
+    })?;
     let raw_locs: Vec<RawLocation> =
         serde_json::from_slice(&loc_bytes).map_err(|e| format!("locations.json: {e}"))?;
 
@@ -425,16 +453,15 @@ fn apply_verified_pin_overrides(data: &mut MapData) {
     }
 }
 
-/// Normalize a card display name for spatial duplicate detection (strips trailing `(Standard)` /
-/// rarity parenthetical so `Victor Maravilla` and `Victor Maravilla (Standard)` match).
+/// Normalize a card display name for spatial duplicate detection: only a trailing
+/// `(Standard)` is ignored so `Victor Maravilla` and `Victor Maravilla (Standard)` match,
+/// while rarity variants like `Kalvyn (Underdog)` / `Kalvyn (Purple)` stay distinct.
 fn normalized_card_base(name: &str) -> String {
-    let s = name.trim().to_ascii_lowercase();
-    if let Some(open) = s.rfind('(') {
-        if s.ends_with(')') {
-            return s[..open].trim().to_string();
-        }
+    let s = name.trim().to_lowercase();
+    match s.strip_suffix("(standard)") {
+        Some(base) => base.trim_end().to_string(),
+        None => s,
     }
-    s
 }
 
 /// 1. Re-home RNG yellow-box / toolbox / mailbox pins out of `Collectible cards` (drop if
@@ -446,12 +473,15 @@ fn clean_card_pins(data: &mut MapData) {
         return;
     };
     let loot_cat = data.categories.iter().position(|c| c.key == "loot");
-    let loot_coords: Vec<(f64, f64)> = loot_cat
+    let loot_pins: Vec<(f64, f64, String)> = loot_cat
         .map(|lc| {
             data.categories[lc]
                 .marker_indices
                 .iter()
-                .map(|&i| (data.markers[i].game_x, data.markers[i].game_y))
+                .map(|&i| {
+                    let m = &data.markers[i];
+                    (m.game_x, m.game_y, m.key.clone())
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -459,16 +489,24 @@ fn clean_card_pins(data: &mut MapData) {
     let mut drop_indices: HashSet<usize> = HashSet::new();
     let mut moved_to_loot: Vec<usize> = Vec::new();
     let mut fixed_cards: Vec<usize> = Vec::new();
+    let mut aliases: HashMap<String, String> = HashMap::new();
 
     for &mi in &data.categories[card_cat].marker_indices {
         let m = &data.markers[mi];
         if m.rng_warning {
-            let near_existing_loot = loot_coords.iter().any(|&(lx, ly)| {
-                let dx = m.game_x - lx;
-                let dy = m.game_y - ly;
-                dx * dx + dy * dy <= 20.0 * 20.0
-            });
-            if near_existing_loot || loot_cat.is_none() {
+            let nearest_loot = loot_pins
+                .iter()
+                .filter_map(|(lx, ly, key)| {
+                    let dx = m.game_x - lx;
+                    let dy = m.game_y - ly;
+                    let d2 = dx * dx + dy * dy;
+                    (d2 <= 20.0 * 20.0).then_some((d2, key))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, key)) = nearest_loot {
+                aliases.insert(m.key.clone(), key.clone());
+                drop_indices.insert(mi);
+            } else if loot_cat.is_none() {
                 drop_indices.insert(mi);
             } else {
                 moved_to_loot.push(mi);
@@ -516,6 +554,10 @@ fn clean_card_pins(data: &mut MapData) {
             if data.markers[drop].desc.len() > data.markers[keep].desc.len() {
                 data.markers[keep].desc = data.markers[drop].desc.clone();
             }
+            aliases.insert(
+                data.markers[drop].key.clone(),
+                data.markers[keep].key.clone(),
+            );
             drop_indices.insert(drop);
         } else {
             kept_cards.push(mi);
@@ -546,6 +588,36 @@ fn clean_card_pins(data: &mut MapData) {
             });
         }
     }
+
+    // Follow merge chains (a kept marker can itself be dropped by a richer duplicate later)
+    // to the final surviving marker key.
+    let mut resolved: HashMap<String, String> = HashMap::with_capacity(aliases.len());
+    for (from, to) in &aliases {
+        let mut target = to.clone();
+        for _ in 0..=aliases.len() {
+            match aliases.get(&target) {
+                Some(next) if next != &target => target = next.clone(),
+                _ => break,
+            }
+        }
+        resolved.insert(from.clone(), target);
+    }
+    data.key_aliases = resolved;
+}
+
+fn rpf_group_objects(val: &serde_json::Value) -> Option<Vec<&serde_json::Value>> {
+    let objs: Vec<&serde_json::Value> = match val {
+        serde_json::Value::Array(a) => a.iter().collect(),
+        serde_json::Value::Object(_) => vec![val],
+        _ => return None,
+    };
+    if objs
+        .iter()
+        .any(|o| !o.is_object() || !o.get("markers").is_some_and(|m| m.is_array()))
+    {
+        return None;
+    }
+    Some(objs)
 }
 
 fn fetch_or_cache_rpf(
@@ -557,7 +629,7 @@ fn fetch_or_cache_rpf(
     let local_path = cache_dir.join("data").join("gtavi").join(filename);
     if !force_refresh {
         if let Ok(bytes) = fs::read(&local_path) {
-            if !bytes.is_empty() && valid_json(&bytes) {
+            if !bytes.is_empty() && parse_rpf_points(&bytes, &[]).is_some() {
                 return Some(bytes);
             }
             let _ = fs::remove_file(&local_path);
@@ -567,45 +639,41 @@ fn fetch_or_cache_rpf(
     // mirror serves the identical dataset under /GTAVIMap/.
     let url_path = format!("/GTAVIMap/data/gtavi/{filename}");
     let bytes = client.get_https(RPF_HOST, &url_path).ok()?;
-    if !valid_json(&bytes) {
+    if parse_rpf_points(&bytes, &[]).is_none() {
         return None;
     }
     write_cache_atomic(&local_path, &bytes);
     Some(bytes)
 }
 
-fn parse_rpf_points(bytes: &[u8], groups: &[&str]) -> Vec<(f64, f64)> {
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return Vec::new();
-    };
+fn parse_rpf_points(bytes: &[u8], groups: &[&str]) -> Option<Vec<(f64, f64)>> {
+    let val = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    let objs = rpf_group_objects(&val)?;
+    if !groups.is_empty() && !groups.iter().all(|g| {
+        objs.iter()
+            .any(|o| o.get("key").and_then(|k| k.as_str()) == Some(*g))
+    }) {
+        return None;
+    }
     let mut pts = Vec::new();
-    let mut push_group = |obj: &serde_json::Value| {
+    for obj in objs {
         if !groups.is_empty()
             && obj.get("key").and_then(|k| k.as_str()).is_none_or(|k| !groups.contains(&k))
         {
-            return;
+            continue;
         }
-        if let Some(arr) = obj.get("markers").and_then(|m| m.as_array()) {
-            for m in arr {
-                if let (Some(x), Some(y)) = (
-                    m.get("x").and_then(|v| v.as_f64()),
-                    m.get("y").and_then(|v| v.as_f64()),
-                ) {
-                    if x.is_finite() && y.is_finite() {
-                        pts.push((x, y));
-                    }
+        for m in obj.get("markers")?.as_array()? {
+            if let (Some(x), Some(y)) = (
+                m.get("x").and_then(|v| v.as_f64()),
+                m.get("y").and_then(|v| v.as_f64()),
+            ) {
+                if x.is_finite() && y.is_finite() {
+                    pts.push((x, y));
                 }
             }
         }
-    };
-    if let Some(arr) = val.as_array() {
-        for item in arr {
-            push_group(item);
-        }
-    } else {
-        push_group(&val);
     }
-    pts
+    Some(pts)
 }
 
 /// Greedy 1-to-1 closest-pair snapping within `max_dist_m` so neighboring pins never collapse
@@ -664,7 +732,7 @@ fn snap_to_rpf_coords(
     data: &mut MapData,
     force_refresh: bool,
 ) {
-    let mut file_cache: HashMap<(&str, &[&str]), Vec<(f64, f64)>> = HashMap::new();
+    let mut file_cache: HashMap<&str, Option<Vec<u8>>> = HashMap::new();
     let mut failed: Vec<&str> = Vec::new();
     for &(kind, files, max_dist) in RPF_SNAP_SOURCES {
         let Some(cat_idx) = data.categories.iter().position(|c| c.key == kind) else {
@@ -672,16 +740,17 @@ fn snap_to_rpf_coords(
         };
         let mut rpf_pts = Vec::new();
         for &(f, groups) in files {
-            let pts = file_cache.entry((f, groups)).or_insert_with(|| {
-                match fetch_or_cache_rpf(client, cache_dir, f, force_refresh) {
-                    Some(b) => parse_rpf_points(&b, groups),
-                    None => {
-                        failed.push(f);
-                        Vec::new()
-                    }
+            let bytes = file_cache
+                .entry(f)
+                .or_insert_with(|| fetch_or_cache_rpf(client, cache_dir, f, force_refresh));
+            match bytes.as_deref().map(|b| parse_rpf_points(b, groups)) {
+                Some(Some(pts)) => rpf_pts.extend_from_slice(&pts),
+                _ => {
+                    failed.push(f);
+                    // Bad/unexpected structure for this group: drop the cached copy so it heals.
+                    let _ = fs::remove_file(cache_dir.join("data").join("gtavi").join(f));
                 }
-            });
-            rpf_pts.extend_from_slice(pts);
+            }
         }
         let indices = data.categories[cat_idx].marker_indices.clone();
         snap_category_1to1(&mut data.markers, &indices, &rpf_pts, max_dist, kind == "card");
@@ -741,11 +810,12 @@ fn split_subcategory(kind: &str, item_type: &str, name: &str) -> Option<(String,
 /// a legacy parent key (`weapon`, `other`, `vehicle`, `gang`) expands to the
 /// parent category (if it still exists, e.g. standout `vehicle`) plus every
 /// `{parent}-*` subcategory; keys that still exist are kept as-is, unknown
-/// keys are dropped. A user who later toggles a single subcategory saves only
-/// that subcategory key, so the expansion never re-fires.
+/// keys are dropped. Expansion only runs while `run_legacy` is true (once per
+/// progress.json); valid-key filtering always runs.
 pub fn migrate_enabled_categories(
     enabled: &HashSet<String>,
     categories: &[Category],
+    run_legacy: bool,
 ) -> HashSet<String> {
     let valid: HashSet<&str> = categories.iter().map(|c| c.key.as_str()).collect();
     let mut out: HashSet<String> = enabled
@@ -753,12 +823,14 @@ pub fn migrate_enabled_categories(
         .filter(|k| valid.contains(k.as_str()))
         .cloned()
         .collect();
-    for key in enabled {
-        if SPLIT_PARENTS.contains(&key.as_str()) {
-            let prefix = format!("{key}-");
-            for c in categories {
-                if c.key == *key || c.key.starts_with(&prefix) {
-                    out.insert(c.key.clone());
+    if run_legacy {
+        for key in enabled {
+            if SPLIT_PARENTS.contains(&key.as_str()) {
+                let prefix = format!("{key}-");
+                for c in categories {
+                    if c.key == *key || c.key.starts_with(&prefix) {
+                        out.insert(c.key.clone());
+                    }
                 }
             }
         }
@@ -972,7 +1044,8 @@ mod tests {
         p.night_mode = true;
         p.save(&path).expect("save");
 
-        let loaded = UserProgress::load(&path);
+        let (loaded, warning) = UserProgress::load(&path);
+        assert!(warning.is_none());
         assert_eq!(loaded.collected.len(), 2);
         assert!(loaded.collected.contains("hidden-package-001"));
         assert!(loaded.hide_collected);
@@ -986,11 +1059,49 @@ mod tests {
         let path = dir.join("progress.json");
         fs::create_dir_all(&dir).unwrap();
         fs::write(&path, "{not json").unwrap();
-        let loaded = UserProgress::load(&path);
+        let (loaded, warning) = UserProgress::load(&path);
+        assert!(warning.is_none());
         assert!(loaded.collected.is_empty());
         let corrupt = path.with_extension("json.corrupt");
         assert_eq!(fs::read_to_string(&corrupt).unwrap(), "{not json");
         assert!(!path.exists());
+        // A second corruption must not overwrite the first backup.
+        fs::write(&path, "{second broken").unwrap();
+        let (loaded2, warning2) = UserProgress::load(&path);
+        assert!(warning2.is_none());
+        assert!(loaded2.collected.is_empty());
+        assert_eq!(fs::read_to_string(&corrupt).unwrap(), "{not json");
+        assert_eq!(
+            fs::read_to_string(path.with_extension("json.corrupt.1")).unwrap(),
+            "{second broken"
+        );
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_sanitizes_custom_pins() {
+        let dir = std::env::temp_dir().join("gtavimap_test_custom_pins");
+        let path = dir.join("progress.json");
+        fs::create_dir_all(&dir).unwrap();
+        let mut pins = vec![CustomPin { u: 1.5, v: 0.5, label: "bad".into() }];
+        for i in 1..=70 {
+            pins.push(CustomPin { u: 0.5, v: 0.5, label: format!("pin {i}") });
+        }
+        let json = serde_json::to_string(&pins).unwrap();
+        fs::write(
+            &path,
+            format!(r#"{{"collected":[],"enabled_categories":null,"custom_pins":{json}}}"#),
+        )
+        .unwrap();
+        let (loaded, warning) = UserProgress::load(&path);
+        assert!(warning.is_none());
+        // Truncated to the cap first, then the out-of-range pin is dropped.
+        assert_eq!(loaded.custom_pins.len(), MAX_CUSTOM_PINS - 1);
+        assert!(loaded.custom_pins.iter().all(|p| (0.0..=1.0).contains(&p.u)
+            && (0.0..=1.0).contains(&p.v)
+            && p.u.is_finite()
+            && p.v.is_finite()));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1140,7 +1251,7 @@ mod tests {
 
         // Legacy progress.json values expand to every subcategory of their parent.
         let legacy: HashSet<String> = HashSet::from(["weapon".into(), "other".into(), "vehicle".into(), "gone".into()]);
-        let migrated = migrate_enabled_categories(&legacy, &data.categories);
+        let migrated = migrate_enabled_categories(&legacy, &data.categories, true);
         assert_eq!(
             migrated,
             HashSet::from([
@@ -1152,7 +1263,18 @@ mod tests {
         // After migration the saved set holds subcategory keys only, so a later
         // manual toggle of one subcategory is not re-expanded.
         let only_pickup: HashSet<String> = HashSet::from(["weapon-pickup".into()]);
-        assert_eq!(migrate_enabled_categories(&only_pickup, &data.categories), only_pickup);
+        assert_eq!(migrate_enabled_categories(&only_pickup, &data.categories, true), only_pickup);
+        // Once migrated, `vehicle` means only the standout-vehicle category and must not
+        // re-expand into the vehicle subcategories on every launch.
+        let only_vehicle: HashSet<String> = HashSet::from(["vehicle".into()]);
+        assert_eq!(
+            migrate_enabled_categories(&only_vehicle, &data.categories, false),
+            only_vehicle
+        );
+        assert_eq!(
+            migrate_enabled_categories(&only_vehicle, &data.categories, true),
+            HashSet::from(["vehicle".to_string(), "vehicle-request".into(), "vehicle-spawn".into()])
+        );
     }
 
     #[test]
@@ -1237,8 +1359,39 @@ mod tests {
             {"key":"native_under_bridges","markers":[{"x":1.0,"y":2.0}]},
             {"key":"native_knife_flights","markers":[{"x":3.0,"y":4.0}]}
         ]"#;
-        assert_eq!(parse_rpf_points(bytes, &["native_under_bridges"]), vec![(1.0, 2.0)]);
-        assert_eq!(parse_rpf_points(bytes, &[]), vec![(1.0, 2.0), (3.0, 4.0)]);
+        assert_eq!(
+            parse_rpf_points(bytes, &["native_under_bridges"]),
+            Some(vec![(1.0, 2.0)])
+        );
+        assert_eq!(
+            parse_rpf_points(bytes, &[]),
+            Some(vec![(1.0, 2.0), (3.0, 4.0)])
+        );
+        // Object-shaped roots (single group) and multi-group files work too.
+        let single = br#"{"key":"native_style_magazines","markers":[{"x":5.0,"y":6.0}]}"#;
+        assert_eq!(
+            parse_rpf_points(single, &["native_style_magazines"]),
+            Some(vec![(5.0, 6.0)])
+        );
+        // Missing requested group or malformed structure fails loudly.
+        assert_eq!(parse_rpf_points(bytes, &["native_under_bridges", "native_missing"]), None);
+        assert_eq!(parse_rpf_points(bytes, &["native_missing"]), None);
+        assert_eq!(parse_rpf_points(br#""not an object""#, &[]), None);
+        assert_eq!(parse_rpf_points(br#"42"#, &[]), None);
+        assert_eq!(parse_rpf_points(br#"[{"key":"a"}]"#, &[]), None);
+        assert_eq!(parse_rpf_points(br#"[{"key":"a","markers":{}}]"#, &[]), None);
+        assert_eq!(parse_rpf_points(b"not json", &[]), None);
+    }
+
+    #[test]
+    fn mentions_cash_or_drugs_matches_whole_words_not_substrings() {
+        assert!(!mentions_cash_or_drugs("Bud: Something Falls from the Sky", ""));
+        assert!(!mentions_cash_or_drugs("", "Gas spills everywhere"));
+        assert!(!mentions_cash_or_drugs("Cashew vendor", ""));
+        assert!(mentions_cash_or_drugs("", "Safe with $1,000 in it."));
+        assert!(mentions_cash_or_drugs("", "Crystal meth stash"));
+        assert!(mentions_cash_or_drugs("Cash drop", ""));
+        assert!(mentions_cash_or_drugs("", "Acid (drugs) inside."));
     }
 
     #[test]
@@ -1282,6 +1435,7 @@ mod tests {
                 v,
             }],
             warning: None,
+            key_aliases: HashMap::new(),
         };
         apply_verified_pin_overrides(&mut data);
         let m = &data.markers[0];
@@ -1382,5 +1536,63 @@ mod tests {
         assert_eq!(survivor.screenshot, "screenshots/a.webp");
         // Loot boxes: original yellow-loot-box-001 + re-homed card-rng-solo (card-rng-dup dropped).
         assert_eq!(loots.marker_indices.len(), 2);
+        // Dropped duplicate keys alias the surviving marker.
+        assert_eq!(
+            data.key_aliases.get("card-los-santos-corkers-033").map(String::as_str),
+            Some(survivor.key.as_str())
+        );
+        assert_eq!(
+            data.key_aliases.get("card-rng-dup").map(String::as_str),
+            Some("yellow-loot-box-001")
+        );
+        // Re-homed marker keeps its key and needs no alias.
+        assert!(!data.key_aliases.contains_key("card-rng-solo"));
+    }
+
+    #[test]
+    fn clean_card_pins_keeps_rarity_variants_and_aliases_standard_merge() {
+        let kinds = vec![RawKind {
+            key: "card".into(),
+            name: "Collectible cards".into(),
+            colour: "#ffd166".into(),
+            group: "Collectibles".into(),
+        }];
+        let card = |id: &str, name: &str, x: f64, y: f64, desc: &str| RawLocation {
+            id: id.into(),
+            kind: "card".into(),
+            x,
+            y,
+            name: name.into(),
+            item_type: "Collectible card".into(),
+            description: desc.into(),
+            area: String::new(),
+            region: String::new(),
+            screenshot: None,
+        };
+        let locs = vec![
+            // Distinct rarity variants ~10 m apart must stay separate.
+            card("card-kalvyn-underdog", "Kalvyn (Underdog)", 400.0, 400.0, "underdog"),
+            card("card-kalvyn-purple", "Kalvyn (Purple)", 400.3, 400.0, "purple"),
+            // Plain vs (Standard) ~10 m apart still merges; the richer plain entry survives.
+            card("card-wokester", "Wokester", 500.0, 500.0, "longer description wins"),
+            card("card-wokester-standard", "Wokester (Standard)", 500.3, 500.0, "short"),
+        ];
+        let mut data = build_map_data(&kinds, &locs);
+        clean_card_pins(&mut data);
+        let keys: HashSet<&str> = data
+            .categories
+            .iter()
+            .flat_map(|c| c.marker_indices.iter().map(|&i| data.markers[i].key.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            HashSet::from(["card-kalvyn-underdog", "card-kalvyn-purple", "card-wokester"])
+        );
+        assert_eq!(
+            data.key_aliases.get("card-wokester-standard").map(String::as_str),
+            Some("card-wokester")
+        );
+        assert!(!data.key_aliases.contains_key("card-kalvyn-underdog"));
+        assert!(!data.key_aliases.contains_key("card-kalvyn-purple"));
     }
 }

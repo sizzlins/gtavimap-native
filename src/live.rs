@@ -494,8 +494,8 @@ impl LiveTracker {
                 node = next;
                 guard += 1;
             }
-            if ptr_ok(node) {
-                // Chain longer than the guard: snapshot would be partial.
+            if node != 0 {
+                // Chain too long or a garbage non-null pointer: snapshot would be partial.
                 return None;
             }
         }

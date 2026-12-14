@@ -6,7 +6,7 @@
 //! from the pinned commit of `alfizari/GTA-6-Save-decrypt`, SHA-256 verified,
 //! and cached under `cache/save_tool.py`.
 
-use crate::data::{valid_json, Category, Marker};
+use crate::data::{Category, Marker};
 use crate::http::HttpClient;
 use aes::Aes256;
 use ctr::cipher::{KeyIvInit, StreamCipher};
@@ -80,6 +80,9 @@ const COL_STATE_FLAGS: &str = "$0xcab27d5f";
 pub struct CryptoParams {
     pub key: [u8; 32],
     pub counter: [u8; 16],
+    /// SHA-256 state after the fixed 64-byte inner/outer prefix blocks for the integrity trailer.
+    pub inner_state: [u32; 8],
+    pub outer_state: [u32; 8],
 }
 
 #[derive(Debug, Default, Clone)]
@@ -213,9 +216,28 @@ fn parse_params(text: &str) -> Result<CryptoParams, String> {
             .collect();
         v.filter(|v| v.len() == n).ok_or_else(|| format!("bad length for {name}"))
     };
+    let hex_state = |name: &str| -> Result<[u32; 8], String> {
+        let needle = format!("{name} = (");
+        let at = text.find(&needle).ok_or_else(|| format!("missing {name}"))?;
+        let start = at + needle.len();
+        let len = text[start..].find(')').ok_or_else(|| format!("unterminated {name}"))?;
+        let vals: Vec<u32> = text[start..start + len]
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let h = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).ok_or(())?;
+                u32::from_str_radix(h, 16).map_err(|_| ())
+            })
+            .collect::<Result<Vec<u32>, ()>>()
+            .map_err(|_| format!("bad value in {name}"))?;
+        vals.try_into().map_err(|_| format!("bad length for {name}"))
+    };
     Ok(CryptoParams {
         key: hex_bytes("SAVE_KEY", 32)?.try_into().unwrap(),
         counter: hex_bytes("INITIAL_COUNTER", 16)?.try_into().unwrap(),
+        inner_state: hex_state("INNER_STATE")?,
+        outer_state: hex_state("OUTER_STATE")?,
     })
 }
 
@@ -227,15 +249,106 @@ fn f32_le(b: &[u8], off: usize) -> f32 {
     f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
-fn pkcs7_unpad(data: &[u8]) -> &[u8] {
+fn pkcs7_unpad(data: &[u8]) -> Option<&[u8]> {
     if data.is_empty() || data.len() % 16 != 0 {
-        return data;
+        return None;
     }
     let n = *data.last().unwrap() as usize;
     if n == 0 || n > 16 || data[data.len() - n..].iter().any(|&b| b as usize != n) {
-        return data;
+        return None;
     }
-    &data[..data.len() - n]
+    Some(&data[..data.len() - n])
+}
+
+/// Jenkins one-at-a-time over signed bytes with a seed, as used by the ASAV header checksum.
+fn joaat_signed(data: &[u8], seed: u32) -> u32 {
+    let mut h = seed;
+    for &b in data {
+        let c = (b as i8) as i32 as u32;
+        h = h.wrapping_add(c);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+fn header_checksum(raw: &[u8]) -> u32 {
+    let mut hdr = [0u8; HDR_LEN];
+    hdr.copy_from_slice(&raw[..HDR_LEN]);
+    hdr[0x160..0x164].fill(0);
+    joaat_signed(&hdr, 0x4BF6_72ED)
+}
+
+/// Raw SHA-256 compression matching the reference `_sha256_compress`. Hand-rolled because
+/// `sha2::compress256` sits behind sha2's off-by-default `compress` feature.
+fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
+    }
+    for i in 16..64 {
+        let (x, y) = (w[i - 15], w[i - 2]);
+        let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+        let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ (!e & g);
+        let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(s0).wrapping_add(maj);
+    }
+    for (s, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *s = s.wrapping_add(v);
+    }
+}
+
+/// SHA-256 continued from a state that has already absorbed one 64-byte block.
+fn sha256_resume(initial_state: [u32; 8], message: &[u8]) -> [u8; 32] {
+    let mut state = initial_state;
+    let total = 64 + message.len();
+    let mut padded = Vec::with_capacity(message.len() + 72);
+    padded.extend_from_slice(message);
+    padded.push(0x80);
+    let zeros = (56 + 64 - (total + 1) % 64) % 64;
+    padded.resize(padded.len() + zeros, 0);
+    padded.extend_from_slice(&(total as u64).wrapping_mul(8).to_be_bytes());
+    for chunk in padded.chunks_exact(64) {
+        sha256_compress(&mut state, chunk);
+    }
+    let mut out = [0u8; 32];
+    for (i, w) in state.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    out
+}
+
+/// Two-pass integrity trailer over `covered` (serialized header + padded ciphertext).
+fn save_tag(params: &CryptoParams, covered: &[u8]) -> [u8; 32] {
+    let inner = sha256_resume(params.inner_state, covered);
+    sha256_resume(params.outer_state, &inner)
 }
 
 const MAX_LZ4_OUTPUT: usize = 256 * 1024 * 1024;
@@ -320,6 +433,18 @@ mod lz4_tests {
     }
 
     #[test]
+    fn lz4_overlapping_match_repeats_literal() {
+        // 1 literal 'A', offset 1, match length 4 -> overlapping copy repeats 'A'.
+        assert_eq!(lz4_decompress(&[0x10, b'A', 0x01, 0x00]).unwrap(), b"AAAAA");
+    }
+
+    #[test]
+    fn lz4_rejects_truncated_offset() {
+        // Token + literal 'A' + only one offset byte.
+        assert!(lz4_decompress(&[0x10, b'A', 0x01]).is_err());
+    }
+
+    #[test]
     fn lz4_rejects_output_over_cap() {
         // 1 literal 'A', offset 1, match length extended past the output cap.
         let mut input = vec![0x1F, b'A', 1, 0];
@@ -347,6 +472,9 @@ fn decode_jsav_value(params: &CryptoParams, raw: &[u8]) -> Result<(Value, f32), 
     if hdr_size != HDR_LEN {
         return Err(format!("unexpected header size 0x{hdr_size:X}"));
     }
+    if header_checksum(raw) != u32_le(raw, 0x160) {
+        return Err("ASAV header checksum mismatch".into());
+    }
     let flags = u32_le(raw, 0x10);
     let stored = u32_le(raw, 0x168) as usize;
     let completion_pct = f32_le(raw, 0x158);
@@ -355,17 +483,26 @@ fn decode_jsav_value(params: &CryptoParams, raw: &[u8]) -> Result<(Value, f32), 
     } else {
         0
     };
-    let end = stored.min(raw.len());
-    if end < HDR_LEN + trailer {
-        return Err("ASAV payload truncated".into());
+    let end = stored;
+    if end > raw.len() || end < HDR_LEN + trailer {
+        return Err("ASAV stored length out of range".into());
+    }
+    if flags & FLAG_INTEGRITY != 0 {
+        let tag_from = end - TAG_LEN;
+        if save_tag(params, &raw[..tag_from])[..] != raw[tag_from..end] {
+            return Err("ASAV integrity trailer mismatch".into());
+        }
     }
     let ct = &raw[HDR_LEN..end - trailer];
     let comp = if flags & FLAG_ENCRYPTED != 0 {
+        if ct.is_empty() || ct.len() % 16 != 0 {
+            return Err("encrypted payload length is not a positive multiple of 16".into());
+        }
         let mut plain = ct.to_vec();
         let mut cipher = ctr::Ctr128BE::<Aes256>::new_from_slices(&params.key, &params.counter)
             .map_err(|e| e.to_string())?;
         cipher.apply_keystream(&mut plain);
-        pkcs7_unpad(&plain).to_vec()
+        pkcs7_unpad(&plain).ok_or("invalid PKCS#7 padding")?.to_vec()
     } else {
         ct.to_vec()
     };
@@ -687,7 +824,25 @@ fn fetch_bridge_json(
     rel: &str,
     force_refresh: bool,
 ) -> Option<Vec<u8>> {
-    fetch_cached(client, cache_dir, rel, BRIDGE_HOST, &format!("/GTAVIMap/{rel}"), force_refresh)
+    fetch_cached(
+        client,
+        cache_dir,
+        rel,
+        BRIDGE_HOST,
+        &format!("/GTAVIMap/{rel}"),
+        force_refresh,
+        valid_bridge_json,
+    )
+}
+
+/// Read a cache file, dropping it when its bytes don't pass `valid`.
+fn read_valid_cache(path: &Path, valid: fn(&[u8]) -> bool) -> Option<Vec<u8>> {
+    let b = fs::read(path).ok()?;
+    if !b.is_empty() && valid(&b) {
+        return Some(b);
+    }
+    let _ = fs::remove_file(path);
+    None
 }
 
 /// Fetch `host` + `url_path` once into `cache/bridge/<rel>` (or reuse a legacy `cache/data/<rel>` copy).
@@ -698,25 +853,23 @@ fn fetch_cached(
     host: &str,
     url_path: &str,
     force_refresh: bool,
+    valid: fn(&[u8]) -> bool,
 ) -> Option<Vec<u8>> {
-    // Reuse existing cached JSON if present, otherwise fetch once into cache/bridge/.
+    // Reuse existing cached entry if present, otherwise fetch once into cache/bridge/.
     // `force_refresh` (the Refresh button) skips both caches so upstream fixes land.
-    // Poisoned entries (truncated or HTML error pages) are dropped and refetched:
-    // trusting them would silently break card/weapon sync on every later launch.
+    // Poisoned entries (truncated, HTML error pages, wrong JSON shape) are dropped and
+    // refetched: trusting them would silently break card/weapon sync on every later launch.
     let legacy = cache_dir.join("data").join(rel.replace('/', "\\"));
     let local = cache_dir.join("bridge").join(rel.replace('/', "\\"));
     if !force_refresh {
         for cached in [&legacy, &local] {
-            if let Ok(b) = fs::read(cached) {
-                if !b.is_empty() && valid_json(&b) {
-                    return Some(b);
-                }
-                let _ = fs::remove_file(cached);
+            if let Some(b) = read_valid_cache(cached, valid) {
+                return Some(b);
             }
         }
     }
     let bytes = client.get_https(host, url_path).ok()?;
-    if !valid_json(&bytes) {
+    if !valid(&bytes) {
         return None;
     }
     if let Some(p) = local.parent() {
@@ -727,6 +880,31 @@ fn fetch_cached(
         let _ = fs::rename(&tmp, &local);
     }
     Some(bytes)
+}
+
+fn valid_bridge_json(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Vec<BridgeCat>>(bytes).is_ok()
+}
+
+/// `{"cards": {...}}` shape expected by `parse_card_map`.
+fn valid_card_map(bytes: &[u8]) -> bool {
+    matches!(
+        serde_json::from_slice::<Value>(bytes),
+        Ok(Value::Object(ref v)) if matches!(v.get("cards"), Some(Value::Object(_)))
+    )
+}
+
+/// Top-level JSON array shape expected by `parse_weapon_kits`.
+fn valid_weapons(bytes: &[u8]) -> bool {
+    matches!(serde_json::from_slice::<Value>(bytes), Ok(Value::Array(_)))
+}
+
+fn valid_tsv_robberies(bytes: &[u8]) -> bool {
+    tsv_cols(bytes, "id", "label").is_some()
+}
+
+fn valid_tsv_gangs(bytes: &[u8]) -> bool {
+    tsv_cols(bytes, "owner_hash", "map_name").is_some()
 }
 
 fn nearest_marker_key(
@@ -842,7 +1020,7 @@ impl SaveBridge {
         }
 
         // 1b. LootGoblinTracker card map: every card's native hash with its world position.
-        if let Some(bytes) = fetch_cached(client, cache_dir, CARD_MAP_REL, CARD_MAP_HOST, CARD_MAP_PATH, force_refresh) {
+        if let Some(bytes) = fetch_cached(client, cache_dir, CARD_MAP_REL, CARD_MAP_HOST, CARD_MAP_PATH, force_refresh, valid_card_map) {
             for (h, gx, gy) in parse_card_map(&bytes) {
                 if let Some(mk) = nearest_marker_key(markers, categories, "card", gx, gy, 45.0) {
                     add(h, mk);
@@ -851,7 +1029,7 @@ impl SaveBridge {
         }
 
         // 1b'. LootGoblinTracker unique weapons: owned weapon-kit hash (from the VISE mod) -> pin id.
-        if let Some(bytes) = fetch_cached(client, cache_dir, WEAPONS_REL, CARD_MAP_HOST, WEAPONS_PATH, force_refresh) {
+        if let Some(bytes) = fetch_cached(client, cache_dir, WEAPONS_REL, CARD_MAP_HOST, WEAPONS_PATH, force_refresh, valid_weapons) {
             for (h, id) in parse_weapon_kits(&bytes) {
                 if markers.iter().any(|m| m.key == id) {
                     add(h, id);
@@ -860,14 +1038,14 @@ impl SaveBridge {
         }
 
         // 1c. Robberies and gang operations: save ids -> names (hash database) -> pins with that name.
-        if let Some(tsv) = fetch_cached(client, cache_dir, HASH_DB_ROBBERIES.0, HASH_DB_HOST, HASH_DB_ROBBERIES.1, force_refresh) {
+        if let Some(tsv) = fetch_cached(client, cache_dir, HASH_DB_ROBBERIES.0, HASH_DB_HOST, HASH_DB_ROBBERIES.1, force_refresh, valid_tsv_robberies) {
             for (id, label) in tsv_pairs(&tsv, "id", "label") {
                 for mk in markers_named(markers, categories, &["store", "smash", "bank", "payday"], &label, false) {
                     add(id, mk);
                 }
             }
         }
-        if let Some(tsv) = fetch_cached(client, cache_dir, HASH_DB_GANGS.0, HASH_DB_HOST, HASH_DB_GANGS.1, force_refresh) {
+        if let Some(tsv) = fetch_cached(client, cache_dir, HASH_DB_GANGS.0, HASH_DB_HOST, HASH_DB_GANGS.1, force_refresh, valid_tsv_gangs) {
             for (id, name) in tsv_pairs(&tsv, "owner_hash", "map_name") {
                 for mk in markers_named(markers, categories, &["gang"], &name, true) {
                     add(id, mk);
@@ -1130,14 +1308,23 @@ fn stunt_stat_ids(bm: &BridgeMarker) -> Vec<u32> {
         .collect()
 }
 
+/// Column indexes of `id_col` and `text_col` in a hash-database TSV header.
+fn tsv_cols(tsv: &[u8], id_col: &str, text_col: &str) -> Option<(usize, usize)> {
+    let text = String::from_utf8_lossy(tsv);
+    let header: Vec<&str> = text.lines().next()?.split('\t').collect();
+    let ic = header.iter().position(|h| *h == id_col)?;
+    let tc = header.iter().position(|h| *h == text_col)?;
+    Some((ic, tc))
+}
+
 /// (hex id column, text column) rows of a hash-database TSV.
 fn tsv_pairs(tsv: &[u8], id_col: &str, text_col: &str) -> Vec<(u32, String)> {
-    let text = String::from_utf8_lossy(tsv);
-    let mut lines = text.lines();
-    let header: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
-    let (Some(ic), Some(tc)) = (header.iter().position(|h| *h == id_col), header.iter().position(|h| *h == text_col)) else {
+    let Some((ic, tc)) = tsv_cols(tsv, id_col, text_col) else {
         return Vec::new();
     };
+    let text = String::from_utf8_lossy(tsv);
+    let mut lines = text.lines();
+    lines.next();
     lines
         .filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
@@ -1433,6 +1620,198 @@ mod tests {
         assert_eq!(hideout_watch_hashes_prepared(&markers[3], &anchors), vec![joaat("watchblancgiroux011")]);
         assert!(hideout_watch_hashes_prepared(&markers[5], &anchors).is_empty());
         assert!(hideout_watch_hashes_prepared(&markers[6], &anchors).is_empty());
+    }
+
+    fn temp_file(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("gtavimap_save_{}_{}", std::process::id(), name));
+        let _ = fs::create_dir_all(&dir);
+        dir.join("cache.bin")
+    }
+
+    #[test]
+    fn validators_and_cache_reject_wrong_shapes() {
+        let robbery_tsv = b"id\tlabel\n12345678\tStore One\n";
+        let gang_tsv = b"owner_hash\tmap_name\n87654321\tFarm\n";
+        assert!(valid_tsv_robberies(robbery_tsv));
+        assert!(!valid_tsv_gangs(robbery_tsv));
+        assert!(valid_tsv_gangs(gang_tsv));
+        assert_eq!(
+            tsv_pairs(robbery_tsv, "id", "label"),
+            vec![(0x1234_5678, "Store One".to_string())]
+        );
+
+        let p = temp_file("tsv");
+        fs::write(&p, robbery_tsv).unwrap();
+        assert_eq!(read_valid_cache(&p, valid_tsv_robberies).as_deref(), Some(&robbery_tsv[..]));
+        assert!(p.exists());
+
+        // Invalid cached entry is deleted by read_valid_cache.
+        fs::write(&p, b"<html>rate limited</html>").unwrap();
+        assert!(read_valid_cache(&p, valid_tsv_robberies).is_none());
+        assert!(!p.exists());
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+
+        // Card map / weapon list validators require their expected shapes.
+        let bads: [&[u8]; 2] = [b"{}", br#"{"message":"rate limit"}"#];
+        for bad in bads {
+            assert!(!valid_card_map(bad));
+            assert!(!valid_weapons(bad));
+            assert!(parse_card_map(bad).is_empty());
+            assert!(parse_weapon_kits(bad).is_empty());
+        }
+        assert!(valid_card_map(br#"{"cards":{}}"#));
+        assert!(valid_weapons(br#"[]"#));
+        assert!(valid_bridge_json(br#"[]"#));
+        assert!(!valid_bridge_json(br#"{}"#));
+    }
+
+    #[test]
+    fn parse_params_reads_key_counter_and_state_tuples() {
+        let key = "00".repeat(32);
+        let counter = "11".repeat(16);
+        let script = format!(
+            "SAVE_KEY = bytes.fromhex(\"{key}\")\n\
+             INITIAL_COUNTER = bytes.fromhex(\"{counter}\")\n\
+             INNER_STATE = (0x1, 0x2, 0x3, 0x4,\n               0x5, 0x6, 0x7, 0x8)\n\
+             OUTER_STATE = (0x9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf, 0x10)\n"
+        );
+        let p = parse_params(&script).unwrap();
+        assert_eq!(p.key, [0u8; 32]);
+        assert_eq!(p.counter, [0x11u8; 16]);
+        assert_eq!(p.inner_state, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(p.outer_state, [9, 10, 11, 12, 13, 14, 15, 16]);
+        assert!(parse_params(&script.replace(", 0x10", "")).is_err());
+        assert!(parse_params(&script.replace("0x9", "0xZZ")).is_err());
+        assert!(parse_params(&script.replace("OUTER_STATE", "SOMETHING")).is_err());
+    }
+
+    #[test]
+    fn header_checksum_matches_reference_signed_joaat() {
+        let mut hdr = [0u8; HDR_LEN];
+        hdr[..6].copy_from_slice(&[0x80, 0xff, 0x7f, 0x01, 0xfe, 0x41]);
+        for i in 6..HDR_LEN {
+            hdr[i] = ((i * 37 + 11) & 0xff) as u8;
+        }
+        hdr[0x160..0x164].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(header_checksum(&hdr), 0xBAA8_67BA);
+    }
+
+    #[test]
+    fn sha256_resume_continues_standard_sha256() {
+        const IV: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        ];
+        let mut block = [0u8; 64];
+        for (i, b) in block.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        let msg = b"continued message";
+        let mut state = IV;
+        sha256_compress(&mut state, &block);
+        let got = sha256_resume(state, msg);
+        let mut full = Vec::from(block);
+        full.extend_from_slice(msg);
+        assert_eq!(&got[..], &Sha256::digest(&full)[..]);
+    }
+
+    fn test_crypto_params() -> CryptoParams {
+        CryptoParams {
+            key: [0x11; 32],
+            counter: [0x22; 16],
+            inner_state: [1, 2, 3, 4, 5, 6, 7, 8],
+            outer_state: [9, 10, 11, 12, 13, 14, 15, 16],
+        }
+    }
+
+    fn lz4_literal_block(src: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let n = src.len();
+        if n < 15 {
+            out.push((n as u8) << 4);
+        } else {
+            out.push(0xF0);
+            let mut rem = n - 15;
+            while rem >= 255 {
+                out.push(255);
+                rem -= 255;
+            }
+            out.push(rem as u8);
+        }
+        out.extend_from_slice(src);
+        out
+    }
+
+    /// Encrypted+integrity synthetic ASAV; `pad=false` leaves invalid PKCS#7 padding.
+    fn build_test_save(params: &CryptoParams, jsav: &[u8], pad: bool) -> Vec<u8> {
+        let comp = lz4_literal_block(jsav);
+        let n = 16 - comp.len() % 16;
+        let mut plain = comp;
+        plain.extend(std::iter::repeat(n as u8).take(n));
+        if !pad {
+            *plain.last_mut().unwrap() = 0;
+        }
+        let mut ct = plain;
+        let mut cipher = ctr::Ctr128BE::<Aes256>::new_from_slices(&params.key, &params.counter).unwrap();
+        cipher.apply_keystream(&mut ct);
+
+        let flags = FLAG_ENCRYPTED | FLAG_INTEGRITY;
+        let mut hdr = [0u8; HDR_LEN];
+        hdr[..4].copy_from_slice(b"ASAV");
+        hdr[0x10..0x14].copy_from_slice(&flags.to_le_bytes());
+        hdr[0x14..0x18].copy_from_slice(&(HDR_LEN as u32).to_le_bytes());
+        hdr[0x28] = b'T';
+        hdr[0x158..0x15c].copy_from_slice(&42.0f32.to_le_bytes());
+        let stored = (HDR_LEN + ct.len() + TAG_LEN) as u32;
+        hdr[0x168..0x16c].copy_from_slice(&stored.to_le_bytes());
+        let csum = header_checksum(&hdr);
+        hdr[0x160..0x164].copy_from_slice(&csum.to_le_bytes());
+
+        let mut out = hdr.to_vec();
+        out.extend_from_slice(&ct);
+        let tag = save_tag(params, &out);
+        out.extend_from_slice(&tag);
+        out
+    }
+
+    fn test_jsav() -> Vec<u8> {
+        let mut jsav = BODY_MAGIC.to_vec();
+        jsav.extend_from_slice(b"]}");
+        jsav.resize(jsav.len() + 32, 0); // JSAV NUL alignment padding
+        jsav
+    }
+
+    #[test]
+    fn synthetic_save_roundtrips_and_rejects_corruption() {
+        let params = test_crypto_params();
+        let jsav = test_jsav();
+        let raw = build_test_save(&params, &jsav, true);
+        let dec = read_save_collectibles(&params, &raw).unwrap();
+        assert_eq!(dec.completion_pct, 42.0);
+
+        // Flipped integrity trailer byte.
+        let mut bad = raw.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(read_save_collectibles(&params, &bad).is_err());
+
+        // Flipped header byte -> header checksum mismatch.
+        let mut bad = raw.clone();
+        bad[0x28] ^= 1;
+        assert!(read_save_collectibles(&params, &bad).is_err());
+
+        // stored length past EOF (header checksum recomputed so that check is what trips).
+        let mut bad = raw.clone();
+        bad[0x168..0x16c].copy_from_slice(&(raw.len() as u32 + 16).to_le_bytes());
+        let csum = header_checksum(&bad).to_le_bytes();
+        bad[0x160..0x164].copy_from_slice(&csum);
+        assert!(read_save_collectibles(&params, &bad).is_err());
+
+        // Invalid PKCS#7 padding with valid checksum + tag.
+        let bad_pad = build_test_save(&params, &jsav, false);
+        assert!(read_save_collectibles(&params, &bad_pad).is_err());
+        assert!(pkcs7_unpad(&[0u8; 16]).is_none());
+        assert_eq!(pkcs7_unpad(&[16u8; 16]).unwrap(), &[] as &[u8]);
+        assert_eq!(pkcs7_unpad(&[1u8; 16]).unwrap(), &[1u8; 15] as &[u8]);
     }
 
     #[test]
