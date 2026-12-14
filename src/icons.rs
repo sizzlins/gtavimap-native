@@ -25,7 +25,7 @@ pub fn icon_row(cat_key: &str) -> usize {
         "race" => 13,
         "drone" => 14,
         "arcade" => 15,
-        "gang" | "gang-compound" => 16,
+        "gang" => 16,
         "bank" => 17,
         "smash" => 18,
         "store" => 19,
@@ -41,7 +41,7 @@ pub fn icon_row(cat_key: &str) -> usize {
         "bookswap" => 29,
         "mural" => 30,
         "streetart" => 31,
-        "vehicle" | "vehicle-request" | "vehicle-spawn" => 32,
+        "vehicle" | "vehicle-request" => 32,
         "bridge" => 33,
         "knife" => 34,
         "basejump" => 35,
@@ -51,7 +51,7 @@ pub fn icon_row(cat_key: &str) -> usize {
         "safe" => 39,
         "towatm" => 40,
         "payday" => 41,
-        "weapon" | "weapon-pickup" => 42,
+        "weapon" => 42,
         "safehouse" | "hotel" => 43,
         "shop" => 44,
         "food" => 45,
@@ -60,6 +60,21 @@ pub fn icon_row(cat_key: &str) -> usize {
         "leisure" => 48,
         "nature" | "building" => 49,
         "weapon-unique" => 50,
+        // Rows 51+ appended from LootGoblinTracker's current icons.js; the
+        // `other-*` splits come from per-location `type` values (see
+        // `split_subcategory`). `other-shipwreck` has no upstream icon yet
+        // and keeps the generic star.
+        "other-side-mission" => 51,
+        "other-vice-city-portal" => 52,
+        "other-wyman-car" => 53,
+        "other-car-meet" => 54,
+        "other-car-dealership" => 55,
+        "other-armor-spawn" => 56,
+        "other-clothing-souvenir" | "other-clothing-sportswear" => 57,
+        "other-waink-noflusher" => 58,
+        "vehicle-spawn" => 59,
+        "gang-compound" => 60,
+        "weapon-pickup" => 61,
         _ => 0, // generic landmark star
     }
 }
@@ -117,7 +132,7 @@ mod tests {
 
     #[test]
     fn atlas_has_a_row_per_icon_and_draws_opaque_center() {
-        assert_eq!(atlas().rgba.len() / 4 / atlas().width, 51 * CELL);
+        assert_eq!(atlas().rgba.len() / 4 / atlas().width, 62 * CELL);
         // Safehouse: dark rounded square; its centre is painted, its far corner stays background.
         let mut px = vec![0x00FF_00FFu32; 32 * 32];
         blit(&mut px, 32, 32, icon_row("safehouse"), 2, 16, 16);
