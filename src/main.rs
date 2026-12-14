@@ -243,6 +243,7 @@ struct AppState {
     mouse_x: i32,
     mouse_y: i32,
     hovered_marker: Option<usize>,
+    hovered_stack: usize,
     selected_marker: Option<usize>,
     hovered_row: Option<usize>,
 
@@ -1084,7 +1085,9 @@ impl AppState {
         if x < mx {
             let prev_marker = self.hovered_marker;
             let prev_row = self.hovered_row;
+            let prev_stack = self.hovered_stack;
             self.hovered_marker = None;
+            self.hovered_stack = 0;
             if y >= self.list_top() && y < self.win_h - self.status_height() {
                 let idx = ((y - self.list_top() + self.list_scroll) / self.row_height()) as usize;
                 self.hovered_row = if idx < self.list_rows.len() {
@@ -1095,7 +1098,10 @@ impl AppState {
             } else {
                 self.hovered_row = None;
             }
-            if prev_marker != self.hovered_marker || prev_row != self.hovered_row {
+            if prev_marker != self.hovered_marker
+                || prev_row != self.hovered_row
+                || prev_stack != self.hovered_stack
+            {
                 self.invalidate();
             }
             return;
@@ -1103,7 +1109,10 @@ impl AppState {
         let prev_row = self.hovered_row;
         self.hovered_row = None;
         if x >= mx + mw || y < my || y >= my + mh {
-            let changed = self.hovered_marker.take().is_some() || prev_row.is_some();
+            let changed = self.hovered_marker.take().is_some()
+                || prev_row.is_some()
+                || self.hovered_stack != 0;
+            self.hovered_stack = 0;
             if changed {
                 self.invalidate();
             }
@@ -1148,7 +1157,19 @@ impl AppState {
                 Some((i, sx, sy))
             })
             .collect();
-        let next = hit_test(pts.into_iter(), vx, vy, 11.0);
+        let next = hit_test(pts.iter().copied(), vx, vy, 11.0);
+        let next_stack = if next.is_some() {
+            pts.iter()
+                .filter(|&&(_, sx, sy)| {
+                    let dx = sx - vx;
+                    let dy = sy - vy;
+                    dx * dx + dy * dy <= 121.0
+                })
+                .count()
+                .max(1)
+        } else {
+            0
+        };
         if !near_shots.is_empty() {
             near_shots.sort_by(|a, b| a.0.total_cmp(&b.0));
             for &(_, mi) in near_shots.iter().take(4) {
@@ -1157,8 +1178,12 @@ impl AppState {
                 }
             }
         }
-        if next != self.hovered_marker || prev_row != self.hovered_row {
+        if next != self.hovered_marker
+            || prev_row != self.hovered_row
+            || next_stack != self.hovered_stack
+        {
             self.hovered_marker = next;
+            self.hovered_stack = next_stack;
             if let Some(mi) = next {
                 // Start fetching hovered pin's screenshot immediately (don't wait for WM_PAINT).
                 let shot = &self.data.markers[mi].screenshot;
@@ -1167,6 +1192,105 @@ impl AppState {
                 }
             }
             self.invalidate();
+        }
+    }
+
+    fn toggle_marker_found(&mut self, mi: usize, record_undo: bool) {
+        if let Some(m) = self.data.markers.get(mi) {
+            let key = m.key.clone();
+            if !self.collected.remove(&key) {
+                self.collected.insert(key.clone());
+            }
+            if record_undo {
+                self.last_click_toggle = Some(key);
+            } else {
+                self.last_click_toggle = None;
+            }
+            self.selected_marker = Some(mi);
+            self.save_progress();
+            self.invalidate();
+        }
+    }
+
+    /// Visible markers under a map point, nearest first.
+    fn markers_at(&self, x: i32, y: i32) -> Vec<usize> {
+        let (mx, my, mw, mh) = self.map_rect();
+        if x < mx || y < my || x >= mx + mw || y >= my + mh {
+            return Vec::new();
+        }
+        let vx = (x - mx) as f64;
+        let vy = (y - my) as f64;
+        let vp_w = mw as f64;
+        let vp_h = mh as f64;
+        let mut hits: Vec<(f64, usize)> = self
+            .data
+            .markers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                let cat = &self.data.categories[m.cat_idx];
+                if !self.enabled_cats.contains(&cat.key) {
+                    return None;
+                }
+                if self.hide_collected
+                    && self.collected.contains(&m.key)
+                    && !is_permanent_category(cat)
+                    && Some(i) != self.selected_marker
+                {
+                    return None;
+                }
+                let (sx, sy) = self.cam.uv_to_viewport(m.u, m.v, vp_w, vp_h);
+                let dx = sx - vx;
+                let dy = sy - vy;
+                let d2 = dx * dx + dy * dy;
+                (d2 <= 121.0).then_some((d2, i))
+            })
+            .collect();
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        hits.into_iter().map(|(_, i)| i).collect()
+    }
+
+    fn show_marker_stack_menu(&mut self, x: i32, y: i32) {
+        let hits = self.markers_at(x, y);
+        if hits.len() < 2 {
+            return;
+        }
+        let mut ordered = hits;
+        // Unfound pins first, nearest first within each group.
+        ordered.sort_by_key(|&mi| self.collected.contains(&self.data.markers[mi].key));
+        let total = ordered.len();
+        ordered.truncate(12);
+        let mut pt = POINT { x, y };
+        unsafe {
+            ClientToScreen(self.hwnd, &mut pt);
+        }
+        let picked = unsafe {
+            let menu = CreatePopupMenu();
+            for (slot, &mi) in ordered.iter().enumerate() {
+                let m = &self.data.markers[mi];
+                let cat = &self.data.categories[m.cat_idx];
+                let label = marker_menu_label(&m.name, &cat.name, self.collected.contains(&m.key));
+                let text = to_wide(&label);
+                AppendMenuW(menu, MF_STRING, slot + 1, text.as_ptr());
+            }
+            if total > ordered.len() {
+                let more = to_wide(&format!("... and {} more (zoom in)", total - ordered.len()));
+                AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, more.as_ptr());
+            }
+            let id = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                ptr::null(),
+            );
+            DestroyMenu(menu);
+            id as usize
+        };
+        if picked >= 1 && picked <= ordered.len() {
+            self.toggle_marker_found(ordered[picked - 1], false);
         }
     }
 
@@ -1328,22 +1452,18 @@ impl AppState {
             return;
         }
 
+        // Right-click on stacked map pins -> pick which pin to toggle.
+        if right_click {
+            self.show_marker_stack_menu(x, y);
+            return;
+        }
         // Map click -> toggle collected status of hovered marker
-        if !right_click {
-            self.update_hover(x, y);
-            if let Some(mi) = self.hovered_marker {
-                let key = self.data.markers[mi].key.clone();
-                if !self.collected.remove(&key) {
-                    self.collected.insert(key.clone());
-                }
-                self.last_click_toggle = Some(key);
-                self.selected_marker = Some(mi);
-                self.save_progress();
-                self.invalidate();
-            } else {
-                self.selected_marker = None;
-                self.invalidate();
-            }
+        self.update_hover(x, y);
+        if let Some(mi) = self.hovered_marker {
+            self.toggle_marker_found(mi, true);
+        } else {
+            self.selected_marker = None;
+            self.invalidate();
         }
     }
 
@@ -1878,15 +1998,18 @@ impl AppState {
         }
 
         SetTextColor(hdc, rgb_to_colorref(COL_MUTED));
+        let hint = if bottom_right {
+            "Ahead of you · A turns auto-open off".to_string()
+        } else if self.hovered_stack > 1 {
+            format!("{} stacked pins · Right-click to pick", self.hovered_stack)
+        } else if found {
+            "Left-click to mark unfound".to_string()
+        } else {
+            "Left-click to mark found".to_string()
+        };
         draw_text_line(
             hdc,
-            if bottom_right {
-                "Ahead of you · A turns auto-open off"
-            } else if found {
-                "Left-click to mark unfound"
-            } else {
-                "Left-click to mark found"
-            },
+            &hint,
             tx + pad,
             y,
             tx + card_w - pad,
@@ -2063,6 +2186,15 @@ unsafe fn make_font(height: i32, bold: bool) -> HFONT {
         CLEARTYPE_QUALITY as u32,
         FF_DONTCARE as u32,
         face.as_ptr(),
+    )
+}
+
+fn marker_menu_label(name: &str, cat_name: &str, found: bool) -> String {
+    format!(
+        "{} {} ({})",
+        if found { "[x]" } else { "[ ]" },
+        name.replace('&', "&&"),
+        cat_name.replace('&', "&&")
     )
 }
 
@@ -2711,6 +2843,7 @@ fn main() {
         mouse_x: 0,
         mouse_y: 0,
         hovered_marker: None,
+        hovered_stack: 0,
         selected_marker: None,
         hovered_row: None,
         live: LiveTracker::new(),
@@ -2842,6 +2975,18 @@ mod font_scale_tests {
             serde_json::from_str(r#"{"collected":[],"enabled_categories":null,"text_scale":1.75}"#)
                 .unwrap();
         assert_eq!(p.text_scale, 1.75);
+    }
+
+    #[test]
+    fn marker_menu_label_marks_found_and_escapes_ampersands() {
+        assert_eq!(
+            marker_menu_label("B&G Ark Royal", "Collectible cards", true),
+            "[x] B&&G Ark Royal (Collectible cards)"
+        );
+        assert_eq!(
+            marker_menu_label("Pin", "Shops & services", false),
+            "[ ] Pin (Shops && services)"
+        );
     }
 
     #[test]

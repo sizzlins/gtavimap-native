@@ -57,7 +57,8 @@ Download the [latest release](https://github.com/sizzlins/gtavimap-native/releas
 | --- | --- |
 | `F` | Search |
 | `Enter` | Jump to first search result |
-| Right-click a pin | Solo that category |
+| Right-click sidebar category | Solo that category |
+| Right-click stacked map pins | Pick a pin from the stack |
 | `H` | Hide/show found |
 | `D` | Day/Night |
 | `G` | Follow player |
