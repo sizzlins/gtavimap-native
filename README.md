@@ -71,6 +71,14 @@ Download the [latest release](https://github.com/sizzlins/gtavimap-native/releas
 | `R` | Reset camera |
 | `Tab` | Collapse sidebar |
 
+## Updates
+
+1. On startup GTAVIMap checks GitHub for a newer release in the background.
+2. A newer exe downloads and verifies (size and SHA-256) in the background.
+3. It swaps in on your next exit. No restart while you play.
+
+Opt out: set `GTAVIMAP_NO_UPDATE=1`.
+
 ## What it tracks
 
 Pin counts come from the current Open GTA 6 Map dataset as the app builds it: 64 categories and 8,786 pins. The Refresh button re-fetches every dataset (Open GTA 6 Map, native coordinates, card and weapon data, hash database), so counts can change after a refresh. In the sidebar, `found/total` next to a category is your own progress. A green `$` means the category pays cash, and `!` means a chapter or tool lock applies.
