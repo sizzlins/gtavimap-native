@@ -305,10 +305,13 @@ fn worker_loop(
 fn decode_jpeg_bgra(bytes: &[u8]) -> Option<DecodedTile> {
     let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
     let mut decoder = JpegDecoder::new_with_options(bytes, opts);
-    let raw = decoder.decode().ok()?;
     let info = decoder.info()?;
     let w = info.width as usize;
     let h = info.height as usize;
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return None;
+    }
+    let raw = decoder.decode().ok()?;
     if raw.len() < w * h * 4 {
         return None;
     }

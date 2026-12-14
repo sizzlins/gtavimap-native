@@ -159,19 +159,19 @@ impl Default for UserProgress {
 
 impl UserProgress {
     pub fn load(path: &Path) -> Self {
+        // Keep a damaged file for manual recovery instead of silently
+        // becoming empty progress that the next save overwrites for good.
+        // The original is only moved aside once the backup copy succeeded.
+        let broken = |path: &Path| {
+            let corrupt = path.with_extension("json.corrupt");
+            if fs::copy(path, &corrupt).is_ok() {
+                let _ = fs::remove_file(path);
+            }
+            Self::default()
+        };
         match fs::read_to_string(path) {
-            Ok(s) => match serde_json::from_str(&s) {
-                Ok(p) => p,
-                Err(_) => {
-                    // Keep the damaged file for manual recovery instead of
-                    // silently becoming empty progress that the next save
-                    // overwrites for good.
-                    let corrupt = path.with_extension("json.corrupt");
-                    let _ = fs::copy(path, &corrupt);
-                    let _ = fs::remove_file(path);
-                    Self::default()
-                }
-            },
+            Ok(s) => serde_json::from_str(&s).unwrap_or_else(|_| broken(path)),
+            Err(_) if path.exists() => broken(path),
             Err(_) => Self::default(),
         }
     }

@@ -796,6 +796,11 @@ impl AppState {
                 // Expand pre-v0.4.0 parent keys (weapon/other/vehicle/gang) to their subcategories.
                 self.enabled_cats =
                     migrate_enabled_categories(&self.enabled_cats, &map_data.categories);
+                let warn_suffix = map_data
+                    .warning
+                    .as_deref()
+                    .map(|w| format!(" · {w}"))
+                    .unwrap_or_default();
                 self.data = map_data;
                 self.aimed_marker = None;
                 self.hovered_marker = None;
@@ -804,7 +809,7 @@ impl AppState {
                     self.enable_collectibles_only();
                 }
                 self.loading_msg = format!(
-                    "Loaded {total_markers} markers ({total_cats} categories) · Data: Open GTA 6 Map (CC BY 4.0)"
+                    "Loaded {total_markers} markers ({total_cats} categories) · Data: Open GTA 6 Map (CC BY 4.0){warn_suffix}"
                 );
                 self.rebuild_list_rows();
                 self.start_save_bridge_init();
