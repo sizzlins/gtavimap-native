@@ -115,6 +115,9 @@ impl HttpClient {
                 return Err("WinHttpReadData failed".into());
             }
             out.truncate(old_len + read as usize);
+            if out.len() > 64 * 1024 * 1024 {
+                return Err("response too large".into());
+            }
             if read == 0 {
                 break;
             }

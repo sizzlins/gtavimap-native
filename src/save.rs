@@ -6,7 +6,7 @@
 //! from the pinned commit of `alfizari/GTA-6-Save-decrypt`, SHA-256 verified,
 //! and cached under `cache/save_tool.py`.
 
-use crate::data::{Category, Marker};
+use crate::data::{valid_json, Category, Marker};
 use crate::http::HttpClient;
 use aes::Aes256;
 use ctr::cipher::{KeyIvInit, StreamCipher};
@@ -238,6 +238,8 @@ fn pkcs7_unpad(data: &[u8]) -> &[u8] {
     &data[..data.len() - n]
 }
 
+const MAX_LZ4_OUTPUT: usize = 256 * 1024 * 1024;
+
 fn lz4_decompress(s: &[u8]) -> Result<Vec<u8>, String> {
     let mut o: Vec<u8> = Vec::with_capacity(s.len().saturating_mul(4));
     let (mut i, n) = (0usize, s.len());
@@ -258,6 +260,9 @@ fn lz4_decompress(s: &[u8]) -> Result<Vec<u8>, String> {
         let end = i.saturating_add(l);
         if end > n {
             return Err("lz4 literal overrun".into());
+        }
+        if o.len() + l > MAX_LZ4_OUTPUT {
+            return Err("lz4 output too large".into());
         }
         o.extend_from_slice(&s[i..end]);
         i = end;
@@ -283,6 +288,9 @@ fn lz4_decompress(s: &[u8]) -> Result<Vec<u8>, String> {
             }
         }
         let start = o.len() - off;
+        if o.len() + m > MAX_LZ4_OUTPUT {
+            return Err("lz4 output too large".into());
+        }
         if off >= m {
             o.extend_from_within(start..start + m);
         } else {
@@ -293,6 +301,33 @@ fn lz4_decompress(s: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
     Ok(o)
+}
+
+#[cfg(test)]
+mod lz4_tests {
+    use super::lz4_decompress;
+
+    #[test]
+    fn lz4_literals_only_block() {
+        // Token 0x40: literal length 4, input ends after the literals.
+        assert_eq!(lz4_decompress(&[0x40, b't', b'e', b's', b't']).unwrap(), b"test");
+    }
+
+    #[test]
+    fn lz4_rejects_bad_offset() {
+        // 1 literal 'A', then offset 5 with only 1 byte of output so far.
+        assert!(lz4_decompress(&[0x1F, b'A', 5, 0]).is_err());
+    }
+
+    #[test]
+    fn lz4_rejects_output_over_cap() {
+        // 1 literal 'A', offset 1, match length extended past the output cap.
+        let mut input = vec![0x1F, b'A', 1, 0];
+        input.extend(std::iter::repeat(255u8).take(1_100_000));
+        input.push(0);
+        let err = lz4_decompress(&input).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
 }
 
 /// Decrypt an ASAV story save file and extract every found collectible hash from section `e4fcc5fa`.
@@ -666,27 +701,31 @@ fn fetch_cached(
 ) -> Option<Vec<u8>> {
     // Reuse existing cached JSON if present, otherwise fetch once into cache/bridge/.
     // `force_refresh` (the Refresh button) skips both caches so upstream fixes land.
+    // Poisoned entries (truncated or HTML error pages) are dropped and refetched:
+    // trusting them would silently break card/weapon sync on every later launch.
     let legacy = cache_dir.join("data").join(rel.replace('/', "\\"));
-    if !force_refresh {
-        if let Ok(b) = fs::read(&legacy) {
-            if !b.is_empty() {
-                return Some(b);
-            }
-        }
-    }
     let local = cache_dir.join("bridge").join(rel.replace('/', "\\"));
     if !force_refresh {
-        if let Ok(b) = fs::read(&local) {
-            if !b.is_empty() {
-                return Some(b);
+        for cached in [&legacy, &local] {
+            if let Ok(b) = fs::read(cached) {
+                if !b.is_empty() && valid_json(&b) {
+                    return Some(b);
+                }
+                let _ = fs::remove_file(cached);
             }
         }
     }
     let bytes = client.get_https(host, url_path).ok()?;
+    if !valid_json(&bytes) {
+        return None;
+    }
     if let Some(p) = local.parent() {
         let _ = fs::create_dir_all(p);
     }
-    let _ = fs::write(&local, &bytes);
+    let tmp = local.with_extension("json.tmp");
+    if fs::write(&tmp, &bytes).is_ok() {
+        let _ = fs::rename(&tmp, &local);
+    }
     Some(bytes)
 }
 
@@ -954,11 +993,12 @@ impl SaveBridge {
         // 3. Hideout luxury watches: keyword -> `watch<id>` JOAAT. A watch qualifies when its own
         //    title/area/description names the hideout, or when a marker named for the hideout
         //    (gang operation, safe, unique weapon, ...) sits within 50 m of the watch pin.
+        let hideout_anchors = hideout_anchors(markers);
         for m in markers {
             if categories[m.cat_idx].key != "watch" {
                 continue;
             }
-            for h in hideout_watch_hashes(m, markers) {
+            for h in hideout_watch_hashes_prepared(m, &hideout_anchors) {
                 add(h, m.key.clone());
             }
         }
@@ -1030,20 +1070,28 @@ const HIDEOUT_WATCH_BY_KEYWORD: &[(&str, &str)] = &[
 
 const HIDEOUT_WATCH_ANCHOR_MAX_M: f64 = 50.0;
 
+/// Lowercased marker names with positions, computed once per bridge build so
+/// the per-watch anchor scan does not re-lowercase every name per keyword.
+fn hideout_anchors(markers: &[Marker]) -> Vec<(String, f64, f64)> {
+    markers
+        .iter()
+        .map(|o| (o.name.to_lowercase(), o.game_x, o.game_y))
+        .collect()
+}
+
 /// JOAAT hashes of hideout watches for one Open GTA 6 Map watch marker.
 /// Matches on the watch's own text, or on a nearby (<50 m) marker named for the hideout.
 /// Generic repeated watch titles (e.g. many "B&G Ark Royal Ashore" pins) never match
 /// by model name alone, so this cannot false-positive on title lookalikes.
-fn hideout_watch_hashes(marker: &Marker, markers: &[Marker]) -> Vec<u32> {
+fn hideout_watch_hashes_prepared(marker: &Marker, anchors: &[(String, f64, f64)]) -> Vec<u32> {
     let hay = format!("{} {} {}", marker.name, marker.area, marker.desc).to_lowercase();
     let mut out = Vec::new();
     for &(keyword, suffix) in HIDEOUT_WATCH_BY_KEYWORD {
         let title_hit = hay.contains(keyword);
         let anchor_hit = !title_hit
-            && markers.iter().any(|o| {
-                o.name.to_lowercase().contains(keyword)
-                    && (o.game_x - marker.game_x).hypot(o.game_y - marker.game_y)
-                        <= HIDEOUT_WATCH_ANCHOR_MAX_M
+            && anchors.iter().any(|(name, x, y)| {
+                name.contains(keyword)
+                    && (x - marker.game_x).hypot(y - marker.game_y) <= HIDEOUT_WATCH_ANCHOR_MAX_M
             });
         if title_hit || anchor_hit {
             out.push(joaat(&format!("watch{suffix}")));
@@ -1059,11 +1107,9 @@ fn extract_prefixed_hex(shot: Option<&Value>, prefix: &str) -> Option<u32> {
     })?;
     let pos = shot_str.find(prefix)?;
     let hex = &shot_str[pos + prefix.len()..];
-    if hex.len() >= 8 {
-        u32::from_str_radix(&hex[..8], 16).ok()
-    } else {
-        None
-    }
+    // Byte slicing at 8 can split a multi-byte character from remote data.
+    let head = hex.get(..8)?;
+    u32::from_str_radix(head, 16).ok()
 }
 
 /// Trailing 8-hex ids of a stunt marker key and its checklist item keys
@@ -1381,11 +1427,12 @@ mod tests {
             // 4: 60 m from the Kingpin anchor -> outside the 50 m guard
             mk("w-60m", "Luxury Watch", 960.0, 0.0),
         ];
-        assert_eq!(hideout_watch_hashes(&markers[0], &markers), vec![joaat("watchcrowex013")]);
-        assert_eq!(hideout_watch_hashes(&markers[1], &markers), vec![joaat("watchcrowex013")]);
-        assert_eq!(hideout_watch_hashes(&markers[3], &markers), vec![joaat("watchblancgiroux011")]);
-        assert!(hideout_watch_hashes(&markers[5], &markers).is_empty());
-        assert!(hideout_watch_hashes(&markers[6], &markers).is_empty());
+        let anchors = hideout_anchors(&markers);
+        assert_eq!(hideout_watch_hashes_prepared(&markers[0], &anchors), vec![joaat("watchcrowex013")]);
+        assert_eq!(hideout_watch_hashes_prepared(&markers[1], &anchors), vec![joaat("watchcrowex013")]);
+        assert_eq!(hideout_watch_hashes_prepared(&markers[3], &anchors), vec![joaat("watchblancgiroux011")]);
+        assert!(hideout_watch_hashes_prepared(&markers[5], &anchors).is_empty());
+        assert!(hideout_watch_hashes_prepared(&markers[6], &anchors).is_empty());
     }
 
     #[test]

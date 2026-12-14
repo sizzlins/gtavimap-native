@@ -83,6 +83,9 @@ pub struct Category {
 pub struct MapData {
     pub categories: Vec<Category>,
     pub markers: Vec<Marker>,
+    /// Non-fatal load problems worth showing (for example native-coordinate
+    /// snapping unavailable), instead of silently degrading.
+    pub warning: Option<String>,
 }
 
 /// Hard cap on user-dropped pins so Shift+Right-Click spam cannot bloat progress.json.
@@ -156,10 +159,21 @@ impl Default for UserProgress {
 
 impl UserProgress {
     pub fn load(path: &Path) -> Self {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        match fs::read_to_string(path) {
+            Ok(s) => match serde_json::from_str(&s) {
+                Ok(p) => p,
+                Err(_) => {
+                    // Keep the damaged file for manual recovery instead of
+                    // silently becoming empty progress that the next save
+                    // overwrites for good.
+                    let corrupt = path.with_extension("json.corrupt");
+                    let _ = fs::copy(path, &corrupt);
+                    let _ = fs::remove_file(path);
+                    Self::default()
+                }
+            },
+            Err(_) => Self::default(),
+        }
     }
 
     /// Atomic write (write temp file then rename) so progress is never corrupted on crash.
@@ -170,9 +184,8 @@ impl UserProgress {
         }
         let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, json).map_err(|e| e.to_string())?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
+        // Rename replaces the target atomically on Windows; deleting it
+        // first would leave a window with no progress file at all.
         fs::rename(&tmp, path).map_err(|e| e.to_string())
     }
 }
@@ -215,6 +228,20 @@ struct RawLocation {
     screenshot: Option<String>,
 }
 
+fn write_cache_atomic(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if fs::write(&tmp, bytes).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+pub(crate) fn valid_json(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes).is_ok()
+}
+
 fn fetch_or_cache(
     client: &HttpClient,
     cache_dir: &Path,
@@ -224,17 +251,19 @@ fn fetch_or_cache(
     let local_path = cache_dir.join("open_gta6").join(rel_path.replace('/', "\\"));
     if !force_refresh {
         if let Ok(bytes) = fs::read(&local_path) {
-            if !bytes.is_empty() {
+            if !bytes.is_empty() && valid_json(&bytes) {
                 return Ok(bytes);
             }
+            // Poisoned cache entry: drop it and refetch below.
+            let _ = fs::remove_file(&local_path);
         }
     }
     let url_path = format!("{DATA_PREFIX}{}", rel_path.trim_start_matches('/'));
     let bytes = client.get_https(DATA_HOST, &url_path)?;
-    if let Some(parent) = local_path.parent() {
-        let _ = fs::create_dir_all(parent);
+    if !valid_json(&bytes) {
+        return Err(format!("invalid JSON from server for {rel_path}"));
     }
-    let _ = fs::write(&local_path, &bytes);
+    write_cache_atomic(&local_path, &bytes);
     Ok(bytes)
 }
 
@@ -528,19 +557,20 @@ fn fetch_or_cache_rpf(
     let local_path = cache_dir.join("data").join("gtavi").join(filename);
     if !force_refresh {
         if let Ok(bytes) = fs::read(&local_path) {
-            if !bytes.is_empty() {
+            if !bytes.is_empty() && valid_json(&bytes) {
                 return Some(bytes);
             }
+            let _ = fs::remove_file(&local_path);
         }
     }
     // gtavimap.com stopped serving these files; the JeanRopke GitHub Pages
     // mirror serves the identical dataset under /GTAVIMap/.
     let url_path = format!("/GTAVIMap/data/gtavi/{filename}");
     let bytes = client.get_https(RPF_HOST, &url_path).ok()?;
-    if let Some(parent) = local_path.parent() {
-        let _ = fs::create_dir_all(parent);
+    if !valid_json(&bytes) {
+        return None;
     }
-    let _ = fs::write(&local_path, &bytes);
+    write_cache_atomic(&local_path, &bytes);
     Some(bytes)
 }
 
@@ -635,6 +665,7 @@ fn snap_to_rpf_coords(
     force_refresh: bool,
 ) {
     let mut file_cache: HashMap<(&str, &[&str]), Vec<(f64, f64)>> = HashMap::new();
+    let mut failed: Vec<&str> = Vec::new();
     for &(kind, files, max_dist) in RPF_SNAP_SOURCES {
         let Some(cat_idx) = data.categories.iter().position(|c| c.key == kind) else {
             continue;
@@ -642,14 +673,27 @@ fn snap_to_rpf_coords(
         let mut rpf_pts = Vec::new();
         for &(f, groups) in files {
             let pts = file_cache.entry((f, groups)).or_insert_with(|| {
-                fetch_or_cache_rpf(client, cache_dir, f, force_refresh)
-                    .map(|b| parse_rpf_points(&b, groups))
-                    .unwrap_or_default()
+                match fetch_or_cache_rpf(client, cache_dir, f, force_refresh) {
+                    Some(b) => parse_rpf_points(&b, groups),
+                    None => {
+                        failed.push(f);
+                        Vec::new()
+                    }
+                }
             });
             rpf_pts.extend_from_slice(pts);
         }
         let indices = data.categories[cat_idx].marker_indices.clone();
         snap_category_1to1(&mut data.markers, &indices, &rpf_pts, max_dist, kind == "card");
+    }
+    if !failed.is_empty() {
+        let mut names: Vec<&str> = failed.clone();
+        names.sort_unstable();
+        names.dedup();
+        data.warning = Some(format!(
+            "native coordinates unavailable for {} files, community positions shown",
+            names.join(", ")
+        ));
     }
 }
 
@@ -933,6 +977,20 @@ mod tests {
         assert!(loaded.collected.contains("hidden-package-001"));
         assert!(loaded.hide_collected);
         assert!(loaded.night_mode);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_progress_is_backed_up_not_overwritten() {
+        let dir = std::env::temp_dir().join("gtavimap_test_corrupt");
+        let path = dir.join("progress.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, "{not json").unwrap();
+        let loaded = UserProgress::load(&path);
+        assert!(loaded.collected.is_empty());
+        let corrupt = path.with_extension("json.corrupt");
+        assert_eq!(fs::read_to_string(&corrupt).unwrap(), "{not json");
+        assert!(!path.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1223,6 +1281,7 @@ mod tests {
                 u,
                 v,
             }],
+            warning: None,
         };
         apply_verified_pin_overrides(&mut data);
         let m = &data.markers[0];

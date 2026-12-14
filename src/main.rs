@@ -8,6 +8,7 @@ mod live;
 mod render;
 mod save;
 mod tiles;
+mod update;
 
 use coords::{
     aimed_point, distance_m, format_distance, hit_test, nearest_point, route_distance_m, uv_to_game,
@@ -33,7 +34,7 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_DELETE, VK_ESCAPE, VK_RETURN, VK_SHIFT,
@@ -60,6 +61,12 @@ const TBM_SETPAGESIZE: u32 = 0x0415;
 
 /// Clamp a persisted text scale into the slider range; anything unusable
 /// (missing key, zero, negative, NaN, a hand-edited file) reads as 100%.
+/// Layout size in physical pixels: the designed-for-96-DPI size times the
+/// user's text scale times the monitor DPI scale.
+fn scaled_px(v: i32, text_scale: f32, dpi_scale: f32) -> i32 {
+    (v as f32 * text_scale * dpi_scale).round() as i32
+}
+
 fn sanitize_text_scale(v: f32) -> f32 {
     if v.is_finite() && v > 0.0 {
         v.clamp(TEXT_SCALE_MIN, TEXT_SCALE_MAX)
@@ -188,6 +195,7 @@ struct AppState {
     search_hwnd: HWND,
     slider_hwnd: HWND,
     text_scale: f32,
+    dpi_scale: f32,
     waypoint: Option<(f64, f64)>,
     font_regular: HFONT,
     font_bold: HFONT,
@@ -269,7 +277,7 @@ impl AppState {
     }
 
     fn scaled(&self, v: i32) -> i32 {
-        (v as f32 * self.text_scale).round() as i32
+        scaled_px(v, self.text_scale, self.dpi_scale)
     }
 
     fn row_height(&self) -> i32 {
@@ -297,15 +305,12 @@ impl AppState {
     }
 
     /// Recreate the UI fonts at a new scale and repaint everything through it.
-    unsafe fn apply_text_scale(&mut self, scale: f32, save: bool) {
-        let scale = sanitize_text_scale(scale);
-        if (scale - self.text_scale).abs() < 0.001 {
-            return;
-        }
-        self.text_scale = scale;
-        let regular = make_font((15.0 * scale).round().max(6.0) as i32, false);
-        let bold = make_font((15.0 * scale).round().max(6.0) as i32, true);
-        let small = make_font((13.0 * scale).round().max(6.0) as i32, false);
+    /// Recreate the three UI fonts at the current text × DPI scale.
+    unsafe fn refresh_fonts(&mut self) {
+        let s = self.text_scale * self.dpi_scale;
+        let regular = make_font((15.0 * s).round().max(6.0) as i32, false);
+        let bold = make_font((15.0 * s).round().max(6.0) as i32, true);
+        let small = make_font((13.0 * s).round().max(6.0) as i32, false);
         let (old_regular, old_bold, old_small) =
             (self.font_regular, self.font_bold, self.font_small);
         self.font_regular = regular;
@@ -315,6 +320,15 @@ impl AppState {
         DeleteObject(old_bold);
         DeleteObject(old_small);
         SendMessageW(self.search_hwnd, WM_SETFONT, self.font_regular as WPARAM, 1);
+    }
+
+    unsafe fn apply_text_scale(&mut self, scale: f32, save: bool) {
+        let scale = sanitize_text_scale(scale);
+        if (scale - self.text_scale).abs() < 0.001 {
+            return;
+        }
+        self.text_scale = scale;
+        self.refresh_fonts();
         self.layout_controls();
         if self.list_scroll > self.max_list_scroll() {
             self.list_scroll = self.max_list_scroll();
@@ -330,6 +344,17 @@ impl AppState {
         let mw = (self.win_w - sx).max(1);
         let mh = (self.win_h - self.status_height()).max(1);
         (sx, 0, mw, mh)
+    }
+
+    /// Whether a marker passes the current category and Hide Found filters.
+    fn marker_visible(&self, mi: usize) -> bool {
+        let Some(m) = self.data.markers.get(mi) else { return false };
+        let Some(cat) = self.data.categories.get(m.cat_idx) else { return false };
+        if !self.enabled_cats.contains(&cat.key) {
+            return false;
+        }
+        let found = self.collected.contains(&m.key);
+        !(found && self.hide_collected && !crate::data::is_permanent_category(cat))
     }
 
     fn sidebar_buttons(&self) -> [BtnRect; 6] {
@@ -572,6 +597,7 @@ impl AppState {
             return;
         }
         self.waypoint = None;
+        self.live.mod_waypoint = None;
         match self.live.waypoint_script_path() {
             Some(path) => match write_waypoint_request(&path, 0.0, 0.0, true) {
                 Ok(()) => self.loading_msg = "Waypoint cleared".into(),
@@ -772,6 +798,8 @@ impl AppState {
                     migrate_enabled_categories(&self.enabled_cats, &map_data.categories);
                 self.data = map_data;
                 self.aimed_marker = None;
+                self.hovered_marker = None;
+                self.selected_marker = None;
                 if self.enabled_cats.is_empty() {
                     self.enable_collectibles_only();
                 }
@@ -1103,7 +1131,7 @@ impl AppState {
             if !self.search_hwnd.is_null() {
                 if self.sidebar_open {
                     ShowWindow(self.search_hwnd, SW_SHOW);
-                    MoveWindow(self.search_hwnd, 10, t.edit_y, self.sidebar_w() - 20, t.edit_h, 1);
+                    MoveWindow(self.search_hwnd, 10, t.edit_y, (self.sidebar_w() - 20).max(0), t.edit_h, 1);
                 } else {
                     ShowWindow(self.search_hwnd, SW_HIDE);
                 }
@@ -1371,10 +1399,13 @@ impl AppState {
             }
 
             // 3. Hover tooltip card over map
-            if let Some(mi) = self.hovered_marker {
+            if let Some(mi) = self.hovered_marker.filter(|&mi| self.marker_visible(mi)) {
                 self.draw_tooltip(mem_dc, mi, mx, my, mw, mh, false);
             }
-            if let Some(mi) = self.aimed_marker.filter(|&mi| Some(mi) != self.hovered_marker) {
+            if let Some(mi) = self
+                .aimed_marker
+                .filter(|&mi| Some(mi) != self.hovered_marker && self.marker_visible(mi))
+            {
                 self.draw_tooltip(mem_dc, mi, mx, my, mw, mh, true);
             }
 
@@ -1582,7 +1613,7 @@ impl AppState {
     }
 
     unsafe fn draw_tooltip(&self, hdc: HDC, mi: usize, mx: i32, my: i32, mw: i32, mh: i32, bottom_right: bool) {
-        let m = &self.data.markers[mi];
+        let Some(m) = self.data.markers.get(mi) else { return };
         let cat = &self.data.categories[m.cat_idx];
         let found = self.collected.contains(&m.key);
 
@@ -1818,7 +1849,7 @@ impl AppState {
                 }
                 None => self.loading_msg.clone(),
             }
-        } else if let Some(mi) = self.selected_marker {
+        } else if let Some(mi) = self.selected_marker.filter(|&mi| self.marker_visible(mi)) {
             let m = &self.data.markers[mi];
             let c = &self.data.categories[m.cat_idx];
             let st = if self.collected.contains(&m.key) { "FOUND" } else { "NOT FOUND" };
@@ -2009,6 +2040,48 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     let state = &mut *state_ptr;
 
     match msg {
+        WM_GETMINMAXINFO => {
+            let mmi = &mut *(lparam as *mut MINMAXINFO);
+            mmi.ptMinTrackSize.x = state.scaled(336) + state.scaled(200);
+            mmi.ptMinTrackSize.y =
+                state.list_top() + state.row_height() * 2 + state.status_height();
+            0
+        }
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam >> 16) & 0xFFFF) as f32 / 96.0;
+            if new_dpi > 0.0 && (new_dpi - state.dpi_scale).abs() > 0.001 {
+                let rect = unsafe { &*(lparam as *const RECT) };
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        ptr::null_mut(),
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                state.dpi_scale = new_dpi;
+                state.refresh_fonts();
+                state.layout_controls();
+                if state.list_scroll > state.max_list_scroll() {
+                    state.list_scroll = state.max_list_scroll();
+                }
+                state.invalidate();
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            if state.dragging {
+                state.dragging = false;
+                if state.drag_moved {
+                    state.save_progress();
+                }
+                state.invalidate();
+            }
+            0
+        }
         WM_SIZE => {
             state.win_w = (lparam & 0xFFFF) as i32;
             state.win_h = ((lparam >> 16) & 0xFFFF) as i32;
@@ -2178,8 +2251,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let (u, v) = state
                     .cam
                     .viewport_to_uv((x - mx) as f64, (y - my) as f64, mw as f64, mh as f64);
-                let (gx, gy) = uv_to_game(u, v);
-                state.set_waypoint(gx, gy);
+                if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                    let (gx, gy) = uv_to_game(u, v);
+                    state.set_waypoint(gx, gy);
+                }
             }
             0
         }
@@ -2213,7 +2288,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     mw as f64,
                     mh as f64,
                 );
-                state.add_custom_pin_at(u, v);
+                if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                    state.add_custom_pin_at(u, v);
+                }
             } else {
                 state.handle_click(x, y, true);
             }
@@ -2362,6 +2439,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             state.save_progress();
             state.tiles.shutdown();
             state.screenshots.shutdown();
+            if let Ok(exe) = std::env::current_exe() {
+                update::spawn_swap_on_exit(&exe);
+            }
             DestroyWindow(hwnd);
             0
         }
@@ -2377,6 +2457,10 @@ fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    let dpi_scale = {
+        let d = unsafe { GetDpiForSystem() } as f32 / 96.0;
+        if d.is_finite() && d > 0.0 { d } else { 1.0 }
+    };
 
     let exe_dir = std::env::current_exe()
         .ok()
@@ -2386,6 +2470,12 @@ fn main() {
     let progress = UserProgress::load(&progress_path);
 
     let client = Arc::new(HttpClient::new().expect("WinHTTP init failed"));
+    if let Ok(exe_path) = std::env::current_exe() {
+        let version = env!("CARGO_PKG_VERSION").to_string();
+        std::thread::spawn(move || {
+            let _ = update::check_and_stage(&exe_path, &version);
+        });
+    }
 
     let class_name = to_wide("GTAVIMapNativeClass");
     let title = to_wide("GTA VI Collectible Tracker");
@@ -2415,8 +2505,8 @@ fn main() {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1280,
-            800,
+            (1280.0 * dpi_scale) as i32,
+            (800.0 * dpi_scale) as i32,
             ptr::null_mut(),
             ptr::null_mut(),
             hinst,
@@ -2428,9 +2518,9 @@ fn main() {
     }
 
     let text_scale = sanitize_text_scale(progress.text_scale);
-    let font_regular = unsafe { make_font((15.0 * text_scale).round().max(6.0) as i32, false) };
-    let font_bold = unsafe { make_font((15.0 * text_scale).round().max(6.0) as i32, true) };
-    let font_small = unsafe { make_font((13.0 * text_scale).round().max(6.0) as i32, false) };
+    let font_regular = unsafe { make_font((15.0 * text_scale * dpi_scale).round().max(6.0) as i32, false) };
+    let font_bold = unsafe { make_font((15.0 * text_scale * dpi_scale).round().max(6.0) as i32, true) };
+    let font_small = unsafe { make_font((13.0 * text_scale * dpi_scale).round().max(6.0) as i32, false) };
     let edit_bg_brush = unsafe { CreateSolidBrush(rgb_to_colorref(COL_BG)) };
 
     let edit_cls = to_wide("EDIT");
@@ -2511,6 +2601,7 @@ fn main() {
         search_hwnd,
         slider_hwnd,
         text_scale,
+        dpi_scale,
         waypoint: progress.waypoint,
         font_regular,
         font_bold,
@@ -2622,6 +2713,14 @@ mod font_scale_tests {
         assert_eq!(sanitize_text_scale(0.5), TEXT_SCALE_MIN);
         assert_eq!(sanitize_text_scale(9.0), TEXT_SCALE_MAX);
         assert_eq!(sanitize_text_scale(1.5), 1.5);
+    }
+
+    #[test]
+    fn scaled_px_combines_text_and_dpi_scales() {
+        assert_eq!(scaled_px(100, 1.0, 1.0), 100);
+        assert_eq!(scaled_px(100, 1.0, 1.25), 125);
+        assert_eq!(scaled_px(100, 2.0, 1.0), 200);
+        assert_eq!(scaled_px(26, 0.75, 1.5), 29);
     }
 
     #[test]
