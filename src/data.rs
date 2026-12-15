@@ -666,7 +666,14 @@ fn fetch_or_cache_rpf(
     Some(bytes)
 }
 
-fn parse_rpf_points(bytes: &[u8], groups: &[&str]) -> Option<Vec<(f64, f64)>> {
+#[derive(Debug, Clone, PartialEq)]
+struct NativePoint {
+    x: f64,
+    y: f64,
+    key: String,
+}
+
+fn parse_rpf_points(bytes: &[u8], groups: &[&str]) -> Option<Vec<NativePoint>> {
     let val = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
     let objs = rpf_group_objects(&val)?;
     if !groups.is_empty() && !groups.iter().all(|g| {
@@ -688,7 +695,11 @@ fn parse_rpf_points(bytes: &[u8], groups: &[&str]) -> Option<Vec<(f64, f64)>> {
                 m.get("y").and_then(|v| v.as_f64()),
             ) {
                 if x.is_finite() && y.is_finite() {
-                    pts.push((x, y));
+                    pts.push(NativePoint {
+                        x,
+                        y,
+                        key: m.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    });
                 }
             }
         }
@@ -696,14 +707,26 @@ fn parse_rpf_points(bytes: &[u8], groups: &[&str]) -> Option<Vec<(f64, f64)>> {
     Some(pts)
 }
 
+fn apply_snap(markers: &mut [Marker], mi: usize, pt: &NativePoint) -> bool {
+    let (u, v) = game_to_uv(pt.x, pt.y);
+    if u.is_finite() && v.is_finite() {
+        markers[mi].game_x = pt.x;
+        markers[mi].game_y = pt.y;
+        markers[mi].u = u;
+        markers[mi].v = v;
+        true
+    } else {
+        false
+    }
+}
+
 /// Greedy 1-to-1 closest-pair snapping within `max_dist_m` so neighboring pins never collapse
 /// onto the same RPF coordinate.
 fn snap_category_1to1(
     markers: &mut [Marker],
     marker_indices: &[usize],
-    rpf_pts: &[(f64, f64)],
+    rpf_pts: &[NativePoint],
     max_dist_m: f64,
-    skip_rng: bool,
 ) -> usize {
     if marker_indices.is_empty() || rpf_pts.is_empty() {
         return 0;
@@ -712,12 +735,9 @@ fn snap_category_1to1(
     let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
     for &mi in marker_indices {
         let m = &markers[mi];
-        if skip_rng && m.rng_warning {
-            continue;
-        }
-        for (ri, &(rx, ry)) in rpf_pts.iter().enumerate() {
-            let dx = m.game_x - rx;
-            let dy = m.game_y - ry;
+        for (ri, pt) in rpf_pts.iter().enumerate() {
+            let dx = m.game_x - pt.x;
+            let dy = m.game_y - pt.y;
             let d2 = dx * dx + dy * dy;
             if d2 <= max_d2 {
                 pairs.push((d2, mi, ri));
@@ -733,13 +753,304 @@ fn snap_category_1to1(
             continue;
         }
         used_r[ri] = true;
-        let (rx, ry) = rpf_pts[ri];
-        let (u, v) = game_to_uv(rx, ry);
-        if u.is_finite() && v.is_finite() {
-            markers[mi].game_x = rx;
-            markers[mi].game_y = ry;
-            markers[mi].u = u;
-            markers[mi].v = v;
+        if apply_snap(markers, mi, &rpf_pts[ri]) {
+            snapped += 1;
+        }
+    }
+    snapped
+}
+
+/// Open GTA 6 Map card set names -> RPF marker key prefix.
+const CARD_TEAMS: &[(&str, &str)] = &[
+    ("Legends of Ratface", "card_ratface_"),
+    ("Right Wing: America's Hero", "card_americas_hero_"),
+    ("Jack of Hearts", "card_jack_of_hearts_"),
+    ("Ed Comics Universe", "card_ed_comics_"),
+    ("Nine1Nine", "card_nine1nine_"),
+    ("Vice City Club De Fútbol", "card_futbol_"),
+    ("Delights", "card_delights_"),
+    ("Liberty City Penetrators", "card_penetrators_"),
+    ("Los Santos Corkers", "card_corkers_"),
+    ("Vice City Manatees", "card_manatees_"),
+    ("Vice City Narcos", "card_narcos_"),
+    ("Vice City Flamingos", "card_flamingos_"),
+    ("America's Next Top Hooker", "card_top_hooker_"),
+    ("Liberty City Swingers", "card_swingers_"),
+    ("Liberty City Wrath", "card_wrath_"),
+    ("Los Santos Pounders", "card_pounders_"),
+    ("Los Santos Panic", "card_panic_"),
+    ("Backyard Wrestling", "card_wrestling_"),
+];
+
+fn card_char(c: char) -> Option<char> {
+    let lower = c.to_lowercase().next().unwrap_or(c);
+    if lower.is_ascii_alphanumeric() {
+        return Some(lower);
+    }
+    Some(match lower {
+        'á' | 'à' | 'â' | 'ä' => 'a',
+        'é' | 'è' | 'ê' | 'ë' => 'e',
+        'í' | 'ì' | 'î' | 'ï' => 'i',
+        'ó' | 'ò' | 'ô' | 'ö' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' => 'u',
+        'ñ' => 'n',
+        'ç' => 'c',
+        _ => return None,
+    })
+}
+
+fn card_key(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c != '\'' && c != '’')
+        .filter_map(card_char)
+        .collect()
+}
+
+fn card_tokens(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for c in s.chars().filter(|&c| c != '\'' && c != '’') {
+        match card_char(c) {
+            Some(ch) => cur.push(ch),
+            None if !cur.is_empty() => tokens.push(std::mem::take(&mut cur)),
+            None => {}
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    if tokens.first().is_some_and(|t| t == "the") {
+        tokens.remove(0);
+    }
+    tokens
+}
+
+fn card_team_prefix(set_name: &str) -> Option<&'static str> {
+    let want = card_key(set_name);
+    let want = want.strip_prefix("the").unwrap_or(&want);
+    CARD_TEAMS.iter().find_map(|&(name, prefix)| {
+        let key = card_key(name);
+        ((key.strip_prefix("the").unwrap_or(&key)) == want).then_some(prefix)
+    })
+}
+
+struct CardProbe {
+    team_prefix: Option<&'static str>,
+    player_key: String,
+    player_tokens: Vec<String>,
+    color_key: Option<String>,
+}
+
+struct NativeCard {
+    team_prefix: &'static str,
+    player_key: String,
+    player_tokens: Vec<String>,
+    color_key: String,
+}
+
+fn split_player_color(s: &str) -> (&str, Option<&str>) {
+    let s = s.trim();
+    if let Some(stripped) = s.strip_suffix(')') {
+        if let Some((player, color)) = stripped.rsplit_once(" (") {
+            if !player.trim().is_empty() && !color.trim().is_empty() {
+                return (player.trim(), Some(color.trim()));
+            }
+        }
+    }
+    (s, None)
+}
+
+fn make_card_probe(
+    team_prefix: Option<&'static str>,
+    player: &str,
+    color: Option<&str>,
+) -> Option<CardProbe> {
+    let player_key = card_key(player);
+    let player_tokens = card_tokens(player);
+    if player_key.is_empty() || player_tokens.is_empty() {
+        return None;
+    }
+    let color_key = match color {
+        Some(c) => {
+            let key = card_key(c);
+            if key.is_empty() {
+                return None;
+            }
+            Some(key)
+        }
+        None => None,
+    };
+    Some(CardProbe { team_prefix, player_key, player_tokens, color_key })
+}
+
+fn parse_card_probe(name: &str) -> Option<CardProbe> {
+    let trimmed = name.trim();
+    let stripped = trimmed
+        .strip_prefix("The ")
+        .or_else(|| trimmed.strip_prefix("the "))
+        .unwrap_or(trimmed);
+    if let Some((left, right)) = stripped.rsplit_once(" · ") {
+        if let Some(set_name) = right.strip_suffix(" card") {
+            let team = card_team_prefix(set_name)?;
+            let (player, color) = split_player_color(left);
+            return make_card_probe(Some(team), player, color);
+        }
+    }
+    if let Some((set_name, right)) = stripped.split_once(" card: ") {
+        let team = card_team_prefix(set_name)?;
+        let (player, color) = split_player_color(right);
+        return make_card_probe(Some(team), player, color);
+    }
+    if stripped
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w.eq_ignore_ascii_case("card"))
+    {
+        return None;
+    }
+    let (player, color) = split_player_color(stripped);
+    make_card_probe(None, player, color)
+}
+
+fn parse_native_card(key: &str) -> Option<NativeCard> {
+    let team_prefix = CARD_TEAMS
+        .iter()
+        .find_map(|&(_, prefix)| key.starts_with(prefix).then_some(prefix))?;
+    let mut rest = &key[team_prefix.len()..];
+    if let Some((head, tail)) = rest.rsplit_once('_') {
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            rest = head;
+        }
+    }
+    let mut tokens: Vec<&str> = rest.split('_').filter(|t| !t.is_empty()).collect();
+    let n = tokens.len();
+    if n < 2 {
+        return None;
+    }
+    let color_len = if n >= 3
+        && matches!(
+            (tokens[n - 2], tokens[n - 1]),
+            ("deep", "red")
+                | ("navy", "blue")
+                | ("dusty", "pink")
+                | ("light", "blue")
+                | ("bright", "orange")
+        )
+    {
+        2
+    } else {
+        1
+    };
+    if n <= color_len {
+        return None;
+    }
+    let color_key = tokens[n - color_len..].concat();
+    tokens.truncate(n - color_len);
+    if tokens.first().is_some_and(|t| *t == "the") {
+        tokens.remove(0);
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let player_tokens: Vec<String> = tokens.iter().map(|t| (*t).to_string()).collect();
+    let player_key = player_tokens.concat();
+    Some(NativeCard { team_prefix, player_key, player_tokens, color_key })
+}
+
+fn card_player_matches(probe: &CardProbe, native: &NativeCard) -> bool {
+    if probe.player_key == native.player_key || probe.player_tokens == native.player_tokens {
+        return true;
+    }
+    let probe_in_native = probe.player_tokens.iter().all(|t| native.player_tokens.contains(t));
+    let native_in_probe = native.player_tokens.iter().all(|t| probe.player_tokens.contains(t));
+    probe_in_native || native_in_probe
+}
+
+fn card_identity_matches(probe: &CardProbe, native: &NativeCard) -> bool {
+    if let Some(color) = &probe.color_key {
+        if color != &native.color_key {
+            return false;
+        }
+    }
+    card_player_matches(probe, native)
+}
+
+/// Identity-aware 1-to-1 card snapping. Cards are matched by set + player (+ colour
+/// when the community name specifies one) before distance; bare player names only
+/// snap when they identify one native card globally. Unmatched cards stay at their
+/// community coordinates instead of snapping to a neighbouring wrong card.
+fn snap_cards_1to1(
+    markers: &mut [Marker],
+    marker_indices: &[usize],
+    rpf_pts: &[NativePoint],
+    max_dist_m: f64,
+) -> usize {
+    if marker_indices.is_empty() || rpf_pts.is_empty() {
+        return 0;
+    }
+    // shortcut: identity comes from display-name set/player/color tokens, so a renamed
+    // card stays unsnapped; upgrade to hashed card IDs if upstream stops matching keys.
+    let natives: Vec<Option<NativeCard>> =
+        rpf_pts.iter().map(|p| parse_native_card(&p.key)).collect();
+    let max_d2 = max_dist_m * max_dist_m;
+    let mut pairs: Vec<(u8, f64, usize, usize)> = Vec::new();
+    for &mi in marker_indices {
+        let m = &markers[mi];
+        if m.rng_warning {
+            continue;
+        }
+        let Some(probe) = parse_card_probe(&m.name) else {
+            continue;
+        };
+        let tier = if probe.color_key.is_some() { 0u8 } else { 1u8 };
+        if let Some(team) = probe.team_prefix {
+            for (ri, native) in natives.iter().enumerate() {
+                let Some(native) = native else { continue };
+                if native.team_prefix != team || !card_identity_matches(&probe, native) {
+                    continue;
+                }
+                let pt = &rpf_pts[ri];
+                let dx = m.game_x - pt.x;
+                let dy = m.game_y - pt.y;
+                let d2 = dx * dx + dy * dy;
+                if d2 <= max_d2 {
+                    pairs.push((tier, d2, mi, ri));
+                }
+            }
+        } else {
+            let mut only = None;
+            let mut count = 0usize;
+            for (ri, native) in natives.iter().enumerate() {
+                if native
+                    .as_ref()
+                    .is_some_and(|n| card_identity_matches(&probe, n))
+                {
+                    count += 1;
+                    only = Some(ri);
+                    if count > 1 {
+                        break;
+                    }
+                }
+            }
+            let Some(ri) = only.filter(|_| count == 1) else { continue };
+            let pt = &rpf_pts[ri];
+            let dx = m.game_x - pt.x;
+            let dy = m.game_y - pt.y;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= max_d2 {
+                pairs.push((tier, d2, mi, ri));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut used_m = HashSet::new();
+    let mut used_r = vec![false; rpf_pts.len()];
+    let mut snapped = 0usize;
+    for (_, _, mi, ri) in pairs {
+        if used_r[ri] || !used_m.insert(mi) {
+            continue;
+        }
+        used_r[ri] = true;
+        if apply_snap(markers, mi, &rpf_pts[ri]) {
             snapped += 1;
         }
     }
@@ -800,8 +1111,11 @@ fn snap_to_rpf_coords(
             .iter()
             .filter(|&&mi| kind != "card" || !data.markers[mi].rng_warning)
             .count();
-        let snapped =
-            snap_category_1to1(&mut data.markers, &indices, &rpf_pts, max_dist, kind == "card");
+        let snapped = if kind == "card" {
+            snap_cards_1to1(&mut data.markers, &indices, &rpf_pts, max_dist)
+        } else {
+            snap_category_1to1(&mut data.markers, &indices, &rpf_pts, max_dist)
+        };
         data.qa.snap_eligible += eligible;
         data.qa.snap_matched += snapped;
         if eligible > 0 && snapped == 0 && failed.len() == failed_before {
@@ -1366,13 +1680,46 @@ mod tests {
     }
 
     #[test]
-    fn snap_category_1to1_snaps_uniquely_and_skips_far_or_rng() {
-        let mk = |key: &str, gx: f64, gy: f64, rng: bool| {
+    fn snap_category_1to1_snaps_uniquely_within_radius() {
+        let mk = |key: &str, gx: f64, gy: f64| {
             let (u, v) = game_to_uv(gx, gy);
             Marker {
                 key: key.into(),
                 cat_idx: 0,
                 name: key.into(),
+                area: String::new(),
+                desc: String::new(),
+                screenshot: String::new(),
+                rng_warning: false,
+                pays_money: false,
+                game_x: gx,
+                game_y: gy,
+                u,
+                v,
+            }
+        };
+        let mut markers = vec![
+            mk("scoop-055", -6349.0, 2734.0), // 6.7m from RPF (-6342.5, 2731.9)
+            mk("scoop-dup", -6348.0, 2735.0), // also near same RPF, should NOT collapse
+            mk("scoop-far", -6400.0, 2734.0), // >25m away, stays untouched
+        ];
+        let rpf = vec![NativePoint { x: -6342.5, y: 2731.9, key: String::new() }];
+        let n = snap_category_1to1(&mut markers, &[0, 1, 2], &rpf, 25.0);
+        assert_eq!(n, 1);
+        // Closest marker (index 1) gets the sole RPF point; the neighbor stays put.
+        assert!((markers[1].game_x - (-6342.5)).abs() < 0.01);
+        assert!((markers[0].game_x - (-6349.0)).abs() < 0.01);
+        assert!((markers[2].game_x - (-6400.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn snap_cards_matches_identity_and_prefers_explicit_variant() {
+        let mk = |key: &str, name: &str, gx: f64, gy: f64, rng: bool| {
+            let (u, v) = game_to_uv(gx, gy);
+            Marker {
+                key: key.into(),
+                cat_idx: 0,
+                name: name.into(),
                 area: String::new(),
                 desc: String::new(),
                 screenshot: String::new(),
@@ -1384,42 +1731,106 @@ mod tests {
                 v,
             }
         };
-        let mut markers = vec![
-            mk("scoop-055", -6349.0, 2734.0, false), // 6.7m from RPF (-6342.5, 2731.9)
-            mk("scoop-dup", -6348.0, 2735.0, false), // also near same RPF, should NOT collapse
-            mk("scoop-far", -6400.0, 2734.0, false), // >25m away, stays untouched
-            mk("card-rng", -6342.0, 2732.0, true),   // RNG yellow box, skipped when skip_rng=true
+        let pt = |x: f64, y: f64, key: &str| NativePoint { x, y, key: key.into() };
+        let rpf = vec![
+            pt(1000.0, 1000.0, "card_top_hooker_kalvyn_standard"),
+            pt(2000.0, 1000.0, "card_ratface_wokester_purple"),
+            pt(3000.0, 1002.9, "card_nine1nine_meghan_gold"),
+            pt(3000.0, 4000.0, "card_penetrators_dangelou_miles_standard"),
         ];
-        let rpf = vec![(-6342.5, 2731.9)];
-        let n = snap_category_1to1(&mut markers, &[0, 1, 2, 3], &rpf, 25.0, true);
-        assert_eq!(n, 1);
-        // Closest non-RNG marker (index 1: 6.3m vs index 0: 6.8m) gets the sole RPF point.
-        assert!((markers[1].game_x - (-6342.5)).abs() < 0.01);
-        assert!((markers[0].game_x - (-6349.0)).abs() < 0.01);
-        assert!((markers[2].game_x - (-6400.0)).abs() < 0.01);
-        assert!((markers[3].game_x - (-6342.0)).abs() < 0.01);
+        let mut markers = vec![
+            mk("underdog", "America's Next Top Hooker card: Kalvyn (Underdog)", 1000.0, 1000.5, false),
+            mk("standard", "America's Next Top Hooker card: Kalvyn (Standard)", 1000.0, 1012.7, false),
+            mk("wokester-plain", "Legends of Ratface card: Wokester", 2000.0, 1002.8, false),
+            mk("wokester-purple", "Legends of Ratface card: Wokester (Purple)", 2000.0, 1005.3, false),
+            mk("dangelou", "Liberty City Penetrators card: D'Angelou Miles", 3000.0, 3000.0, false),
+            mk("rng", "America's Next Top Hooker card: Kalvyn (Standard)", 1000.0, 1000.0, true),
+        ];
+        let n = snap_cards_1to1(&mut markers, &[0, 1, 2, 3, 4, 5], &rpf, 25.0);
+        assert_eq!(n, 2);
+        assert!((markers[0].game_y - 1000.5).abs() < 0.01, "underdog must not take standard");
+        assert!((markers[1].game_x - 1000.0).abs() < 0.01 && (markers[1].game_y - 1000.0).abs() < 0.01);
+        assert!((markers[2].game_y - 1002.8).abs() < 0.01, "plain pin must not take purple");
+        assert!((markers[3].game_y - 1000.0).abs() < 0.01, "purple pin snaps despite being farther");
+        assert!((markers[4].game_y - 3000.0).abs() < 0.01, "wrong card identity must not snap");
+        assert!((markers[5].game_y - 1000.0).abs() < 0.01, "RNG pin stays untouched");
+    }
+
+    #[test]
+    fn snap_cards_handles_teamless_names_containment_and_generic_names() {
+        let mk = |key: &str, name: &str, gx: f64, gy: f64| {
+            let (u, v) = game_to_uv(gx, gy);
+            Marker {
+                key: key.into(),
+                cat_idx: 0,
+                name: name.into(),
+                area: String::new(),
+                desc: String::new(),
+                screenshot: String::new(),
+                rng_warning: false,
+                pays_money: false,
+                game_x: gx,
+                game_y: gy,
+                u,
+                v,
+            }
+        };
+        let pt = |x: f64, y: f64, key: &str| NativePoint { x, y, key: key.into() };
+        let rpf = vec![
+            pt(100.0, 100.0, "card_corkers_anthony_herndon_gold"),
+            pt(200.0, 100.0, "card_swingers_garth_buxton_standard"),
+            pt(300.0, 100.0, "card_manatees_tusi_taufua_silver"),
+            pt(400.0, 100.0, "card_delights_crystal_standard"),
+            pt(410.0, 100.0, "card_top_hooker_crystal_standard"),
+            pt(500.0, 100.0, "card_americas_hero_right_vs_left_red"),
+            pt(600.0, 100.0, "card_ed_comics_fornicator_orange"),
+            pt(700.0, 100.0, "card_futbol_ayokunumi_kasimu_standard"),
+        ];
+        let mut markers = vec![
+            mk("no-color", "Los Santos Corkers card: Anthony Herndon", 100.0, 101.0),
+            mk("player-only-unique", "Garth Buxton", 200.0, 102.0),
+            mk("player-only-color", "Tusi Taufua (Silver)", 300.0, 103.0),
+            mk("player-only-ambiguous", "Crystal", 405.0, 101.0),
+            mk("containment", "Right Wing: America's Hero card: Right Wing vs Left Wing", 500.0, 101.0),
+            mk("leading-the", "Ed Comics Universe card: The Fornicator", 600.0, 101.0),
+            mk("set-only", "Vice City Club De Fútbol card", 700.0, 101.0),
+        ];
+        let n = snap_cards_1to1(&mut markers, &[0, 1, 2, 3, 4, 5, 6], &rpf, 25.0);
+        assert_eq!(n, 5);
+        assert!((markers[0].game_x - 100.0).abs() < 0.01 && (markers[0].game_y - 100.0).abs() < 0.01);
+        assert!((markers[1].game_y - 100.0).abs() < 0.01);
+        assert!((markers[2].game_y - 100.0).abs() < 0.01);
+        assert!((markers[3].game_y - 101.0).abs() < 0.01, "ambiguous player-only name stays put");
+        assert!((markers[4].game_y - 100.0).abs() < 0.01);
+        assert!((markers[5].game_y - 100.0).abs() < 0.01);
+        assert!((markers[6].game_y - 101.0).abs() < 0.01, "set-only generic name stays put");
     }
 
     #[test]
     fn rpf_points_can_be_limited_to_the_requested_native_groups() {
+        let coords = |pts: Option<Vec<NativePoint>>| {
+            pts.map(|points| points.into_iter().map(|p| (p.x, p.y)).collect::<Vec<_>>())
+        };
         let bytes = br#"[
             {"key":"native_under_bridges","markers":[{"x":1.0,"y":2.0}]},
             {"key":"native_knife_flights","markers":[{"x":3.0,"y":4.0}]}
         ]"#;
         assert_eq!(
-            parse_rpf_points(bytes, &["native_under_bridges"]),
+            coords(parse_rpf_points(bytes, &["native_under_bridges"])),
             Some(vec![(1.0, 2.0)])
         );
         assert_eq!(
-            parse_rpf_points(bytes, &[]),
+            coords(parse_rpf_points(bytes, &[])),
             Some(vec![(1.0, 2.0), (3.0, 4.0)])
         );
         // Object-shaped roots (single group) and multi-group files work too.
         let single = br#"{"key":"native_style_magazines","markers":[{"x":5.0,"y":6.0}]}"#;
         assert_eq!(
-            parse_rpf_points(single, &["native_style_magazines"]),
+            coords(parse_rpf_points(single, &["native_style_magazines"])),
             Some(vec![(5.0, 6.0)])
         );
+        let keyed = br#"{"key":"native_cards_test","markers":[{"x":1.0,"y":2.0,"key":"card_test_key"}]}"#;
+        assert_eq!(parse_rpf_points(keyed, &[]).unwrap()[0].key, "card_test_key");
         // Missing requested group or malformed structure fails loudly.
         assert_eq!(parse_rpf_points(bytes, &["native_under_bridges", "native_missing"]), None);
         assert_eq!(parse_rpf_points(bytes, &["native_missing"]), None);
