@@ -1550,10 +1550,12 @@ impl AppState {
             }
             let fb = map_btns[1];
             if self.custom_pins.len() >= 2 {
-                let rw = 196;
-                let rx = mx + mw - rw - 8;
-                fill_rect_rgb(mem_dc, rx, 8, rx + rw, 36, COL_PANEL);
-                frame_rect_rgb(mem_dc, rx, 8, rx + rw, 36, COL_BORDER);
+                let rw = self.scaled(204).min((mw - self.scaled(16)).max(120));
+                let ry = self.scaled(8);
+                let rh = self.scaled(28);
+                let rx = mx + mw - rw - self.scaled(8);
+                fill_rect_rgb(mem_dc, rx, ry, rx + rw, ry + rh, COL_PANEL);
+                frame_rect_rgb(mem_dc, rx, ry, rx + rw, ry + rh, COL_BORDER);
                 SelectObject(mem_dc, self.font_small);
                 SetTextColor(mem_dc, rgb_to_colorref(COL_TEXT));
                 let route_txt = format!(
@@ -1561,27 +1563,37 @@ impl AppState {
                     format_distance(route_distance_m(&self.route_points())),
                     self.custom_pins.len()
                 );
-                draw_text_line(mem_dc, &route_txt, rx + 6, 8, rx + rw - 6, 36, DT_CENTER);
+                draw_text_line(mem_dc, &route_txt, rx + self.scaled(6), ry, rx + rw - self.scaled(6), ry + rh, DT_CENTER);
             }
             if self.show_follow_tip {
+                let pad = self.scaled(10);
                 let tx = fb.x;
-                let ty = fb.y + fb.h + 6;
-                let tw = 276.min((mw - 50).max(180));
-                let th = 58;
+                let ty = fb.y + fb.h + self.scaled(6);
+                let max_tw = (mx + mw - tx - self.scaled(8)).max(self.scaled(180));
+                let tw = self.scaled(310).min(max_tw);
+                let inner_w = (tw - pad * 2).max(self.scaled(120));
+                let title = "Follow (G) — Live Player Tracking";
+                let body = "Launch GTA via VODKA or LarpCity to auto-track your live position & arrow. Click to dismiss.";
+                SelectObject(mem_dc, self.font_bold);
+                let title_h = measure_wrapped_height(mem_dc, title, inner_w).max(self.scaled(18));
+                SelectObject(mem_dc, self.font_small);
+                let body_h = measure_wrapped_height(mem_dc, body, inner_w).max(self.scaled(28));
+                let gap = self.scaled(4);
+                let th = pad + title_h + gap + body_h + pad;
                 fill_rect_rgb(mem_dc, tx, ty, tx + tw, ty + th, 0x111622);
                 frame_rect_rgb(mem_dc, tx, ty, tx + tw, ty + th, COL_BTN_ACTIVE);
                 SelectObject(mem_dc, self.font_bold);
                 SetTextColor(mem_dc, rgb_to_colorref(COL_TEXT));
-                draw_text_line(mem_dc, "Follow (G) — Live Player Tracking", tx + 10, ty + 6, tx + tw - 10, ty + 22, DT_LEFT);
+                draw_text_wrapped(mem_dc, title, tx + pad, ty + pad, tx + tw - pad, ty + pad + title_h);
                 SelectObject(mem_dc, self.font_small);
                 SetTextColor(mem_dc, rgb_to_colorref(COL_MUTED));
                 draw_text_wrapped(
                     mem_dc,
-                    "Launch GTA via VODKA or LarpCity to auto-track your live position & arrow. Click to dismiss.",
-                    tx + 10,
-                    ty + 24,
-                    tx + tw - 10,
-                    ty + th - 4,
+                    body,
+                    tx + pad,
+                    ty + pad + title_h + gap,
+                    tx + tw - pad,
+                    ty + th - pad,
                 );
             }
 

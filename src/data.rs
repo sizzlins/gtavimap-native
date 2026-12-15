@@ -1229,10 +1229,40 @@ fn snap_to_rpf_coords(
     // Only keep parsed points for files referenced by more than one category;
     // single-use files (e.g. 1.5 MB native-vehicle-spawns.json) drop immediately.
     let mut uses: HashMap<&str, usize> = HashMap::new();
-    for &(_, files, _) in RPF_SNAP_SOURCES {
-        for &(f, _) in files {
-            *uses.entry(f).or_insert(0) += 1;
+    let mut to_warm: Vec<&str> = Vec::new();
+    for &(kind, files, _) in RPF_SNAP_SOURCES {
+        if !data.categories.iter().any(|c| c.key == kind) {
+            continue;
         }
+        for &(f, _) in files {
+            let count = uses.entry(f).or_insert(0);
+            if *count == 0
+                && (force_refresh || !cache_dir.join("data").join("gtavi").join(f).exists())
+            {
+                to_warm.push(f);
+            }
+            *count += 1;
+        }
+    }
+    // Cold start or Refresh: fetch missing RPF files in parallel (capped at 6
+    // workers) so a virgin launch doesn't block on ~19 sequential HTTPS calls.
+    let mut warmed: HashSet<&str> = HashSet::new();
+    if to_warm.len() > 1 {
+        let queue = std::sync::Mutex::new(to_warm);
+        let done = std::sync::Mutex::new(Vec::<&str>::new());
+        let workers = 6usize;
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    let next = queue.lock().unwrap().pop();
+                    let Some(f) = next else { break };
+                    if fetch_or_cache_rpf(client, cache_dir, f, force_refresh).is_some() {
+                        done.lock().unwrap().push(f);
+                    }
+                });
+            }
+        });
+        warmed.extend(done.into_inner().unwrap());
     }
     let mut file_cache: HashMap<&str, Option<RpfGroups>> = HashMap::new();
     let mut failed: Vec<&str> = Vec::new();
@@ -1244,15 +1274,16 @@ fn snap_to_rpf_coords(
         let failed_before = failed.len();
         let mut rpf_pts = Vec::new();
         for &(f, groups) in files {
+            let need_refresh = force_refresh && !warmed.contains(f);
             let shared = uses.get(f).copied().unwrap_or(0) > 1;
             let loaded_once;
             let doc_opt = if shared {
                 file_cache
                     .entry(f)
-                    .or_insert_with(|| fetch_or_cache_rpf(client, cache_dir, f, force_refresh))
+                    .or_insert_with(|| fetch_or_cache_rpf(client, cache_dir, f, need_refresh))
                     .as_ref()
             } else {
-                loaded_once = fetch_or_cache_rpf(client, cache_dir, f, force_refresh);
+                loaded_once = fetch_or_cache_rpf(client, cache_dir, f, need_refresh);
                 loaded_once.as_ref()
             };
             match doc_opt.map(|doc| select_rpf_points(doc, groups)) {
