@@ -322,7 +322,9 @@ impl LiveTracker {
         changed
     }
 
-    /// Where the waypoint bridge script lives, beside the sync mod's storage.
+    /// Where the installed waypoint bridge script lives, beside the sync mod's storage.
+    /// Requires the script file to already exist so double-clicking never drops an
+    /// unsolicited executable script into the runner's scripts folder.
     pub fn waypoint_script_path(&self) -> Option<PathBuf> {
         if let Some(scripts) = self
             .mod_file
@@ -330,13 +332,16 @@ impl LiveTracker {
             .and_then(|f| f.parent())
             .and_then(|d| d.parent())
         {
-            return Some(scripts.join("gtavimap_waypoint.luau"));
+            let p = scripts.join("gtavimap_waypoint.luau");
+            if p.is_file() {
+                return Some(p);
+            }
         }
         let root = self.larp_root.as_ref()?;
         [root.join("scripts"), root.join("bin").join("scripts")]
             .into_iter()
-            .find(|d| d.is_dir())
             .map(|d| d.join("gtavimap_waypoint.luau"))
+            .find(|p| p.is_file())
     }
 
     fn try_attach(&mut self) -> bool {

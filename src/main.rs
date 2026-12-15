@@ -262,6 +262,7 @@ struct AppState {
     save_summary: Option<SaveSummary>,
     save_blocked: bool,
     load_warning: Option<String>,
+    enabled_cats_unset: bool,
     categories_migrated: bool,
     last_click_toggle: Option<String>,
 
@@ -326,10 +327,11 @@ impl AppState {
         self.font_regular = regular;
         self.font_bold = bold;
         self.font_small = small;
+        // Reassign the EDIT control's font before deleting the old HFONT.
+        SendMessageW(self.search_hwnd, WM_SETFONT, self.font_regular as WPARAM, 1);
         DeleteObject(old_regular);
         DeleteObject(old_bold);
         DeleteObject(old_small);
-        SendMessageW(self.search_hwnd, WM_SETFONT, self.font_regular as WPARAM, 1);
     }
 
     unsafe fn apply_text_scale(&mut self, scale: f32, save: bool) {
@@ -696,7 +698,7 @@ impl AppState {
         self.invalidate();
     }
 
-    fn save_progress(&self) {
+    fn save_progress(&mut self) {
         if self.save_blocked {
             return;
         }
@@ -716,7 +718,9 @@ impl AppState {
             waypoint: self.waypoint,
             categories_migrated: self.categories_migrated,
         };
-        let _ = p.save(&self.progress_path);
+        if let Err(e) = p.save(&self.progress_path) {
+            self.loading_msg = format!("Progress save failed: {e}");
+        }
     }
 
     fn dismiss_follow_tip(&mut self) {
@@ -844,8 +848,9 @@ impl AppState {
                         progress_dirty = true;
                     }
                 }
-                if self.enabled_cats.is_empty() {
+                if self.enabled_cats_unset {
                     self.enable_collectibles_only();
+                    self.enabled_cats_unset = false;
                 }
                 self.loading_msg = format!(
                     "Loaded {total_markers} markers ({total_cats} categories) · Data: Open GTA 6 Map (CC BY 4.0){warn_suffix}{save_warn}"
@@ -1260,6 +1265,12 @@ impl AppState {
         ordered.sort_by_key(|&mi| self.collected.contains(&self.data.markers[mi].key));
         let total = ordered.len();
         ordered.truncate(12);
+        // Snapshot marker keys before TrackPopupMenu: WM_DATA_READY can replace
+        // self.data while the modal menu loop runs, invalidating raw indices.
+        let ordered_keys: Vec<String> = ordered
+            .iter()
+            .map(|&mi| self.data.markers[mi].key.clone())
+            .collect();
         let mut pt = POINT { x, y };
         unsafe {
             ClientToScreen(self.hwnd, &mut pt);
@@ -1289,8 +1300,11 @@ impl AppState {
             DestroyMenu(menu);
             id as usize
         };
-        if picked >= 1 && picked <= ordered.len() {
-            self.toggle_marker_found(ordered[picked - 1], false);
+        if picked >= 1 && picked <= ordered_keys.len() {
+            let want = &ordered_keys[picked - 1];
+            if let Some(mi) = self.data.markers.iter().position(|m| m.key == *want) {
+                self.toggle_marker_found(mi, false);
+            }
         }
     }
 
@@ -1406,12 +1420,19 @@ impl AppState {
                 for b in self.sidebar_buttons() {
                     if hit_rect(b, x, y) {
                         match b.id {
-                            BTN_COLLECTIBLES => self.enable_collectibles_only(),
+                            BTN_COLLECTIBLES => {
+                                self.enable_collectibles_only();
+                                self.enabled_cats_unset = false;
+                            }
                             BTN_ALL => {
                                 self.enabled_cats =
                                     self.data.categories.iter().map(|c| c.key.clone()).collect();
+                                self.enabled_cats_unset = false;
                             }
-                            BTN_NONE => self.enabled_cats.clear(),
+                            BTN_NONE => {
+                                self.enabled_cats.clear();
+                                self.enabled_cats_unset = false;
+                            }
                             BTN_HIDE_FOUND => self.hide_collected = !self.hide_collected,
                             BTN_DAY_NIGHT => self.night_mode = !self.night_mode,
                             BTN_REFRESH => self.start_data_load(true),
@@ -1440,6 +1461,7 @@ impl AppState {
                             } else if !self.enabled_cats.remove(&key) {
                                 self.enabled_cats.insert(key);
                             }
+                            self.enabled_cats_unset = false;
                             self.save_progress();
                             self.invalidate();
                         }
@@ -1472,8 +1494,16 @@ impl AppState {
         let h = self.win_h.max(1);
         unsafe {
             let mem_dc = CreateCompatibleDC(hdc);
+            if mem_dc.is_null() {
+                return;
+            }
             let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+            if mem_bmp.is_null() {
+                DeleteDC(mem_dc);
+                return;
+            }
             let old_bmp = SelectObject(mem_dc, mem_bmp);
+            let old_font = SelectObject(mem_dc, self.font_regular);
 
             // 1. Render map viewport on CPU and blit via StretchDIBits
             let (mx, my, mw, mh) = self.map_rect();
@@ -1608,6 +1638,7 @@ impl AppState {
             self.draw_status_bar(mem_dc);
 
             BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+            SelectObject(mem_dc, old_font);
             SelectObject(mem_dc, old_bmp);
             DeleteObject(mem_bmp);
             DeleteDC(mem_dc);
@@ -1708,9 +1739,12 @@ impl AppState {
         SetTextColor(hdc, rgb_to_colorref(if self.live.player.is_some() { COL_TEXT } else { COL_MUTED }));
         draw_text_line(hdc, &live_txt, 22 + dot_d, t.live_y, sw - 14, t.live_y + t.live_h, DT_LEFT | DT_END_ELLIPSIS);
 
-        // Clip region for scrollable category/search list
+        // Clip region for scrollable category/search list (guard against inverted rect when short)
         let list_top = self.list_top();
         let row_h = self.row_height();
+        if sh <= list_top || sw <= 1 {
+            return;
+        }
         let rgn = CreateRectRgn(0, list_top, sw - 1, sh);
         SelectClipRgn(hdc, rgn);
 
@@ -1905,11 +1939,13 @@ impl AppState {
         if bottom_right {
             tx = mx + mw - card_w - 8;
             ty = (my + mh - card_h - 8).max(my + 44);
-        } else if tx + card_w > mx + mw - 8 {
-            tx = (self.mouse_x - card_w - 14).max(mx + 8);
-        }
-        if ty + card_h > my + mh - 8 {
-            ty = (self.mouse_y - card_h - 14).max(my + 8);
+        } else {
+            if tx + card_w > mx + mw - 8 {
+                tx = (self.mouse_x - card_w - 14).max(mx + 8);
+            }
+            if ty + card_h > my + mh - 8 {
+                ty = (self.mouse_y - card_h - 14).max(my + 8);
+            }
         }
 
         fill_rect_rgb(hdc, tx, ty, tx + card_w, ty + card_h, 0x111622);
@@ -2136,8 +2172,16 @@ unsafe fn draw_text_wrapped(hdc: HDC, s: &str, l: i32, t: i32, r: i32, b: i32) {
 /// hot-reloads it on change and the fresh copy places the waypoint once.
 /// Keep the body in sync with `mod/gtavimap_waypoint.luau`.
 fn waypoint_script(gx: f64, gy: f64, clear: bool) -> String {
+    static WP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let ts = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = WP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let req_id = format!("{ts}-{seq}");
     include_str!("../mod/gtavimap_waypoint.luau")
         .replacen("local ENABLED = false", "local ENABLED = true", 1)
+        .replacen("local REQ_ID = \"\"", &format!("local REQ_ID = \"{req_id}\""), 1)
         .replacen(
             "local CLEAR_WAYPOINT = false",
             &format!("local CLEAR_WAYPOINT = {clear}"),
@@ -2158,6 +2202,12 @@ fn waypoint_script(gx: f64, gy: f64, clear: bool) -> String {
 /// Atomically replace the bridge script (temp file plus rename in the same
 /// folder, so the VISE watcher sees one clean change).
 fn write_waypoint_request(path: &Path, gx: f64, gy: f64, clear: bool) -> std::io::Result<()> {
+    if !clear && (!gx.is_finite() || !gy.is_finite()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "non-finite waypoint coordinates",
+        ));
+    }
     let tmp = path.with_file_name("gtavimap_waypoint.luau.tmp");
     std::fs::write(&tmp, waypoint_script(gx, gy, clear))?;
     match std::fs::rename(&tmp, path) {
@@ -2262,6 +2312,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             state.win_w = (lparam & 0xFFFF) as i32;
             state.win_h = ((lparam >> 16) & 0xFFFF) as i32;
             state.layout_controls();
+            state.list_scroll = state.list_scroll.min(state.max_list_scroll());
             state.invalidate();
             0
         }
@@ -2445,6 +2496,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let (gx, gy) = uv_to_game(u, v);
                     state.set_waypoint(gx, gy);
                 }
+            } else if y < state.win_h - state.status_height() {
+                state.handle_click(x, y, false);
             }
             0
         }
@@ -2823,6 +2876,7 @@ fn main() {
         exe_dir,
         progress_path,
         collected: progress.collected,
+        enabled_cats_unset: progress.enabled_categories.is_none(),
         enabled_cats: progress.enabled_categories.unwrap_or_default(),
         hide_collected: progress.hide_collected,
         night_mode: progress.night_mode,
@@ -2910,6 +2964,8 @@ fn main() {
             DestroyAcceleratorTable(accel_table);
         }
 
+        // Clear GWLP_USERDATA before freeing AppState so late messages cannot UAF.
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         // Clean up boxed state and GDI handles.
         let s = Box::from_raw(state_ptr);
         DeleteObject(s.font_regular);
@@ -3015,6 +3071,9 @@ mod font_scale_tests {
         let second = std::fs::read_to_string(&path).unwrap();
         assert!(second.contains("local WAYPOINT_X = 300.0"), "{second}");
         assert!(second.contains("local WAYPOINT_Y = -400.0"), "{second}");
+        assert_ne!(first, second, "each request carries a fresh REQ_ID");
+        assert!(write_waypoint_request(&path, f64::NAN, 0.0, false).is_err());
+        assert!(write_waypoint_request(&path, f64::INFINITY, 0.0, false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

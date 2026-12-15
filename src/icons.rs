@@ -81,6 +81,7 @@ pub fn icon_row(cat_key: &str) -> usize {
 
 struct Atlas {
     width: usize,
+    height: usize,
     rgba: Vec<u8>,
 }
 
@@ -89,19 +90,26 @@ fn atlas() -> &'static Atlas {
     ATLAS.get_or_init(|| {
         let bytes: &[u8] = include_bytes!("../assets/icons.webp");
         let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).expect("icons.webp header");
-        let (w, _) = dec.dimensions();
+        let (w, h) = dec.dimensions();
         let mut rgba = vec![0u8; dec.output_buffer_size().expect("icons.webp size")];
         dec.read_image(&mut rgba).expect("icons.webp decode");
         assert!(dec.has_alpha(), "icons.webp must be RGBA");
-        Atlas { width: w as usize, rgba }
+        Atlas { width: w as usize, height: h as usize, rgba }
     })
 }
 
 /// Alpha-blend icon `row` at size index `size` (into `SIZES`) centered on (cx, cy) of a 0x00RRGGBB buffer.
 pub fn blit(pixels: &mut [u32], width: usize, height: usize, row: usize, size: usize, cx: i32, cy: i32) {
     let a = atlas();
+    if size >= SIZES.len()
+        || (row + 1).saturating_mul(CELL) > a.height
+        || (size + 1).saturating_mul(CELL) > a.width
+        || pixels.len() < width.saturating_mul(height)
+    {
+        return;
+    }
     let s = SIZES[size];
-    let (x0, y0) = (cx - s as i32 / 2, cy - s as i32 / 2);
+    let (x0, y0) = (cx.saturating_sub(s as i32 / 2), cy.saturating_sub(s as i32 / 2));
     for iy in 0..s {
         let y = y0 + iy as i32;
         if y < 0 || y as usize >= height {
@@ -138,5 +146,10 @@ mod tests {
         blit(&mut px, 32, 32, icon_row("safehouse"), 2, 16, 16);
         assert_ne!(px[16 * 32 + 16], 0x00FF_00FF);
         assert_eq!(px[0], 0x00FF_00FF);
+        // Out-of-bounds row/size/buffer/extreme center never panics.
+        blit(&mut px, 32, 32, 999, 2, 16, 16);
+        blit(&mut px, 32, 32, 0, 9, 16, 16);
+        blit(&mut px[..10], 32, 32, 0, 2, 16, 16);
+        blit(&mut px, 32, 32, 0, 2, i32::MIN, i32::MIN);
     }
 }
