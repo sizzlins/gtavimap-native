@@ -23,6 +23,15 @@ jobs:
         with:
           ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
+      - name: Verify release tag matches Cargo.toml
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ($env:TAG -ne "v$ver") {
+            Write-Error "Release tag '$($env:TAG)' does not match Cargo.toml version 'v$ver'"
+            exit 1
+          }
+      - run: cargo test --locked
       - run: cargo build --release --locked
       - name: Upload assets
         shell: bash
