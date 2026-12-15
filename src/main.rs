@@ -15,7 +15,7 @@ use coords::{
     Camera, PlayerTrail,
 };
 use data::{
-    is_permanent_category, load_map_data, migrate_enabled_categories, CustomPin, MapData,
+    is_permanent_category, load_map_data, migrate_enabled_categories, CustomPin, LoadQa, MapData,
     UserProgress, MAX_CUSTOM_PINS,
 };
 use http::HttpClient;
@@ -824,16 +824,13 @@ impl AppState {
                 );
                 let mut progress_dirty = legacy_cats;
                 self.categories_migrated = true;
-                let warn_suffix = map_data
-                    .warning
-                    .as_deref()
-                    .map(|w| format!(" · {w}"))
-                    .unwrap_or_default();
-                let save_warn = self
-                    .load_warning
-                    .as_deref()
-                    .map(|w| format!(" · {w}"))
-                    .unwrap_or_default();
+                self.loading_msg = loaded_status_message(
+                    total_markers,
+                    total_cats,
+                    map_data.qa,
+                    map_data.warning.as_deref(),
+                    self.load_warning.as_deref(),
+                );
                 self.data = map_data;
                 self.aimed_marker = None;
                 self.hovered_marker = None;
@@ -847,15 +844,6 @@ impl AppState {
                 if self.enabled_cats.is_empty() {
                     self.enable_collectibles_only();
                 }
-                let qa = self.data.qa;
-                self.loading_msg = format!(
-                    "Loaded {total_markers} pins ({total_cats} categories) · snap {}/{} · {} dropped, {} merged, {} moved · Data: Open GTA 6 Map (CC BY 4.0){warn_suffix}{save_warn}",
-                    qa.snap_matched,
-                    qa.snap_eligible,
-                    qa.cards_dropped,
-                    qa.cards_merged,
-                    qa.cards_moved
-                );
                 self.rebuild_list_rows();
                 self.start_save_bridge_init();
                 if progress_dirty {
@@ -2059,15 +2047,28 @@ impl AppState {
         } else {
             self.loading_msg.clone()
         };
-        draw_text_line(hdc, &left_msg, 10, y0, self.win_w / 2 + 120, self.win_h, DT_LEFT | DT_END_ELLIPSIS);
+        let left_right = status_left_rect_right(self.win_w, measure_line_width(hdc, &left_msg));
+        draw_text_line(hdc, &left_msg, 10, y0, left_right, self.win_h, DT_LEFT | DT_END_ELLIPSIS);
 
-        SetTextColor(hdc, rgb_to_colorref(COL_MUTED));
-        let right_msg = format!(
-            "Zoom {:.1} | $ = Cash | Click: Toggle | Shift+RClick: Pin | Dbl-click: Waypoint | Del: Clear WP | N: Nearest | Tab: Panel",
-            self.cam.zoom
-        );
-        draw_text_line(hdc, &right_msg, self.win_w / 2 + 126, y0, self.win_w - 10, self.win_h, DT_RIGHT | DT_END_ELLIPSIS);
+        let right_left = left_right + 6;
+        if self.win_w - 10 - right_left >= 80 {
+            SetTextColor(hdc, rgb_to_colorref(COL_MUTED));
+            let right_msg = format!(
+                "Zoom {:.1} | $ = Cash | Click: Toggle | Shift+RClick: Pin | Dbl-click: Waypoint | Del: Clear WP | N: Nearest | Tab: Panel",
+                self.cam.zoom
+            );
+            draw_text_line(hdc, &right_msg, right_left, y0, self.win_w - 10, self.win_h, DT_RIGHT | DT_END_ELLIPSIS);
+        }
     }
+}
+
+/// Keep the usual half-width split for short messages; let long status/warning
+/// text borrow space from the hotkey hint so it is not ellipsized at large text sizes.
+fn status_left_rect_right(win_w: i32, left_need: i32) -> i32 {
+    let left_pad = 10;
+    let max_right = (win_w - 10).max(left_pad + 1);
+    let default_right = (win_w / 2 + 120).clamp(left_pad + 1, max_right);
+    (left_pad + left_need + 8).clamp(default_right, max_right)
 }
 
 fn hit_rect(r: BtnRect, x: i32, y: i32) -> bool {
@@ -2123,6 +2124,13 @@ unsafe fn draw_text_line(hdc: HDC, s: &str, l: i32, t: i32, r: i32, b: i32, flag
     let mut rc = RECT { left: l, top: t, right: r, bottom: b };
     let w = to_wide(s);
     DrawTextW(hdc, w.as_ptr(), -1, &mut rc, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+}
+
+unsafe fn measure_line_width(hdc: HDC, s: &str) -> i32 {
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let w = to_wide(s);
+    DrawTextW(hdc, w.as_ptr(), -1, &mut rc, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+    rc.right - rc.left
 }
 
 unsafe fn measure_wrapped_height(hdc: HDC, s: &str, max_w: i32) -> i32 {
@@ -2201,6 +2209,31 @@ fn marker_menu_label(name: &str, cat_name: &str, found: bool) -> String {
         if found { "[x]" } else { "[ ]" },
         name.replace('&', "&&"),
         cat_name.replace('&', "&&")
+    )
+}
+
+/// Keep the attribution and warnings ahead of the QA counters: the status bar
+/// ellipsizes at the end, so anything after the counters can disappear.
+fn loaded_status_message(
+    total_markers: usize,
+    total_cats: usize,
+    qa: LoadQa,
+    warning: Option<&str>,
+    save_warning: Option<&str>,
+) -> String {
+    let warn_suffix = warning
+        .map(|w| format!(" · WARNING: {w}"))
+        .unwrap_or_default();
+    let save_warn = save_warning
+        .map(|w| format!(" · {w}"))
+        .unwrap_or_default();
+    format!(
+        "Loaded {total_markers} pins ({total_cats} categories) · Data: Open GTA 6 Map (CC BY 4.0){warn_suffix}{save_warn} · snap {}/{} · {} dropped, {} merged, {} moved",
+        qa.snap_matched,
+        qa.snap_eligible,
+        qa.cards_dropped,
+        qa.cards_merged,
+        qa.cards_moved
     )
 }
 
@@ -2993,6 +3026,43 @@ mod font_scale_tests {
             marker_menu_label("Pin", "Shops & services", false),
             "[ ] Pin (Shops && services)"
         );
+    }
+
+    #[test]
+    fn loaded_status_message_puts_credit_and_warnings_before_qa() {
+        let qa = LoadQa {
+            cards_dropped: 7,
+            cards_merged: 2,
+            cards_moved: 43,
+            snap_eligible: 3096,
+            snap_matched: 2631,
+        };
+        let normal = loaded_status_message(9296, 64, qa, None, None);
+        assert_eq!(
+            normal,
+            "Loaded 9296 pins (64 categories) · Data: Open GTA 6 Map (CC BY 4.0) · snap 2631/3096 · 7 dropped, 2 merged, 43 moved"
+        );
+        let warned = loaded_status_message(
+            9296,
+            64,
+            qa,
+            Some("native snap matched 0 pins for kind-a"),
+            Some("progress backup used"),
+        );
+        let credit = warned.find("Data: Open GTA 6 Map (CC BY 4.0)").unwrap();
+        let warning = warned.find("WARNING: native snap matched 0 pins for kind-a").unwrap();
+        let save = warned.find("progress backup used").unwrap();
+        let counts = warned.find("snap 2631/3096").unwrap();
+        assert!(credit < warning && warning < save && save < counts, "{warned}");
+    }
+
+    #[test]
+    fn status_left_rect_keeps_default_split_until_text_needs_room() {
+        assert_eq!(status_left_rect_right(1280, 120), 760);
+        assert_eq!(status_left_rect_right(1280, 720), 760);
+        assert_eq!(status_left_rect_right(1280, 900), 918);
+        assert_eq!(status_left_rect_right(1280, 5000), 1270);
+        assert_eq!(status_left_rect_right(200, 500), 190);
     }
 
     #[test]
