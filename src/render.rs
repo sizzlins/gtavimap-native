@@ -38,6 +38,8 @@ pub struct PixelCanvas {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<u32>,
+    sx_lut: Vec<usize>,
+    unfound_buf: Vec<(i32, i32, usize, bool)>,
 }
 
 impl PixelCanvas {
@@ -46,6 +48,8 @@ impl PixelCanvas {
             width: 0,
             height: 0,
             pixels: Vec::new(),
+            sx_lut: Vec::new(),
+            unfound_buf: Vec::new(),
         }
     }
 
@@ -216,20 +220,25 @@ impl PixelCanvas {
 
         // Precompute source X indices for the visible span (fast inner scanline loop).
         let span_w = (cx1 - cx0) as usize;
-        let mut sx_lut: Vec<usize> = Vec::with_capacity(span_w);
+        self.sx_lut.clear();
+        if self.sx_lut.capacity() < span_w {
+            self.sx_lut.reserve(span_w - self.sx_lut.capacity());
+        }
         let inv_dw = src_w / dw as f64;
         for dx in cx0..cx1 {
             let sx = (src_x + (dx - dst_x0) as f64 * inv_dw) as i32;
-            sx_lut.push(sx.clamp(0, max_sx) as usize);
+            self.sx_lut.push(sx.clamp(0, max_sx) as usize);
         }
 
         let inv_dh = src_h / dh as f64;
         let cw = self.width;
+        let sx_lut = &self.sx_lut;
+        let pixels = &mut self.pixels;
         for dy in cy0..cy1 {
             let sy = (src_y + (dy - dst_y0) as f64 * inv_dh) as i32;
             let sy_idx = sy.clamp(0, max_sy) as usize;
             let src_row = &tile.pixels[sy_idx * tw..(sy_idx + 1) * tw];
-            let dst_row = &mut self.pixels[dy as usize * cw + cx0 as usize..dy as usize * cw + cx1 as usize];
+            let dst_row = &mut pixels[dy as usize * cw + cx0 as usize..dy as usize * cw + cx1 as usize];
             for (dst_px, &sx_idx) in dst_row.iter_mut().zip(sx_lut.iter()) {
                 *dst_px = src_row[sx_idx];
             }
@@ -247,42 +256,57 @@ impl PixelCanvas {
         hovered: Option<usize>,
         selected: Option<usize>,
     ) {
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
         let w = self.width as f64;
         let h = self.height as f64;
         let pin_r = if cam.zoom < 11.5 { 4 } else if cam.zoom < 13.0 { 5 } else { 6 };
         let icon_size = (pin_r - 4) as usize;
 
-        // Pass 1: regular markers (collected first, then uncollected on top).
-        for pass_uncollected in [false, true] {
-            for (idx, m) in data.markers.iter().enumerate() {
+        // Pass 1: iterate only enabled categories and cull to the viewport
+        // before hashing collected keys; draw found pins now and buffer
+        // unfound pins so they always paint on top of found ones.
+        let (u_min, v_min) = cam.viewport_to_uv(-15.0, -15.0, w, h);
+        let (u_max, v_max) = cam.viewport_to_uv(w + 15.0, h + 15.0, w, h);
+        let mut unfound = std::mem::take(&mut self.unfound_buf);
+        unfound.clear();
+        for cat in &data.categories {
+            if !enabled_cats.contains(&cat.key) {
+                continue;
+            }
+            let permanent = is_permanent_category(cat);
+            let row = icon_row(&cat.key);
+            for &idx in &cat.marker_indices {
                 if Some(idx) == hovered || Some(idx) == selected {
                     continue;
                 }
-                let cat = &data.categories[m.cat_idx];
-                if !enabled_cats.contains(&cat.key) {
+                let Some(m) = data.markers.get(idx) else {
+                    continue;
+                };
+                if m.u < u_min || m.u > u_max || m.v < v_min || m.v > v_max {
                     continue;
                 }
-                let is_found = collected.contains(&m.key);
-                // Permanent infrastructure (safehouses, shops, ATMs, hospitals, ...)
-                // stays visible under Hide Found; it is not a one-time collectible.
-                if is_found && hide_collected && !is_permanent_category(cat) {
-                    continue;
-                }
-                if is_found == pass_uncollected {
-                    continue;
-                }
-
                 let (sx, sy) = cam.uv_to_viewport(m.u, m.v, w, h);
                 if sx < -14.0 || sy < -14.0 || sx > w + 14.0 || sy > h + 14.0 {
                     continue;
                 }
-                if is_found {
-                    self.draw_found_marker(sx.round() as i32, sy.round() as i32, pin_r);
+                let cx = sx.round() as i32;
+                let cy = sy.round() as i32;
+                if collected.contains(&m.key) {
+                    // Permanent infrastructure stays visible under Hide Found.
+                    if !hide_collected || permanent {
+                        self.draw_found_marker(cx, cy, pin_r);
+                    }
                 } else {
-                    self.draw_pin(sx.round() as i32, sy.round() as i32, icon_size, icon_row(&cat.key), m.pays_money);
+                    unfound.push((cx, cy, row, m.pays_money));
                 }
             }
         }
+        for &(cx, cy, row, pays_money) in &unfound {
+            self.draw_pin(cx, cy, icon_size, row, pays_money);
+        }
+        self.unfound_buf = unfound;
 
         // Pass 2: selected and hovered markers always on top with highlight ring.
         for special in [selected, hovered].into_iter().flatten() {
@@ -454,17 +478,28 @@ impl PixelCanvas {
         }
     }
 
-    /// Draw a polyline through normalized (u, v) points on the CPU pixel buffer.
-    pub fn draw_polyline_uv(&mut self, cam: &Camera, pts: &[(f64, f64)], color: u32) {
+    fn draw_polyline_uv_iter(
+        &mut self,
+        cam: &Camera,
+        pts: impl IntoIterator<Item = (f64, f64)>,
+        color: u32,
+    ) {
         let w = self.width as f64;
         let h = self.height as f64;
-        let screen_pts: Vec<(f64, f64)> = pts
-            .iter()
-            .map(|&(u, v)| cam.uv_to_viewport(u, v, w, h))
-            .collect();
-        for seg in screen_pts.windows(2) {
-            self.draw_line_px(seg[0], seg[1], color);
+        let mut prev: Option<(f64, f64)> = None;
+        for (u, v) in pts {
+            let cur = cam.uv_to_viewport(u, v, w, h);
+            if let Some(p) = prev {
+                self.draw_line_px(p, cur, color);
+            }
+            prev = Some(cur);
         }
+    }
+
+    /// Draw a polyline through normalized (u, v) points on the CPU pixel buffer.
+    #[allow(dead_code)]
+    pub fn draw_polyline_uv(&mut self, cam: &Camera, pts: &[(f64, f64)], color: u32) {
+        self.draw_polyline_uv_iter(cam, pts.iter().copied(), color);
     }
 
     /// Draw the 250-point player breadcrumb trail (cyan line).
@@ -472,8 +507,7 @@ impl PixelCanvas {
         if trail.len() < 2 {
             return;
         }
-        let pts: Vec<(f64, f64)> = trail.points().iter().copied().collect();
-        self.draw_polyline_uv(cam, &pts, 0x0038_BDF8);
+        self.draw_polyline_uv_iter(cam, trail.points().iter().copied(), 0x0038_BDF8);
     }
 
     /// Draw user pins (magenta diamonds) joined in order by the route line.
@@ -484,8 +518,7 @@ impl PixelCanvas {
         let w = self.width as f64;
         let h = self.height as f64;
         if pins.len() > 1 {
-            let pts: Vec<(f64, f64)> = pins.iter().map(|p| (p.u, p.v)).collect();
-            self.draw_polyline_uv(cam, &pts, 0x00E8_79F9);
+            self.draw_polyline_uv_iter(cam, pins.iter().map(|p| (p.u, p.v)), 0x00E8_79F9);
         }
         for p in pins {
             let (sx, sy) = cam.uv_to_viewport(p.u, p.v, w, h);
@@ -796,5 +829,78 @@ mod tests {
             "capacity {} should shrink back down",
             c.pixels.capacity()
         );
+    }
+
+    #[test]
+    fn draw_markers_handles_zero_canvas_and_culls_disabled_or_offscreen() {
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0 };
+        let empty = HashSet::new();
+        let data = one_marker_data("card", "Collectibles");
+
+        // Zero-sized canvas must not panic or draw.
+        let mut zero = PixelCanvas::new();
+        zero.draw_markers(&cam, &data, &HashSet::from(["card".into()]), &empty, false, None, None);
+        assert!(zero.pixels.is_empty());
+
+        // Disabled category is skipped.
+        let mut c = PixelCanvas::new();
+        c.resize(64, 64);
+        c.draw_markers(&cam, &data, &empty, &empty, false, None, None);
+        assert_eq!(c.pixels[32 * 64 + 32], DAY_BG);
+
+        // Off-screen marker is culled.
+        let mut offscreen = one_marker_data("card", "Collectibles");
+        offscreen.markers[0].u = 0.0;
+        offscreen.markers[0].v = 0.0;
+        c.draw_markers(&cam, &offscreen, &HashSet::from(["card".into()]), &empty, false, None, None);
+        assert_eq!(c.pixels[32 * 64 + 32], DAY_BG);
+    }
+
+    #[test]
+    fn draw_markers_paints_unfound_pin_above_found_marker() {
+        use crate::data::{Category, Marker};
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 13.0 };
+        let mk = |key: &str| Marker {
+            key: key.into(),
+            cat_idx: 0,
+            name: key.into(),
+            area: String::new(),
+            desc: String::new(),
+            screenshot: String::new(),
+            rng_warning: false,
+            pays_money: false,
+            game_x: 0.0,
+            game_y: 0.0,
+            u: 0.5,
+            v: 0.5,
+        };
+        let data = MapData {
+            categories: vec![Category {
+                key: "card".into(),
+                name: "Cards".into(),
+                group: "Collectibles".into(),
+                collectible: true,
+                pays_money: false,
+                reward: "",
+                unlock_note: "",
+                color_rgb: 0xFF0000,
+                marker_indices: vec![0, 1],
+            }],
+            // Unfound marker listed first, found marker listed second; unfound must still win.
+            markers: vec![mk("unfound"), mk("found")],
+            warning: None,
+            key_aliases: std::collections::HashMap::new(),
+        };
+        let enabled = HashSet::from(["card".into()]);
+        let collected = HashSet::from(["found".into()]);
+
+        let mut both = PixelCanvas::new();
+        both.resize(64, 64);
+        both.draw_markers(&cam, &data, &enabled, &collected, false, None, None);
+
+        let mut unfound_only = PixelCanvas::new();
+        unfound_only.resize(64, 64);
+        unfound_only.draw_pin(32, 32, 2, icon_row("card"), false);
+        assert_eq!(both.pixels[32 * 64 + 32], unfound_only.pixels[32 * 64 + 32]);
     }
 }

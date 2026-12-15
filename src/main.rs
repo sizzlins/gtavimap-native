@@ -24,6 +24,7 @@ use render::{rgb_to_colorref, PixelCanvas};
 use save::{
     load_crypto_params, read_save_collectibles, CryptoParams, SaveBridge, SaveSummary,
 };
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -194,6 +195,142 @@ enum ListRow {
     Marker(usize),
 }
 
+enum ClickAction {
+    None,
+    AimMenu {
+        x: i32,
+        y: i32,
+        aim_camera: bool,
+    },
+    StackMenu {
+        x: i32,
+        y: i32,
+        items: Vec<(String, String)>,
+        total: usize,
+    },
+}
+
+/// Persistent off-screen DC and DIB-compatible bitmap reused across repaints
+/// so 60 Hz panning/following does not reallocate a window-sized bitmap every frame.
+struct BackBuffer {
+    dc: HDC,
+    bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    w: i32,
+    h: i32,
+}
+
+impl BackBuffer {
+    fn new() -> Self {
+        Self {
+            dc: ptr::null_mut(),
+            bmp: ptr::null_mut(),
+            old_bmp: ptr::null_mut(),
+            w: 0,
+            h: 0,
+        }
+    }
+
+    unsafe fn ensure(&mut self, hdc: HDC, w: i32, h: i32) -> HDC {
+        if self.dc.is_null() {
+            self.dc = CreateCompatibleDC(hdc);
+            if self.dc.is_null() {
+                return ptr::null_mut();
+            }
+            // Select stock DC_BRUSH once so SetDCBrushColor drives FillRect/FrameRect.
+            SelectObject(self.dc, GetStockObject(DC_BRUSH));
+        }
+        if self.bmp.is_null() || self.w != w || self.h != h {
+            let new_bmp = CreateCompatibleBitmap(hdc, w, h);
+            if new_bmp.is_null() {
+                return ptr::null_mut();
+            }
+            if !self.bmp.is_null() {
+                SelectObject(self.dc, self.old_bmp);
+                DeleteObject(self.bmp);
+            }
+            self.old_bmp = SelectObject(self.dc, new_bmp);
+            self.bmp = new_bmp;
+            self.w = w;
+            self.h = h;
+        }
+        self.dc
+    }
+}
+
+impl Drop for BackBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.dc.is_null() {
+                if !self.bmp.is_null() {
+                    SelectObject(self.dc, self.old_bmp);
+                    DeleteObject(self.bmp);
+                }
+                DeleteDC(self.dc);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_map_buttons(
+    mx: i32,
+    win_w: i32,
+    text_scale: f32,
+    dpi_scale: f32,
+    sidebar_open: bool,
+    follow_player: bool,
+    show_trail: bool,
+    aim_camera: bool,
+) -> [BtnRect; 6] {
+    let s = |v: i32| scaled_px(v, text_scale, dpi_scale);
+    let margin = s(8);
+    let h = s(28);
+    let toggle_d = h.max(16);
+    let toggle = BtnRect {
+        id: BTN_TOGGLE_SIDEBAR,
+        x: mx + margin,
+        y: margin,
+        w: toggle_d,
+        h: toggle_d,
+        label: if sidebar_open { "<" } else { ">" },
+    };
+    let follow = BtnRect {
+        id: BTN_FOLLOW,
+        x: toggle.x + toggle.w + s(6),
+        y: margin,
+        w: s(84),
+        h,
+        label: if follow_player { "Following" } else { "Follow (G)" },
+    };
+    let next = |prev: BtnRect, id: u32, w: i32, gap: i32, label: &'static str| {
+        let cand_x = prev.x + prev.w + gap;
+        let (x, y) = if cand_x + w > win_w - margin {
+            (mx + margin, prev.y + prev.h + margin)
+        } else {
+            (cand_x, prev.y)
+        };
+        BtnRect { id, x, y, w, h, label }
+    };
+    let trail = next(
+        follow,
+        BTN_TRAIL,
+        s(92),
+        margin,
+        if show_trail { "Trail (T)" } else { "Trail off" },
+    );
+    let nearest = next(trail, BTN_NEAREST, s(104), margin, "Nearest (N)");
+    let auto_open = next(nearest, BTN_AUTO_OPEN, s(116), margin, "Auto-open (A)");
+    let aim_mode = next(
+        auto_open,
+        BTN_AIM_MODE,
+        s(84),
+        s(4),
+        if aim_camera { "Camera \u{25BE}" } else { "Player \u{25BE}" },
+    );
+    [toggle, follow, trail, nearest, auto_open, aim_mode]
+}
+
 struct AppState {
     hwnd: HWND,
     search_hwnd: HWND,
@@ -226,8 +363,13 @@ struct AppState {
 
     cam: Camera,
     canvas: PixelCanvas,
+    backbuf: BackBuffer,
     win_w: i32,
     win_h: i32,
+
+    cat_found_counts: Vec<usize>,
+    collectible_found: usize,
+    collectible_total: usize,
 
     search_text: String,
     list_scroll: i32,
@@ -388,117 +530,18 @@ impl AppState {
         ]
     }
 
-    fn toggle_btn_rect(&self) -> BtnRect {
+    fn map_buttons(&self) -> [BtnRect; 6] {
         let (mx, _, _, _) = self.map_rect();
-        let d = self.scaled(28).max(16);
-        BtnRect {
-            id: BTN_TOGGLE_SIDEBAR,
-            x: mx + self.scaled(8),
-            y: self.scaled(8),
-            w: d,
-            h: d,
-            label: if self.sidebar_open { "<" } else { ">" },
-        }
-    }
-
-    fn follow_btn_rect(&self) -> BtnRect {
-        let tb = self.toggle_btn_rect();
-        BtnRect {
-            id: BTN_FOLLOW,
-            x: tb.x + tb.w + self.scaled(6),
-            y: self.scaled(8),
-            w: self.scaled(84),
-            h: self.scaled(28),
-            label: if self.follow_player { "Following" } else { "Follow (G)" },
-        }
-    }
-
-    fn trail_btn_rect(&self) -> BtnRect {
-        let fb = self.follow_btn_rect();
-        let (mx, _, _, _) = self.map_rect();
-        let w = self.scaled(92);
-        let (x, y) = {
-            let cand_x = fb.x + fb.w + self.scaled(8);
-            if cand_x + w > self.win_w - self.scaled(8) {
-                (mx + self.scaled(8), fb.y + fb.h + self.scaled(8))
-            } else {
-                (cand_x, fb.y)
-            }
-        };
-        BtnRect {
-            id: BTN_TRAIL,
-            x,
-            y,
-            w,
-            h: self.scaled(28),
-            label: if self.show_trail { "Trail (T)" } else { "Trail off" },
-        }
-    }
-
-    fn nearest_btn_rect(&self) -> BtnRect {
-        let tb = self.trail_btn_rect();
-        let (mx, _, _, _) = self.map_rect();
-        let w = self.scaled(104);
-        let (x, y) = {
-            let cand_x = tb.x + tb.w + self.scaled(8);
-            if cand_x + w > self.win_w - self.scaled(8) {
-                (mx + self.scaled(8), tb.y + tb.h + self.scaled(8))
-            } else {
-                (cand_x, tb.y)
-            }
-        };
-        BtnRect {
-            id: BTN_NEAREST,
-            x,
-            y,
-            w,
-            h: self.scaled(28),
-            label: "Nearest (N)",
-        }
-    }
-
-    fn auto_open_btn_rect(&self) -> BtnRect {
-        let nb = self.nearest_btn_rect();
-        let (mx, _, _, _) = self.map_rect();
-        let w = self.scaled(116);
-        let (x, y) = {
-            let cand_x = nb.x + nb.w + self.scaled(8);
-            if cand_x + w > self.win_w - self.scaled(8) {
-                (mx + self.scaled(8), nb.y + nb.h + self.scaled(8))
-            } else {
-                (cand_x, nb.y)
-            }
-        };
-        BtnRect {
-            id: BTN_AUTO_OPEN,
-            x,
-            y,
-            w,
-            h: self.scaled(28),
-            label: "Auto-open (A)",
-        }
-    }
-
-    fn aim_mode_btn_rect(&self) -> BtnRect {
-        let ab = self.auto_open_btn_rect();
-        let (mx, _, _, _) = self.map_rect();
-        let w = self.scaled(84);
-        let (x, y) = {
-            let cand_x = ab.x + ab.w + self.scaled(4);
-            if cand_x + w > self.win_w - self.scaled(8) {
-                (mx + self.scaled(8), ab.y + ab.h + self.scaled(8))
-            } else {
-                (cand_x, ab.y)
-            }
-        };
-        BtnRect {
-            id: BTN_AIM_MODE,
-            x,
-            y,
-            w,
-            h: self.scaled(28),
-            label: if self.aim_camera { "Camera \u{25BE}" } else { "Player \u{25BE}" },
-        }
+        compute_map_buttons(
+            mx,
+            self.win_w,
+            self.text_scale,
+            self.dpi_scale,
+            self.sidebar_open,
+            self.follow_player,
+            self.show_trail,
+            self.aim_camera,
+        )
     }
 
     /// Direction auto-open aims along and the map arrow points: the camera (from the VISE mod) or the character.
@@ -506,29 +549,6 @@ impl AppState {
         match self.live.cam_fwd {
             Some(fwd) if self.aim_camera => fwd,
             _ => (p.fwd_x, p.fwd_y),
-        }
-    }
-
-    fn show_aim_menu(&mut self) {
-        let b = self.aim_mode_btn_rect();
-        let mut pt = POINT { x: b.x, y: b.y + b.h };
-        let cam_txt = to_wide("Track camera (needs VISE mod)");
-        let ped_txt = to_wide("Track player");
-        let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
-        let picked = unsafe {
-            ClientToScreen(self.hwnd, &mut pt);
-            let menu = CreatePopupMenu();
-            AppendMenuW(menu, MF_STRING | check(self.aim_camera), MENU_AIM_CAMERA, cam_txt.as_ptr());
-            AppendMenuW(menu, MF_STRING | check(!self.aim_camera), MENU_AIM_PLAYER, ped_txt.as_ptr());
-            let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, self.hwnd, ptr::null());
-            DestroyMenu(menu);
-            id as usize
-        };
-        if picked == MENU_AIM_CAMERA || picked == MENU_AIM_PLAYER {
-            self.aim_camera = picked == MENU_AIM_CAMERA;
-            self.update_aimed();
-            self.save_progress();
-            self.invalidate();
         }
     }
 
@@ -844,6 +864,7 @@ impl AppState {
                         progress_dirty = true;
                     }
                 }
+                self.recompute_found_counts();
                 if self.enabled_cats.is_empty() {
                     self.enable_collectibles_only();
                 }
@@ -965,6 +986,7 @@ impl AppState {
             }
         }
         if added > 0 {
+            self.recompute_found_counts();
             self.loading_msg = match self.save_summary {
                 Some(s) => format!(
                     "Auto-synced +{added} found item(s) from save · {}",
@@ -1001,6 +1023,7 @@ impl AppState {
             }
         }
         if added > 0 {
+            self.recompute_found_counts();
             self.loading_msg = format!("Mod synced +{added} robbery/stunt/gang/weapon item(s)");
             self.save_progress();
             self.invalidate();
@@ -1069,6 +1092,7 @@ impl AppState {
         }
 
         if added > 0 {
+            self.recompute_found_counts();
             self.loading_msg = match (added, last_name) {
                 (1, Some(name)) => format!("Live pickup synced: {name}"),
                 _ => format!("Live synced +{added} found item(s) from game RAM"),
@@ -1123,53 +1147,37 @@ impl AppState {
         let vp_w = mw as f64;
         let vp_h = mh as f64;
         let mut near_shots: Vec<(f64, usize)> = Vec::new();
+        let mut hits: Vec<(usize, f64, f64)> = Vec::new();
         let prefetch_r2 = 140.0 * 140.0;
         let allow_prefetch = self.cam.zoom >= 12.0;
-        let pts: Vec<(usize, f64, f64)> = self
-            .data
-            .markers
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| {
-                let cat = &self.data.categories[m.cat_idx];
-                if !self.enabled_cats.contains(&cat.key) {
-                    return None;
-                }
-                if self.hide_collected
-                    && self.collected.contains(&m.key)
-                    && !is_permanent_category(cat)
-                    && Some(i) != self.selected_marker
-                {
-                    return None;
-                }
+        for cat in &self.data.categories {
+            if !self.enabled_cats.contains(&cat.key) {
+                continue;
+            }
+            for &i in &cat.marker_indices {
+                let m = &self.data.markers[i];
                 let (sx, sy) = self.cam.uv_to_viewport(m.u, m.v, vp_w, vp_h);
                 if sx < -12.0 || sy < -12.0 || sx > vp_w + 12.0 || sy > vp_h + 12.0 {
-                    return None;
+                    continue;
                 }
-                if allow_prefetch && !m.screenshot.is_empty() {
-                    let dx = sx - vx;
-                    let dy = sy - vy;
-                    let d2 = dx * dx + dy * dy;
-                    if d2 <= prefetch_r2 {
-                        near_shots.push((d2, i));
-                    }
+                let dx = sx - vx;
+                let dy = sy - vy;
+                let d2 = dx * dx + dy * dy;
+                let in_hit = d2 <= 121.0;
+                let in_prefetch = allow_prefetch && !m.screenshot.is_empty() && d2 <= prefetch_r2;
+                if (!in_hit && !in_prefetch) || !self.marker_visible(i) {
+                    continue;
                 }
-                Some((i, sx, sy))
-            })
-            .collect();
-        let next = hit_test(pts.iter().copied(), vx, vy, 11.0);
-        let next_stack = if next.is_some() {
-            pts.iter()
-                .filter(|&&(_, sx, sy)| {
-                    let dx = sx - vx;
-                    let dy = sy - vy;
-                    dx * dx + dy * dy <= 121.0
-                })
-                .count()
-                .max(1)
-        } else {
-            0
-        };
+                if in_hit {
+                    hits.push((i, sx, sy));
+                }
+                if in_prefetch {
+                    near_shots.push((d2, i));
+                }
+            }
+        }
+        let next = hit_test(hits.iter().copied(), vx, vy, 11.0);
+        let next_stack = if next.is_some() { hits.len().max(1) } else { 0 };
         if !near_shots.is_empty() {
             near_shots.sort_by(|a, b| a.0.total_cmp(&b.0));
             for &(_, mi) in near_shots.iter().take(4) {
@@ -1206,6 +1214,7 @@ impl AppState {
             } else {
                 self.last_click_toggle = None;
             }
+            self.recompute_found_counts();
             self.selected_marker = Some(mi);
             self.save_progress();
             self.invalidate();
@@ -1222,76 +1231,46 @@ impl AppState {
         let vy = (y - my) as f64;
         let vp_w = mw as f64;
         let vp_h = mh as f64;
-        let mut hits: Vec<(f64, usize)> = self
-            .data
-            .markers
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| {
-                let cat = &self.data.categories[m.cat_idx];
-                if !self.enabled_cats.contains(&cat.key) {
-                    return None;
-                }
-                if self.hide_collected
-                    && self.collected.contains(&m.key)
-                    && !is_permanent_category(cat)
-                    && Some(i) != self.selected_marker
-                {
-                    return None;
-                }
+        let mut hits: Vec<(f64, usize)> = Vec::new();
+        for cat in &self.data.categories {
+            if !self.enabled_cats.contains(&cat.key) {
+                continue;
+            }
+            for &i in &cat.marker_indices {
+                let m = &self.data.markers[i];
                 let (sx, sy) = self.cam.uv_to_viewport(m.u, m.v, vp_w, vp_h);
                 let dx = sx - vx;
                 let dy = sy - vy;
                 let d2 = dx * dx + dy * dy;
-                (d2 <= 121.0).then_some((d2, i))
-            })
-            .collect();
+                if d2 <= 121.0 && self.marker_visible(i) {
+                    hits.push((d2, i));
+                }
+            }
+        }
         hits.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         hits.into_iter().map(|(_, i)| i).collect()
     }
 
-    fn show_marker_stack_menu(&mut self, x: i32, y: i32) {
+    fn prepare_marker_stack_menu(&self, x: i32, y: i32) -> ClickAction {
         let hits = self.markers_at(x, y);
         if hits.len() < 2 {
-            return;
+            return ClickAction::None;
         }
         let mut ordered = hits;
         // Unfound pins first, nearest first within each group.
         ordered.sort_by_key(|&mi| self.collected.contains(&self.data.markers[mi].key));
         let total = ordered.len();
         ordered.truncate(12);
-        let mut pt = POINT { x, y };
-        unsafe {
-            ClientToScreen(self.hwnd, &mut pt);
-        }
-        let picked = unsafe {
-            let menu = CreatePopupMenu();
-            for (slot, &mi) in ordered.iter().enumerate() {
+        let items = ordered
+            .into_iter()
+            .map(|mi| {
                 let m = &self.data.markers[mi];
                 let cat = &self.data.categories[m.cat_idx];
                 let label = marker_menu_label(&m.name, &cat.name, self.collected.contains(&m.key));
-                let text = to_wide(&label);
-                AppendMenuW(menu, MF_STRING, slot + 1, text.as_ptr());
-            }
-            if total > ordered.len() {
-                let more = to_wide(&format!("... and {} more (zoom in)", total - ordered.len()));
-                AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, more.as_ptr());
-            }
-            let id = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_NONOTIFY,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                ptr::null(),
-            );
-            DestroyMenu(menu);
-            id as usize
-        };
-        if picked >= 1 && picked <= ordered.len() {
-            self.toggle_marker_found(ordered[picked - 1], false);
-        }
+                (m.key.clone(), label)
+            })
+            .collect();
+        ClickAction::StackMenu { x, y, items, total }
     }
 
     fn jump_first_result(&mut self) {
@@ -1347,57 +1326,64 @@ impl AppState {
         }
     }
 
-    fn collectible_counts(&self) -> (usize, usize) {
-        let mut found = 0usize;
-        let mut total = 0usize;
+    fn recompute_found_counts(&mut self) {
+        self.cat_found_counts.clear();
+        self.cat_found_counts.reserve(self.data.categories.len());
+        let mut col_found = 0usize;
+        let mut col_total = 0usize;
         for c in &self.data.categories {
+            let found = c
+                .marker_indices
+                .iter()
+                .filter(|&&mi| self.collected.contains(&self.data.markers[mi].key))
+                .count();
+            self.cat_found_counts.push(found);
             if c.collectible {
-                total += c.marker_indices.len();
-                for &mi in &c.marker_indices {
-                    if self.collected.contains(&self.data.markers[mi].key) {
-                        found += 1;
-                    }
-                }
+                col_found += found;
+                col_total += c.marker_indices.len();
             }
         }
-        (found, total)
+        self.collectible_found = col_found;
+        self.collectible_total = col_total;
     }
 
-    fn handle_click(&mut self, x: i32, y: i32, right_click: bool) {
+    fn collectible_counts(&self) -> (usize, usize) {
+        (self.collectible_found, self.collectible_total)
+    }
+
+    fn handle_click(&mut self, x: i32, y: i32, right_click: bool) -> ClickAction {
         if self.show_follow_tip {
             self.dismiss_follow_tip();
         }
-        // Sidebar toggle & Follow floating buttons on map
-        let tb = self.toggle_btn_rect();
-        if !right_click && hit_rect(tb, x, y) {
-            self.sidebar_open = !self.sidebar_open;
-            self.layout_controls();
-            self.invalidate();
-            return;
-        }
-        let fb = self.follow_btn_rect();
-        if !right_click && hit_rect(fb, x, y) {
-            self.toggle_follow_player();
-            return;
-        }
-        let trb = self.trail_btn_rect();
-        if !right_click && hit_rect(trb, x, y) {
-            self.show_trail = !self.show_trail;
-            self.invalidate();
-            return;
-        }
-        let nb = self.nearest_btn_rect();
-        if !right_click && hit_rect(nb, x, y) {
-            self.jump_to_nearest_uncollected();
-            return;
-        }
-        if !right_click && hit_rect(self.auto_open_btn_rect(), x, y) {
-            self.toggle_auto_open();
-            return;
-        }
-        if !right_click && hit_rect(self.aim_mode_btn_rect(), x, y) {
-            self.show_aim_menu();
-            return;
+        // Floating toolbar buttons on top-left of map
+        if !right_click {
+            for b in self.map_buttons() {
+                if hit_rect(b, x, y) {
+                    match b.id {
+                        BTN_TOGGLE_SIDEBAR => {
+                            self.sidebar_open = !self.sidebar_open;
+                            self.layout_controls();
+                            self.invalidate();
+                        }
+                        BTN_FOLLOW => self.toggle_follow_player(),
+                        BTN_TRAIL => {
+                            self.show_trail = !self.show_trail;
+                            self.invalidate();
+                        }
+                        BTN_NEAREST => self.jump_to_nearest_uncollected(),
+                        BTN_AUTO_OPEN => self.toggle_auto_open(),
+                        BTN_AIM_MODE => {
+                            return ClickAction::AimMenu {
+                                x: b.x,
+                                y: b.y + b.h,
+                                aim_camera: self.aim_camera,
+                            };
+                        }
+                        _ => {}
+                    }
+                    return ClickAction::None;
+                }
+            }
         }
 
         let sw = self.sidebar_w();
@@ -1419,7 +1405,7 @@ impl AppState {
                         }
                         self.save_progress();
                         self.invalidate();
-                        return;
+                        return ClickAction::None;
                     }
                 }
             }
@@ -1449,13 +1435,12 @@ impl AppState {
                     }
                 }
             }
-            return;
+            return ClickAction::None;
         }
 
         // Right-click on stacked map pins -> pick which pin to toggle.
         if right_click {
-            self.show_marker_stack_menu(x, y);
-            return;
+            return self.prepare_marker_stack_menu(x, y);
         }
         // Map click -> toggle collected status of hovered marker
         self.update_hover(x, y);
@@ -1465,15 +1450,20 @@ impl AppState {
             self.selected_marker = None;
             self.invalidate();
         }
+        ClickAction::None
     }
 
     fn paint(&mut self, hdc: HDC) {
         let w = self.win_w.max(1);
         let h = self.win_h.max(1);
         unsafe {
-            let mem_dc = CreateCompatibleDC(hdc);
-            let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-            let old_bmp = SelectObject(mem_dc, mem_bmp);
+            let mem_dc = self.backbuf.ensure(hdc, w, h);
+            if mem_dc.is_null() {
+                return;
+            }
+            // Restore the DC's default font before returning so refresh_fonts()
+            // never deletes an HFONT that is still selected in the persistent DC.
+            let old_font = SelectObject(mem_dc, self.font_regular);
 
             // 1. Render map viewport on CPU and blit via StretchDIBits
             let (mx, my, mw, mh) = self.map_rect();
@@ -1542,16 +1532,15 @@ impl AppState {
             SetBkMode(mem_dc, TRANSPARENT as i32);
 
             // 2. Sidebar toggle & Follow pills on top-left of map
-            let tb = self.toggle_btn_rect();
-            draw_button(mem_dc, tb, false, self.font_bold);
-            let fb = self.follow_btn_rect();
-            draw_button(mem_dc, fb, self.follow_player, self.font_small);
-            let trb = self.trail_btn_rect();
-            draw_button(mem_dc, trb, self.show_trail, self.font_small);
-            let nb = self.nearest_btn_rect();
-            draw_button(mem_dc, nb, false, self.font_small);
-            draw_button(mem_dc, self.auto_open_btn_rect(), self.auto_open, self.font_small);
-            draw_button(mem_dc, self.aim_mode_btn_rect(), false, self.font_small);
+            let map_btns = self.map_buttons();
+            for b in map_btns {
+                let active = (b.id == BTN_FOLLOW && self.follow_player)
+                    || (b.id == BTN_TRAIL && self.show_trail)
+                    || (b.id == BTN_AUTO_OPEN && self.auto_open);
+                let font = if b.id == BTN_TOGGLE_SIDEBAR { self.font_bold } else { self.font_small };
+                draw_button(mem_dc, b, active, font);
+            }
+            let fb = map_btns[1];
             if self.custom_pins.len() >= 2 {
                 let rw = 196;
                 let rx = mx + mw - rw - 8;
@@ -1608,9 +1597,7 @@ impl AppState {
             self.draw_status_bar(mem_dc);
 
             BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-            SelectObject(mem_dc, old_bmp);
-            DeleteObject(mem_bmp);
-            DeleteDC(mem_dc);
+            SelectObject(mem_dc, old_font);
         }
     }
 
@@ -1727,12 +1714,7 @@ impl AppState {
                 ListRow::Category(ci) => {
                     let c = &self.data.categories[ci];
                     let enabled = self.enabled_cats.contains(&c.key);
-                    let mut c_found = 0usize;
-                    for &mi in &c.marker_indices {
-                        if self.collected.contains(&self.data.markers[mi].key) {
-                            c_found += 1;
-                        }
-                    }
+                    let c_found = self.cat_found_counts.get(ci).copied().unwrap_or(0);
                     let c_total = c.marker_indices.len();
 
                     // Checkbox
@@ -2069,10 +2051,10 @@ fn hit_rect(r: BtnRect, x: i32, y: i32) -> bool {
 }
 
 unsafe fn fill_rect_rgb(hdc: HDC, l: i32, t: i32, r: i32, b: i32, rgb: u32) {
-    let brush = CreateSolidBrush(rgb_to_colorref(rgb));
+    let brush = GetStockObject(DC_BRUSH) as HBRUSH;
+    SetDCBrushColor(hdc, rgb_to_colorref(rgb));
     let rc = RECT { left: l, top: t, right: r, bottom: b };
     FillRect(hdc, &rc, brush);
-    DeleteObject(brush);
 }
 
 /// Draw a category icon with its top-left at (x, y), pre-blended over the solid `bg`.
@@ -2099,10 +2081,10 @@ unsafe fn blit_icon(hdc: HDC, x: i32, y: i32, row: usize, bg: u32, size: i32) {
 }
 
 unsafe fn frame_rect_rgb(hdc: HDC, l: i32, t: i32, r: i32, b: i32, rgb: u32) {
-    let brush = CreateSolidBrush(rgb_to_colorref(rgb));
+    let brush = GetStockObject(DC_BRUSH) as HBRUSH;
+    SetDCBrushColor(hdc, rgb_to_colorref(rgb));
     let rc = RECT { left: l, top: t, right: r, bottom: b };
     FrameRect(hdc, &rc, brush);
-    DeleteObject(brush);
 }
 
 unsafe fn draw_button(hdc: HDC, b: BtnRect, active: bool, font: HFONT) {
@@ -2206,12 +2188,217 @@ fn hiword_i16(v: isize) -> i32 {
     (((v >> 16) as u16) as i16) as i32
 }
 
+/// Run a modal popup menu outside any `RefCell<AppState>` borrow so nested
+/// Win32 messages (WM_PAINT, WM_TIMER, WM_DATA_READY) can re-enter `wnd_proc`
+/// without aliasing `&mut AppState`.
+unsafe fn run_click_action(hwnd: HWND, cell: &RefCell<AppState>, action: ClickAction) {
+    match action {
+        ClickAction::None => {}
+        ClickAction::AimMenu { x, y, aim_camera } => {
+            let mut pt = POINT { x, y };
+            let cam_txt = to_wide("Track camera (needs VISE mod)");
+            let ped_txt = to_wide("Track player");
+            let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
+            ClientToScreen(hwnd, &mut pt);
+            let menu = CreatePopupMenu();
+            AppendMenuW(menu, MF_STRING | check(aim_camera), MENU_AIM_CAMERA, cam_txt.as_ptr());
+            AppendMenuW(menu, MF_STRING | check(!aim_camera), MENU_AIM_PLAYER, ped_txt.as_ptr());
+            let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, ptr::null()) as usize;
+            DestroyMenu(menu);
+            if picked == MENU_AIM_CAMERA || picked == MENU_AIM_PLAYER {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.aim_camera = picked == MENU_AIM_CAMERA;
+                    state.update_aimed();
+                    state.save_progress();
+                    state.invalidate();
+                }
+            }
+        }
+        ClickAction::StackMenu { x, y, items, total } => {
+            let mut pt = POINT { x, y };
+            ClientToScreen(hwnd, &mut pt);
+            let menu = CreatePopupMenu();
+            for (slot, (_, label)) in items.iter().enumerate() {
+                let text = to_wide(label);
+                AppendMenuW(menu, MF_STRING, slot + 1, text.as_ptr());
+            }
+            if total > items.len() {
+                let more = to_wide(&format!("... and {} more (zoom in)", total - items.len()));
+                AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, more.as_ptr());
+            }
+            let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, ptr::null()) as usize;
+            DestroyMenu(menu);
+            if picked >= 1 && picked <= items.len() {
+                let key = &items[picked - 1].0;
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    if let Some(mi) = state.data.markers.iter().position(|m| &m.key == key) {
+                        state.toggle_marker_found(mi, false);
+                    }
+                }
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<AppState>;
     if state_ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let state = &mut *state_ptr;
+    let cell = &*state_ptr;
+
+    // Handle messages that synchronously re-enter `wnd_proc` with the borrow released.
+    match msg {
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam >> 16) & 0xFFFF) as f32 / 96.0;
+            let should_apply = {
+                let Ok(mut state) = cell.try_borrow_mut() else {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                };
+                if new_dpi > 0.0 && (new_dpi - state.dpi_scale).abs() > 0.001 {
+                    state.dpi_scale = new_dpi;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_apply {
+                let rect = &*(lparam as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.refresh_fonts();
+                    state.layout_controls();
+                    if state.list_scroll > state.max_list_scroll() {
+                        state.list_scroll = state.max_list_scroll();
+                    }
+                    state.invalidate();
+                }
+            }
+            return 0;
+        }
+        WM_LBUTTONDOWN => {
+            let x = loword_i16(lparam);
+            let y = hiword_i16(lparam);
+            SetFocus(hwnd);
+            let (start_drag, action) = {
+                let Ok(mut state) = cell.try_borrow_mut() else {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                };
+                state.last_click_toggle = None;
+                let on_btn = state.map_buttons().iter().any(|&b| hit_rect(b, x, y));
+                if x >= state.sidebar_w() && !on_btn && y < state.win_h - state.status_height() {
+                    state.dragging = true;
+                    state.drag_moved = false;
+                    state.drag_start_x = x;
+                    state.drag_start_y = y;
+                    state.drag_last_x = x;
+                    state.drag_last_y = y;
+                    (true, ClickAction::None)
+                } else {
+                    (false, state.handle_click(x, y, false))
+                }
+            };
+            if start_drag {
+                SetCapture(hwnd);
+            } else {
+                run_click_action(hwnd, cell, action);
+            }
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            let x = loword_i16(lparam);
+            let y = hiword_i16(lparam);
+            let (was_dragging, drag_moved) = {
+                let Ok(mut state) = cell.try_borrow_mut() else {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                };
+                if !state.dragging {
+                    return 0;
+                }
+                state.dragging = false;
+                (true, state.drag_moved)
+            };
+            if was_dragging {
+                ReleaseCapture();
+                let action = {
+                    let Ok(mut state) = cell.try_borrow_mut() else {
+                        return 0;
+                    };
+                    if !drag_moved {
+                        state.handle_click(x, y, false)
+                    } else {
+                        state.save_progress();
+                        state.update_hover(x, y);
+                        ClickAction::None
+                    }
+                };
+                run_click_action(hwnd, cell, action);
+            }
+            return 0;
+        }
+        WM_RBUTTONUP => {
+            let x = loword_i16(lparam);
+            let y = hiword_i16(lparam);
+            let action = {
+                let Ok(mut state) = cell.try_borrow_mut() else {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                };
+                // Shift+Right-Click on the map drops a custom pin (MK_SHIFT = 0x0004);
+                // plain Right-Click keeps its existing behaviour (sidebar category solo).
+                if wparam & 0x0004 != 0
+                    && x >= state.sidebar_w()
+                    && y < state.win_h - state.status_height()
+                {
+                    let (mx, my, mw, mh) = state.map_rect();
+                    let (u, v) = state.cam.viewport_to_uv(
+                        (x - mx) as f64,
+                        (y - my) as f64,
+                        mw as f64,
+                        mh as f64,
+                    );
+                    if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                        state.add_custom_pin_at(u, v);
+                    }
+                    ClickAction::None
+                } else {
+                    state.handle_click(x, y, true)
+                }
+            };
+            run_click_action(hwnd, cell, action);
+            return 0;
+        }
+        WM_CLOSE => {
+            KillTimer(hwnd, IDT_LIVE_POLL);
+            {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    if state.show_follow_tip {
+                        state.seen_follow_tip = true;
+                    }
+                    state.save_progress();
+                    state.tiles.shutdown();
+                    state.screenshots.shutdown();
+                }
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                update::spawn_swap_on_exit(&exe);
+            }
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        _ => {}
+    }
+
+    let Ok(mut state) = cell.try_borrow_mut() else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
 
     match msg {
         WM_GETMINMAXINFO => {
@@ -2219,31 +2406,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             mmi.ptMinTrackSize.x = state.scaled(336) + state.scaled(200);
             mmi.ptMinTrackSize.y =
                 state.list_top() + state.row_height() * 2 + state.status_height();
-            0
-        }
-        WM_DPICHANGED => {
-            let new_dpi = ((wparam >> 16) & 0xFFFF) as f32 / 96.0;
-            if new_dpi > 0.0 && (new_dpi - state.dpi_scale).abs() > 0.001 {
-                let rect = unsafe { &*(lparam as *const RECT) };
-                unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        ptr::null_mut(),
-                        rect.left,
-                        rect.top,
-                        rect.right - rect.left,
-                        rect.bottom - rect.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-                state.dpi_scale = new_dpi;
-                state.refresh_fonts();
-                state.layout_controls();
-                if state.list_scroll > state.max_list_scroll() {
-                    state.list_scroll = state.max_list_scroll();
-                }
-                state.invalidate();
-            }
             0
         }
         WM_CAPTURECHANGED => {
@@ -2380,61 +2542,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             0
         }
-        WM_LBUTTONDOWN => {
-            let x = loword_i16(lparam);
-            let y = hiword_i16(lparam);
-            state.last_click_toggle = None;
-            SetFocus(hwnd);
-            let tb = state.toggle_btn_rect();
-            let fb = state.follow_btn_rect();
-            let trb = state.trail_btn_rect();
-            let nb = state.nearest_btn_rect();
-            let ab = state.auto_open_btn_rect();
-            let amb = state.aim_mode_btn_rect();
-            if x >= state.sidebar_w()
-                && !hit_rect(tb, x, y)
-                && !hit_rect(fb, x, y)
-                && !hit_rect(trb, x, y)
-                && !hit_rect(nb, x, y)
-                && !hit_rect(ab, x, y)
-                && !hit_rect(amb, x, y)
-                && y < state.win_h - state.status_height()
-            {
-                state.dragging = true;
-                state.drag_moved = false;
-                state.drag_start_x = x;
-                state.drag_start_y = y;
-                state.drag_last_x = x;
-                state.drag_last_y = y;
-                SetCapture(hwnd);
-            } else {
-                state.handle_click(x, y, false);
-            }
-            0
-        }
         WM_LBUTTONDBLCLK => {
             let x = loword_i16(lparam);
             let y = hiword_i16(lparam);
-            let tb = state.toggle_btn_rect();
-            let fb = state.follow_btn_rect();
-            let trb = state.trail_btn_rect();
-            let nb = state.nearest_btn_rect();
-            let ab = state.auto_open_btn_rect();
-            let amb = state.aim_mode_btn_rect();
-            if x >= state.sidebar_w()
-                && y < state.win_h - state.status_height()
-                && !hit_rect(tb, x, y)
-                && !hit_rect(fb, x, y)
-                && !hit_rect(trb, x, y)
-                && !hit_rect(nb, x, y)
-                && !hit_rect(ab, x, y)
-                && !hit_rect(amb, x, y)
-            {
+            let on_btn = state.map_buttons().iter().any(|&b| hit_rect(b, x, y));
+            if x >= state.sidebar_w() && y < state.win_h - state.status_height() && !on_btn {
                 // The first click of a double-click toggled a marker; undo it.
                 if let Some(key) = state.last_click_toggle.take() {
                     if !state.collected.remove(&key) {
                         state.collected.insert(key);
                     }
+                    state.recompute_found_counts();
                     state.save_progress();
                 }
                 let (mx, my, mw, mh) = state.map_rect();
@@ -2448,45 +2566,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             0
         }
-        WM_LBUTTONUP => {
-            let x = loword_i16(lparam);
-            let y = hiword_i16(lparam);
-            if state.dragging {
-                state.dragging = false;
-                ReleaseCapture();
-                if !state.drag_moved {
-                    state.handle_click(x, y, false);
-                } else {
-                    state.save_progress();
-                    state.update_hover(x, y);
-                }
-            }
-            0
-        }
-        WM_RBUTTONUP => {
-            let x = loword_i16(lparam);
-            let y = hiword_i16(lparam);
-            // Shift+Right-Click on the map drops a custom pin (MK_SHIFT = 0x0004);
-            // plain Right-Click keeps its existing behaviour (sidebar category solo).
-            if wparam & 0x0004 != 0
-                && x >= state.sidebar_w()
-                && y < state.win_h - state.status_height()
-            {
-                let (mx, my, mw, mh) = state.map_rect();
-                let (u, v) = state.cam.viewport_to_uv(
-                    (x - mx) as f64,
-                    (y - my) as f64,
-                    mw as f64,
-                    mh as f64,
-                );
-                if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
-                    state.add_custom_pin_at(u, v);
-                }
-            } else {
-                state.handle_click(x, y, true);
-            }
-            0
-        }
         WM_MOUSEMOVE => {
             let x = loword_i16(lparam);
             let y = hiword_i16(lparam);
@@ -2496,6 +2575,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if (x - state.drag_start_x).abs() > 4 || (y - state.drag_start_y).abs() > 4 {
                     state.drag_moved = true;
                     state.follow_player = false;
+                    state.hovered_marker = None;
+                    state.hovered_stack = 0;
                 }
                 let wp = state.cam.world_pixels();
                 state.cam.center_u -= dx as f64 / wp;
@@ -2503,7 +2584,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 state.cam.clamp();
                 state.drag_last_x = x;
                 state.drag_last_y = y;
-                state.update_hover(x, y);
+                state.mouse_x = x;
+                state.mouse_y = y;
                 state.invalidate();
             } else {
                 let prev_row = state.hovered_row;
@@ -2557,10 +2639,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 x if x == VK_DELETE => {
                     state.clear_waypoint();
                 }
-                x if x == VK_RETURN => {
-                    // Jump to first matched marker if searching
-                    state.jump_first_result();
-                }
                 0x44 => {
                     // D -> Day/Night toggle
                     state.night_mode = !state.night_mode;
@@ -2585,8 +2663,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         state.sidebar_open = true;
                         state.layout_controls();
                     }
-                    SetFocus(state.search_hwnd);
+                    let search_hwnd = state.search_hwnd;
                     state.invalidate();
+                    drop(state);
+                    SetFocus(search_hwnd);
                 }
                 0x47 => {
                     // G -> Toggle Follow Live Player
@@ -2618,20 +2698,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 _ => {}
             }
-            0
-        }
-        WM_CLOSE => {
-            KillTimer(hwnd, IDT_LIVE_POLL);
-            if state.show_follow_tip {
-                state.seen_follow_tip = true;
-            }
-            state.save_progress();
-            state.tiles.shutdown();
-            state.screenshots.shutdown();
-            if let Ok(exe) = std::env::current_exe() {
-                update::spawn_swap_on_exit(&exe);
-            }
-            DestroyWindow(hwnd);
             0
         }
         WM_DESTROY => {
@@ -2829,8 +2895,12 @@ fn main() {
         sidebar_open: true,
         cam,
         canvas: PixelCanvas::new(),
+        backbuf: BackBuffer::new(),
         win_w: rc.right - rc.left,
         win_h: rc.bottom - rc.top,
+        cat_found_counts: Vec::new(),
+        collectible_found: 0,
+        collectible_total: 0,
         search_text: String::new(),
         list_scroll: 0,
         list_rows: Vec::new(),
@@ -2888,7 +2958,7 @@ fn main() {
     }
     state.layout_controls();
     state.start_data_load(false);
-    let state_ptr = Box::into_raw(state);
+    let state_ptr = Box::into_raw(Box::new(RefCell::new(*state)));
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         // ~60 Hz so Follow tracks smoothly; heavier scans inside poll() are time-gated.
@@ -2911,7 +2981,8 @@ fn main() {
         }
 
         // Clean up boxed state and GDI handles.
-        let s = Box::from_raw(state_ptr);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let s = Box::from_raw(state_ptr).into_inner();
         DeleteObject(s.font_regular);
         DeleteObject(s.font_bold);
         DeleteObject(s.font_small);
@@ -3016,5 +3087,33 @@ mod font_scale_tests {
         assert!(second.contains("local WAYPOINT_X = 300.0"), "{second}");
         assert!(second.contains("local WAYPOINT_Y = -400.0"), "{second}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn map_buttons_stay_inline_when_wide_and_wrap_when_narrow() {
+        let wide = compute_map_buttons(336, 1280, 1.0, 1.0, true, false, true, true);
+        assert_eq!(wide.map(|b| b.id), [
+            BTN_TOGGLE_SIDEBAR,
+            BTN_FOLLOW,
+            BTN_TRAIL,
+            BTN_NEAREST,
+            BTN_AUTO_OPEN,
+            BTN_AIM_MODE,
+        ]);
+        // All 6 fit on the first row at 1280px with a 336px sidebar.
+        assert!(wide.iter().all(|b| b.y == 8));
+        assert_eq!(wide[0].x, 344);
+        assert_eq!(wide[1].x, 344 + 28 + 6);
+        assert_eq!(wide[5].x, wide[4].x + wide[4].w + 4);
+
+        // Narrow map forces wrapping onto a second row aligned with mx + margin.
+        let narrow = compute_map_buttons(336, 600, 1.0, 1.0, false, true, false, false);
+        assert_eq!(narrow[0].label, ">");
+        assert_eq!(narrow[1].label, "Following");
+        assert_eq!(narrow[2].label, "Trail off");
+        assert_eq!(narrow[5].label, "Player \u{25BE}");
+        assert_eq!(narrow[2].y, 8);
+        assert_eq!(narrow[3].x, 344);
+        assert_eq!(narrow[3].y, 8 + 28 + 8);
     }
 }
