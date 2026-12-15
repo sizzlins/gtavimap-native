@@ -3167,7 +3167,7 @@ fn main() {
     }
 
     let class_name = to_wide("GTAVIMapNativeClass");
-    let title = to_wide("GTA VI Collectible Tracker");
+    let title = to_wide(concat!("GTA VI Collectible Tracker v", env!("CARGO_PKG_VERSION")));
     let hinst = unsafe { GetModuleHandleW(ptr::null()) };
 
     let wc = WNDCLASSW {
