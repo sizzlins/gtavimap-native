@@ -409,8 +409,18 @@ fn category_meta(kind: &str, group: &str) -> (bool, &'static str, &'static str) 
 }
 
 /// Detect community card pins inside RNG yellow boxes/mailboxes (card drop not guaranteed).
+/// Excludes fixed-card descriptions that only mention a second nearby yellow box as a landmark.
 fn is_rng_container_desc(desc: &str) -> bool {
     let d = desc.to_lowercase();
+    if d.contains("holds a second")
+        || d.contains("opposite the yellow")
+        || d.contains("next to a yellow")
+        || d.contains("next to the yellow")
+        || d.contains("beside a yellow")
+        || d.contains("beside the yellow")
+    {
+        return false;
+    }
     d.contains("yellow toolbox")
         || d.contains("yellow box")
         || d.contains("yellow loot box")
@@ -2077,5 +2087,21 @@ mod tests {
         );
         assert!(!data.key_aliases.contains_key("card-kalvyn-underdog"));
         assert!(!data.key_aliases.contains_key("card-kalvyn-purple"));
+    }
+
+    #[test]
+    fn is_rng_container_desc_keeps_fixed_cards_near_yellow_boxes() {
+        assert!(is_rng_container_desc("In a yellow box near the Nine1Nine Georgia card."));
+        assert!(is_rng_container_desc("Inside a yellow toolbox."));
+        assert!(is_rng_container_desc("Kick the dolphin mailbox to get the card."));
+        assert!(!is_rng_container_desc(
+            "On top of the big three-sided sign. A yellow box on the sign holds a second (random) card."
+        ));
+        assert!(!is_rng_container_desc(
+            "Inside the small transformer station on the ground, opposite the yellow box."
+        ));
+        assert!(!is_rng_container_desc(
+            "Inside a shipping container, next to a yellow loot box."
+        ));
     }
 }
