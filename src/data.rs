@@ -5,8 +5,10 @@ use crate::coords::game_to_uv;
 use crate::http::HttpClient;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const DATA_HOST: &str = "fbritoferreira.github.io";
@@ -202,22 +204,40 @@ impl UserProgress {
                 }
                 Err(_) => broken(path),
             },
-            Err(_) if path.exists() => broken(path),
-            Err(_) => (Self::default(), None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Self::default(), None),
+            // Invalid UTF-8 means the file itself is corrupt; back it up.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => broken(path),
+            // Transient lock / permission error: keep the healthy file untouched and pause saving.
+            Err(_) => (
+                Self::default(),
+                Some("progress.json could not be read; original kept, saving paused".into()),
+            ),
         }
     }
 
-    /// Atomic write (write temp file then rename) so progress is never corrupted on crash.
+    /// Atomic write (unique temp file + sync_all + rename) so progress is never corrupted on crash.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json).map_err(|e| e.to_string())?;
+        let tmp = unique_tmp_path(path);
+        let write_res = File::create(&tmp)
+            .and_then(|mut f| {
+                f.write_all(json.as_bytes())?;
+                f.sync_all()
+            });
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
         // Rename replaces the target atomically on Windows; deleting it
         // first would leave a window with no progress file at all.
-        fs::rename(&tmp, path).map_err(|e| e.to_string())
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        Ok(())
     }
 }
 
@@ -259,13 +279,26 @@ struct RawLocation {
     screenshot: Option<String>,
 }
 
-fn write_cache_atomic(path: &Path, bytes: &[u8]) {
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn unique_tmp_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    name.push(format!(".{}.{seq}.tmp", std::process::id()));
+    PathBuf::from(name)
+}
+
+pub(crate) fn write_cache_atomic(path: &Path, bytes: &[u8]) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = unique_tmp_path(path);
     if fs::write(&tmp, bytes).is_ok() {
-        let _ = fs::rename(&tmp, path);
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -627,23 +660,31 @@ fn fetch_or_cache_rpf(
     force_refresh: bool,
 ) -> Option<Vec<u8>> {
     let local_path = cache_dir.join("data").join("gtavi").join(filename);
-    if !force_refresh {
-        if let Ok(bytes) = fs::read(&local_path) {
-            if !bytes.is_empty() && parse_rpf_points(&bytes, &[]).is_some() {
-                return Some(bytes);
-            }
+    let read_disk = || -> Option<Vec<u8>> {
+        let bytes = fs::read(&local_path).ok()?;
+        if !bytes.is_empty() && parse_rpf_points(&bytes, &[]).is_some() {
+            Some(bytes)
+        } else {
             let _ = fs::remove_file(&local_path);
+            None
+        }
+    };
+    if !force_refresh {
+        if let Some(bytes) = read_disk() {
+            return Some(bytes);
         }
     }
     // gtavimap.com stopped serving these files; the JeanRopke GitHub Pages
     // mirror serves the identical dataset under /GTAVIMap/.
     let url_path = format!("/GTAVIMap/data/gtavi/{filename}");
-    let bytes = client.get_https(RPF_HOST, &url_path).ok()?;
-    if parse_rpf_points(&bytes, &[]).is_none() {
-        return None;
+    if let Ok(bytes) = client.get_https(RPF_HOST, &url_path) {
+        if parse_rpf_points(&bytes, &[]).is_some() {
+            write_cache_atomic(&local_path, &bytes);
+            return Some(bytes);
+        }
     }
-    write_cache_atomic(&local_path, &bytes);
-    Some(bytes)
+    // Offline or server hiccup during Refresh: fall back to a valid cached copy instead of dropping it.
+    if force_refresh { read_disk() } else { None }
 }
 
 fn parse_rpf_points(bytes: &[u8], groups: &[&str]) -> Option<Vec<(f64, f64)>> {
@@ -745,10 +786,14 @@ fn snap_to_rpf_coords(
                 .or_insert_with(|| fetch_or_cache_rpf(client, cache_dir, f, force_refresh));
             match bytes.as_deref().map(|b| parse_rpf_points(b, groups)) {
                 Some(Some(pts)) => rpf_pts.extend_from_slice(&pts),
-                _ => {
+                Some(None) => {
                     failed.push(f);
                     // Bad/unexpected structure for this group: drop the cached copy so it heals.
                     let _ = fs::remove_file(cache_dir.join("data").join("gtavi").join(f));
+                }
+                None => {
+                    // Network error: report unavailable, never delete a cached file on disk.
+                    failed.push(f);
                 }
             }
         }
@@ -1594,5 +1639,24 @@ mod tests {
         );
         assert!(!data.key_aliases.contains_key("card-kalvyn-underdog"));
         assert!(!data.key_aliases.contains_key("card-kalvyn-purple"));
+    }
+
+    #[test]
+    fn unique_tmp_path_is_distinct_and_keeps_extension_and_load_preserves_unreadable() {
+        let p = Path::new(r"C:\cache\robbery_locations.tsv");
+        let t1 = unique_tmp_path(p);
+        let t2 = unique_tmp_path(p);
+        assert_ne!(t1, t2);
+        assert!(t1.to_string_lossy().contains("robbery_locations.tsv."));
+        assert!(t1.to_string_lossy().ends_with(".tmp"));
+
+        // Passing an existing directory simulates a non-NotFound / non-InvalidData read error:
+        // UserProgress::load must pause saving without renaming the path to .corrupt.
+        let dir = std::env::temp_dir().join(format!("gtavimap_unreadable_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let (_, warn) = UserProgress::load(&dir);
+        assert!(warn.is_some());
+        assert!(dir.exists(), "unreadable path must not be renamed away");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

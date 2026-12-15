@@ -1,9 +1,11 @@
 //! Asynchronous JPEG tile fetcher with disk cache and bounded in-memory LRU cache.
 
+use crate::data::write_cache_atomic;
 use crate::http::HttpClient;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HWND;
@@ -267,19 +269,16 @@ fn worker_loop(
             let url_path = format!("/assets/gtavi/{style}/{}/{}_{}.jpg", key.z, key.x, key.y);
             let b = client.get_https(TILE_HOST, &url_path).ok()?;
             let t = decode_jpeg_bgra(&b)?;
-            if let Some(parent) = disk_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let tmp = disk_path.with_extension("jpg.tmp");
-            if fs::write(&tmp, &b).is_ok() {
-                let _ = fs::rename(&tmp, &disk_path);
-            }
+            write_cache_atomic(&disk_path, &b);
             Some(t)
         })();
 
         {
             let mut st = lock.lock().unwrap();
             st.in_flight.remove(&key);
+            if st.shutdown {
+                return;
+            }
             if let Some(tile) = decoded {
                 st.lru_clock += 1;
                 let clock = st.lru_clock;
@@ -519,13 +518,9 @@ fn shot_worker(
             }
         };
 
-        // Sanitize relative path into cache_dir so path traversal cannot escape cache.
-        let safe_name = rel
-            .rsplit('/')
-            .next()
-            .unwrap_or(&rel)
-            .replace(['\\', ':', '*', '?', '"', '<', '>', '|'], "_");
-        let disk_path = cache_dir.join(&safe_name);
+        // Hash the relative path so "..", trailing "/", DOS device names (CON/NUL),
+        // and basename collisions can never escape cache_dir or race on disk.
+        let disk_path = screenshot_disk_path(&cache_dir, &rel);
 
         // Same heal-on-decode-failure pattern as the tile worker.
         let decoded = (|| -> Option<DecodedTile> {
@@ -540,17 +535,16 @@ fn shot_worker(
             let url_path = format!("/gta6/{}", rel.trim_start_matches('/'));
             let b = client.get_https(SCREENSHOT_HOST, &url_path).ok()?;
             let t = decode_screenshot(&b)?;
-            let _ = fs::create_dir_all(&cache_dir);
-            let tmp = disk_path.with_extension("img.tmp");
-            if fs::write(&tmp, &b).is_ok() {
-                let _ = fs::rename(&tmp, &disk_path);
-            }
+            write_cache_atomic(&disk_path, &b);
             Some(t)
         })();
 
         {
             let mut st = lock.lock().unwrap();
             st.in_flight.remove(&rel);
+            if st.shutdown {
+                return;
+            }
             if let Some(img) = decoded {
                 cache_shot(&mut st, rel, Arc::new(img));
                 drop(st);
@@ -567,6 +561,11 @@ fn shot_worker(
             }
         }
     }
+}
+
+fn screenshot_disk_path(cache_dir: &Path, rel: &str) -> PathBuf {
+    let digest = Sha256::digest(rel.as_bytes());
+    cache_dir.join(format!("{digest:x}.img"))
 }
 
 /// Screenshots arrive as WebP or JPEG depending on the dataset entry. Sniff
@@ -758,5 +757,19 @@ mod tests {
         assert!(!st.cache.contains_key("shot0.webp"));
         let summed: usize = st.cache.values().map(|(_, img)| shot_bytes(img)).sum();
         assert_eq!(summed, st.cache_bytes);
+    }
+
+    #[test]
+    fn screenshot_disk_path_blocks_traversal_device_names_and_collisions() {
+        let dir = Path::new(r"C:\cache\screenshots");
+        for bad in ["foo/..", ".", "images/foo/", "images/CON.webp", "images/NUL"] {
+            let p = screenshot_disk_path(dir, bad);
+            assert_eq!(p.parent(), Some(dir), "escaped cache_dir for {bad}");
+            assert!(p.extension().and_then(|e| e.to_str()) == Some("img"));
+        }
+        assert_ne!(
+            screenshot_disk_path(dir, "a/001.webp"),
+            screenshot_disk_path(dir, "b/001.webp")
+        );
     }
 }

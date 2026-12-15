@@ -6,7 +6,7 @@
 //! from the pinned commit of `alfizari/GTA-6-Save-decrypt`, SHA-256 verified,
 //! and cached under `cache/save_tool.py`.
 
-use crate::data::{Category, Marker};
+use crate::data::{write_cache_atomic, Category, Marker};
 use crate::http::HttpClient;
 use aes::Aes256;
 use ctr::cipher::{KeyIvInit, StreamCipher};
@@ -183,10 +183,7 @@ pub fn load_crypto_params(client: &HttpClient, cache_dir: &Path) -> Result<Crypt
             if sha256_hex(&d) != PARAM_SHA256 {
                 return Err("save_tool.py SHA-256 mismatch".into());
             }
-            if let Some(p) = cache_path.parent() {
-                let _ = fs::create_dir_all(p);
-            }
-            let _ = fs::write(&cache_path, &d);
+            write_cache_atomic(&cache_path, &d);
             d
         }
     };
@@ -352,9 +349,10 @@ fn save_tag(params: &CryptoParams, covered: &[u8]) -> [u8; 32] {
 }
 
 const MAX_LZ4_OUTPUT: usize = 256 * 1024 * 1024;
+const MAX_LZ4_INITIAL_CAP: usize = 16 * 1024 * 1024;
 
 fn lz4_decompress(s: &[u8]) -> Result<Vec<u8>, String> {
-    let mut o: Vec<u8> = Vec::with_capacity(s.len().saturating_mul(4));
+    let mut o: Vec<u8> = Vec::with_capacity(s.len().saturating_mul(4).min(MAX_LZ4_INITIAL_CAP));
     let (mut i, n) = (0usize, s.len());
     while i < n {
         let t = s[i];
@@ -364,7 +362,10 @@ fn lz4_decompress(s: &[u8]) -> Result<Vec<u8>, String> {
             loop {
                 let b = *s.get(i).ok_or("lz4 literal len eof")?;
                 i += 1;
-                l += b as usize;
+                l = l.saturating_add(b as usize);
+                if l > MAX_LZ4_OUTPUT - o.len() {
+                    return Err("lz4 output too large".into());
+                }
                 if b != 255 {
                     break;
                 }
@@ -374,7 +375,7 @@ fn lz4_decompress(s: &[u8]) -> Result<Vec<u8>, String> {
         if end > n {
             return Err("lz4 literal overrun".into());
         }
-        if o.len() + l > MAX_LZ4_OUTPUT {
+        if l > MAX_LZ4_OUTPUT - o.len() {
             return Err("lz4 output too large".into());
         }
         o.extend_from_slice(&s[i..end]);
@@ -394,14 +395,17 @@ fn lz4_decompress(s: &[u8]) -> Result<Vec<u8>, String> {
             loop {
                 let b = *s.get(i).ok_or("lz4 match len eof")?;
                 i += 1;
-                m += b as usize;
+                m = m.saturating_add(b as usize);
+                if m > MAX_LZ4_OUTPUT - o.len() {
+                    return Err("lz4 output too large".into());
+                }
                 if b != 255 {
                     break;
                 }
             }
         }
         let start = o.len() - off;
-        if o.len() + m > MAX_LZ4_OUTPUT {
+        if m > MAX_LZ4_OUTPUT - o.len() {
             return Err("lz4 output too large".into());
         }
         if off >= m {
@@ -861,25 +865,27 @@ fn fetch_cached(
     // refetched: trusting them would silently break card/weapon sync on every later launch.
     let legacy = cache_dir.join("data").join(rel.replace('/', "\\"));
     let local = cache_dir.join("bridge").join(rel.replace('/', "\\"));
-    if !force_refresh {
-        for cached in [&legacy, &local] {
+    let read_cached = || -> Option<Vec<u8>> {
+        // Check cache/bridge first so Refresh writes are never shadowed by stale cache/data files.
+        for cached in [&local, &legacy] {
             if let Some(b) = read_valid_cache(cached, valid) {
                 return Some(b);
             }
         }
+        None
+    };
+    if !force_refresh {
+        if let Some(b) = read_cached() {
+            return Some(b);
+        }
     }
-    let bytes = client.get_https(host, url_path).ok()?;
-    if !valid(&bytes) {
-        return None;
+    if let Ok(bytes) = client.get_https(host, url_path) {
+        if valid(&bytes) {
+            write_cache_atomic(&local, &bytes);
+            return Some(bytes);
+        }
     }
-    if let Some(p) = local.parent() {
-        let _ = fs::create_dir_all(p);
-    }
-    let tmp = local.with_extension("json.tmp");
-    if fs::write(&tmp, &bytes).is_ok() {
-        let _ = fs::rename(&tmp, &local);
-    }
-    Some(bytes)
+    if force_refresh { read_cached() } else { None }
 }
 
 fn valid_bridge_json(bytes: &[u8]) -> bool {
@@ -1812,6 +1818,26 @@ mod tests {
         assert!(pkcs7_unpad(&[0u8; 16]).is_none());
         assert_eq!(pkcs7_unpad(&[16u8; 16]).unwrap(), &[] as &[u8]);
         assert_eq!(pkcs7_unpad(&[1u8; 16]).unwrap(), &[1u8; 15] as &[u8]);
+    }
+
+    #[test]
+    fn fetch_cached_prefers_bridge_over_stale_legacy_and_lz4_caps_huge_lengths() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_cache_prio_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let legacy = dir.join("data").join("test.json");
+        let local = dir.join("bridge").join("test.json");
+        write_cache_atomic(&legacy, br#"{"cards":{"stale":1}}"#);
+        write_cache_atomic(&local, br#"{"cards":{"fresh":2}}"#);
+        let client = HttpClient::new().unwrap();
+        let got = fetch_cached(&client, &dir, "test.json", "invalid.invalid", "/", false, valid_card_map).unwrap();
+        assert_eq!(got, br#"{"cards":{"fresh":2}}"#);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Craft an LZ4 literal length run exceeding MAX_LZ4_OUTPUT; must reject cleanly.
+        let mut huge = vec![0xF0u8];
+        huge.resize(1_050_000, 0xFF);
+        huge.push(0);
+        assert!(lz4_decompress(&huge).is_err());
     }
 
     #[test]
