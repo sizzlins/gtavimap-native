@@ -2466,6 +2466,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             DestroyWindow(hwnd);
             return 0;
         }
+        WM_ERASEBKGND => return 1,
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            return 0;
+        }
         _ => {}
     }
 
@@ -2501,7 +2506,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             state.invalidate();
             0
         }
-        WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -2778,11 +2782,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             0
         }
-        WM_DESTROY => {
-            PostQuitMessage(0);
-            0
+        _ => {
+            // Release the borrow before DefWindowProcW: WM_SYSCOMMAND / WM_NCLBUTTONDOWN
+            // synchronously re-enter wnd_proc with WM_SIZE / WM_GETMINMAXINFO / WM_PAINT.
+            drop(state);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
