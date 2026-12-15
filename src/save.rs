@@ -45,6 +45,12 @@ const CARD_MAP_PATH: &str = "/Matotoru/LootGoblinTracker/main/vendor/gta6-weapon
 const CARD_MAP_REL: &str = "lootgoblin/card_map.json";
 const WEAPONS_PATH: &str = "/Matotoru/LootGoblinTracker/main/vendor/gta6-weapons-data/unique_weapons.json";
 const WEAPONS_REL: &str = "lootgoblin/unique_weapons.json";
+const COLLECTION_DETAILS_PATH: &str = "/Matotoru/LootGoblinTracker/main/server/collection_details.json";
+const COLLECTION_DETAILS_REL: &str = "lootgoblin/collection_details.json";
+const STANDOUT_DETAILS_PATH: &str = "/Matotoru/LootGoblinTracker/main/server/standout_details.json";
+const STANDOUT_DETAILS_REL: &str = "lootgoblin/standout_details.json";
+const STANDOUT_KEYS_PATH: &str = "/Matotoru/LootGoblinTracker/main/server/standout_keys.json";
+const STANDOUT_KEYS_REL: &str = "lootgoblin/standout_keys.json";
 
 // Save keys and stat ids named by NotHGM/gta6-hash-database (MIT).
 const SEC_STATS: &str = "$0x0635cbd9";
@@ -901,6 +907,18 @@ fn valid_weapons(bytes: &[u8]) -> bool {
     matches!(serde_json::from_slice::<Value>(bytes), Ok(Value::Array(_)))
 }
 
+/// Top-level object carrying the collectible buckets expected by `parse_collection_details`.
+fn valid_collection_details(bytes: &[u8]) -> bool {
+    matches!(
+        serde_json::from_slice::<Value>(bytes),
+        Ok(Value::Object(ref v)) if matches!(v.get("street"), Some(Value::Object(_))) && matches!(v.get("scans"), Some(Value::Object(_)))
+    )
+}
+
+fn valid_nonempty_object(bytes: &[u8]) -> bool {
+    matches!(serde_json::from_slice::<Value>(bytes), Ok(Value::Object(ref v)) if !v.is_empty())
+}
+
 fn valid_tsv_robberies(bytes: &[u8]) -> bool {
     tsv_cols(bytes, "id", "label").is_some()
 }
@@ -1034,6 +1052,52 @@ impl SaveBridge {
         if let Some(bytes) = fetch_cached(client, cache_dir, WEAPONS_REL, CARD_MAP_HOST, WEAPONS_PATH, force_refresh, valid_weapons) {
             for (h, id) in parse_weapon_kits(&bytes) {
                 if markers.iter().any(|m| m.key == id) {
+                    add(h, id);
+                }
+            }
+        }
+
+        // 1b''. LootGoblinTracker collection_details: verified collectible hash -> pin coords
+        // across street art, WAiNK, underwater, 1010 murals, doubloons, watches, meteorites,
+        // Kenton treasures, style/tattoo/readable magazines, clothing pickups, and Wyman cars.
+        if let Some(bytes) = fetch_cached(
+            client,
+            cache_dir,
+            COLLECTION_DETAILS_REL,
+            CARD_MAP_HOST,
+            COLLECTION_DETAILS_PATH,
+            force_refresh,
+            valid_collection_details,
+        ) {
+            for (h, cat_key, gx, gy, radius) in parse_collection_details(&bytes) {
+                if let Some(mk) = nearest_marker_key(markers, categories, cat_key, gx, gy, radius) {
+                    add(h, mk);
+                }
+            }
+        }
+
+        // 1b'''. LootGoblinTracker standout vehicles: preset/alias hash -> Open Map standout-vehicle pin id.
+        if let Some(details) = fetch_cached(
+            client,
+            cache_dir,
+            STANDOUT_DETAILS_REL,
+            CARD_MAP_HOST,
+            STANDOUT_DETAILS_PATH,
+            force_refresh,
+            valid_nonempty_object,
+        ) {
+            let keys = fetch_cached(
+                client,
+                cache_dir,
+                STANDOUT_KEYS_REL,
+                CARD_MAP_HOST,
+                STANDOUT_KEYS_PATH,
+                force_refresh,
+                valid_nonempty_object,
+            );
+            let valid_ids: HashSet<&str> = markers.iter().map(|m| m.key.as_str()).collect();
+            for (h, id) in parse_standout_vehicles(&details, keys.as_deref()) {
+                if valid_ids.contains(id.as_str()) {
                     add(h, id);
                 }
             }
@@ -1232,15 +1296,17 @@ impl SaveBridge {
     }
 
     pub fn match_save(&self, save: &DecodedSaveCollectibles) -> HashSet<String> {
-        // Robberies, stunts and cleared gang operations map to pins through the hash database
-        // and jeanropke stat ids; discovery locations and vehicles stay as summary counts.
+        // Robberies, stunts, cleared gang operations and standout vehicle presets map to pins
+        // through the hash database, jeanropke stat ids and LootGoblinTracker; discovery locations
+        // stay as summary counts.
         self.match_hashes(
             save.unique_found
                 .iter()
                 .chain(&save.infinite_found)
                 .chain(&save.robbed)
                 .chain(&save.stunts_done)
-                .chain(&save.gang_cleared),
+                .chain(&save.gang_cleared)
+                .chain(&save.discovered_vehicles),
         )
     }
 }
@@ -1425,6 +1491,94 @@ fn parse_card_map(bytes: &[u8]) -> Vec<(u32, f64, f64)> {
             Some((h, c.get("wx")?.as_f64()?, c.get("wy")?.as_f64()?))
         })
         .collect()
+}
+
+fn collection_detail_target(bucket: &str, kind: &str) -> Option<(&'static str, f64)> {
+    match bucket {
+        "street" => Some(("streetart", 35.0)),
+        "coins" => Some(("doubloon", 60.0)),
+        "books" => Some(("bookswap", 60.0)),
+        "flamingos" => Some(("flamingo", 60.0)),
+        "watches" => Some(("watch", 60.0)),
+        "rocks" => Some(("meteorite", 120.0)),
+        "kenton" => Some(("treasure", 120.0)),
+        "wyman" => Some(("other-wyman-car", 120.0)),
+        "magazines" => Some(("magazine", 35.0)),
+        "style" => Some(if kind == "clothing-pickups" { ("clothing", 60.0) } else { ("magazine", 60.0) }),
+        "scans" => Some(match kind {
+            "underwater-discovery" => ("underwater", 120.0),
+            "new-discoveries" => ("mural", 120.0),
+            _ => ("waink", 120.0),
+        }),
+        _ => None,
+    }
+}
+
+/// Parse LootGoblinTracker `server/collection_details.json`:
+/// `{"<bucket>": {"items": {"<hex>": {"kind": "...", "pins": [[id, x, y, ...], ...]}}}}`
+/// -> `(hash, open_map_cat_key, gx, gy, snap_radius_m)`.
+fn parse_collection_details(bytes: &[u8]) -> Vec<(u32, &'static str, f64, f64, f64)> {
+    let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(bytes) else { return Vec::new() };
+    let mut out = Vec::new();
+    for (bucket, bval) in &root {
+        let Some(items) = bval.get("items").and_then(Value::as_object) else { continue };
+        for (hex, item) in items {
+            let Ok(h) = u32::from_str_radix(hex.trim_start_matches("0x"), 16) else { continue };
+            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+            let Some((cat_key, radius)) = collection_detail_target(bucket, kind) else { continue };
+            let Some(pins) = item.get("pins").and_then(Value::as_array) else { continue };
+            for pin in pins {
+                let Some(arr) = pin.as_array() else { continue };
+                let (Some(gx), Some(gy)) = (
+                    arr.get(1).and_then(Value::as_f64),
+                    arr.get(2).and_then(Value::as_f64),
+                ) else {
+                    continue;
+                };
+                if gx.is_finite() && gy.is_finite() {
+                    out.push((h, cat_key, gx, gy, radius));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parse LootGoblinTracker `standout_details.json` (+ optional `standout_keys.json` preset alias map)
+/// -> `(preset_or_alias_hash, open_map_pin_id)` (e.g. `"standout-vehicle-232"`).
+fn parse_standout_vehicles(details_bytes: &[u8], keys_bytes: Option<&[u8]>) -> Vec<(u32, String)> {
+    let Ok(Value::Object(details)) = serde_json::from_slice::<Value>(details_bytes) else {
+        return Vec::new();
+    };
+    let mut by_canon: HashMap<u32, Vec<String>> = HashMap::new();
+    let mut out = Vec::new();
+    for (hex, entry) in &details {
+        let Ok(h) = u32::from_str_radix(hex.trim_start_matches("0x"), 16) else { continue };
+        let Some(areas) = entry.get("areas").and_then(Value::as_object) else { continue };
+        for pin_id in areas.keys() {
+            by_canon.entry(h).or_default().push(pin_id.clone());
+            out.push((h, pin_id.clone()));
+        }
+    }
+    if let Some(kb) = keys_bytes {
+        if let Ok(Value::Object(aliases)) = serde_json::from_slice::<Value>(kb) {
+            for (alias_hex, target) in &aliases {
+                let Some(target_hex) = target.as_str() else { continue };
+                let (Ok(ah), Ok(th)) = (
+                    u32::from_str_radix(alias_hex.trim_start_matches("0x"), 16),
+                    u32::from_str_radix(target_hex.trim_start_matches("0x"), 16),
+                ) else {
+                    continue;
+                };
+                if let Some(pin_ids) = by_canon.get(&th) {
+                    for pid in pin_ids {
+                        out.push((ah, pid.clone()));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Derive candidate `collectiblecards<team><player><color>` JOAAT hashes from a native card key
@@ -1878,6 +2032,46 @@ mod tests {
         assert_eq!(extract_prefixed_hex(Some(&tattoo), "native_tattoo_magazine_"), Some(0x8a72_0ed6));
         let mural = Value::String("media/gtavi/native_mural_1010_9c16f4d0.webp".into());
         assert_eq!(extract_prefixed_hex(Some(&mural), "native_mural_1010_"), Some(0x9c16_f4d0));
+    }
+
+    #[test]
+    fn parse_collection_details_and_standout_vehicles_map_all_buckets() {
+        let cd = br#"{
+            "street": {"items": {"5ac72fe6": {"pins": [["p1", -585.0, 647.0, "Crosstown"]]}}},
+            "scans": {"items": {
+                "e1551980": {"kind": "underwater-discovery", "pins": [["u1", -488.0, -5301.0, ""]]},
+                "9c16f4d0": {"kind": "new-discoveries", "pins": [["m1", -519.7, -107.3, ""]]},
+                "2bf5a46b": {"kind": "noflusher-tag", "pins": [["w1", 1949.0, 474.0, ""]]}
+            }},
+            "style": {"items": {
+                "b251a511": {"kind": "clothing-pickups", "pins": [["c1", -2832.5, -3345.4, ""]]},
+                "5e1fabd5": {"kind": "style-magazine", "pins": [["s1", -1228.0, -1442.0, ""]]}
+            }},
+            "rocks": {"items": {"128f14bb": {"kind": "meteorite", "pins": [["r1", -8284.9, 5557.0]]}}},
+            "kenton": {"items": {"e2e7de31": {"kind": "kenton-treasure", "pins": [["k1", -7623.1, -866.7]]}}},
+            "magazines": {"items": {"f117fc1a": {"kind": "magazine", "pins": [["a", 1.0, 2.0], ["b", 3.0, 4.0]]}}},
+            "wyman": {"items": {"5e4079bb": {"kind": "wyman-car", "pins": [["w", -1422.0, -552.0]]}}},
+            "animals": {"items": {"5822a301": {"pins": [["a1", 1.0, 2.0]]}}}
+        }"#;
+        let rows = parse_collection_details(cd);
+        assert_eq!(rows.len(), 11);
+        assert!(rows.iter().any(|r| r.0 == 0x5ac7_2fe6 && r.1 == "streetart"));
+        assert!(rows.iter().any(|r| r.0 == 0xe155_1980 && r.1 == "underwater"));
+        assert!(rows.iter().any(|r| r.0 == 0x9c16_f4d0 && r.1 == "mural"));
+        assert!(rows.iter().any(|r| r.0 == 0x2bf5_a46b && r.1 == "waink"));
+        assert!(rows.iter().any(|r| r.0 == 0xb251_a511 && r.1 == "clothing"));
+        assert!(rows.iter().any(|r| r.0 == 0x5e1f_abd5 && r.1 == "magazine"));
+        assert!(rows.iter().any(|r| r.0 == 0x128f_14bb && r.1 == "meteorite"));
+        assert!(rows.iter().any(|r| r.0 == 0xe2e7_de31 && r.1 == "treasure"));
+        assert_eq!(rows.iter().filter(|r| r.0 == 0xf117_fc1a && r.1 == "magazine").count(), 2);
+        assert!(rows.iter().any(|r| r.0 == 0x5e40_79bb && r.1 == "other-wyman-car"));
+        assert!(!rows.iter().any(|r| r.0 == 0x5822_a301));
+
+        let sd = br#"{"01cbdef4": {"areas": {"standout-vehicle-232": "Crosstown"}}}"#;
+        let sk = br#"{"006160b4": "01cbdef4"}"#;
+        let veh = parse_standout_vehicles(sd, Some(sk));
+        assert!(veh.contains(&(0x01cb_def4, "standout-vehicle-232".into())));
+        assert!(veh.contains(&(0x0061_60b4, "standout-vehicle-232".into())));
     }
 
     #[test]
