@@ -890,6 +890,7 @@ mod tests {
             // Unfound marker listed first, found marker listed second; unfound must still win.
             markers: vec![mk("unfound"), mk("found")],
             warning: None,
+            qa: Default::default(),
             key_aliases: std::collections::HashMap::new(),
         };
         let enabled = HashSet::from(["card".into()]);
