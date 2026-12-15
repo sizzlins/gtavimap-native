@@ -30,6 +30,9 @@ const MIN_MEM_TILES: usize = 16;
 /// Pending tile requests; must exceed the largest visible tile count too,
 /// or queued tiles get dropped and re-requested on every repaint.
 const TILE_QUEUE_MAX: usize = 512;
+const MAX_TILE_DIM: usize = 512;
+const MAX_SHOT_DIM: usize = 4096;
+const SHOT_DISK_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MEM_SHOTS: usize = 32;
 /// Decoded screenshots share a 4 MB byte budget; sizes vary with each
 /// image, so a count-only cap could hold far more than intended. Evicted
@@ -113,7 +116,8 @@ impl TileManager {
             Condvar::new(),
         ));
 
-        prune_tile_cache(&cache_dir);
+        let prune_dir = cache_dir.clone();
+        std::thread::spawn(move || prune_tile_cache(&prune_dir));
 
         for _ in 0..WORKER_THREADS {
             let st = Arc::clone(&state);
@@ -128,32 +132,40 @@ impl TileManager {
     /// Return a cached decoded tile if available, or enqueue an async fetch if not yet cached/failed.
     pub fn get_or_request(&self, key: TileKey) -> Option<Arc<DecodedTile>> {
         let (lock, cvar) = &*self.state;
-        let mut st = lock.lock().unwrap();
-        if let Some((stamp, tile)) = st.cache.get(&key).cloned() {
-            let _ = stamp;
+        let st = &mut *lock.lock().unwrap();
+        if let Some(entry) = st.cache.get_mut(&key) {
             st.lru_clock += 1;
-            let clock = st.lru_clock;
-            if let Some(entry) = st.cache.get_mut(&key) {
-                entry.0 = clock;
-            }
-            return Some(tile);
+            entry.0 = st.lru_clock;
+            return Some(Arc::clone(&entry.1));
         }
         let failed_recently = st
             .failed
             .get(&key)
             .is_some_and(|t| t.elapsed() < RETRY_COOLDOWN);
-        if !st.in_flight.contains(&key) && !failed_recently {
-            st.failed.remove(&key);
-            st.in_flight.insert(key);
-            // Push to front so most recently visible tiles load first.
-            st.queue.push_front(key);
-            if st.queue.len() > TILE_QUEUE_MAX {
-                if let Some(dropped) = st.queue.pop_back() {
-                    st.in_flight.remove(&dropped);
+        if failed_recently {
+            return None;
+        }
+        if st.in_flight.contains(&key) {
+            // Bump re-requested queued tile to front so panning back loads it first.
+            if let Some(pos) = st.queue.iter().position(|k| *k == key) {
+                if pos > 0 {
+                    if let Some(k) = st.queue.remove(pos) {
+                        st.queue.push_front(k);
+                    }
                 }
             }
-            cvar.notify_one();
+            return None;
         }
+        st.failed.remove(&key);
+        st.in_flight.insert(key);
+        // Push to front so most recently visible tiles load first.
+        st.queue.push_front(key);
+        if st.queue.len() > TILE_QUEUE_MAX {
+            if let Some(dropped) = st.queue.pop_back() {
+                st.in_flight.remove(&dropped);
+            }
+        }
+        cvar.notify_one();
         None
     }
 
@@ -162,14 +174,11 @@ impl TileManager {
     /// the first tiles evicted.
     pub fn get_cached(&self, key: TileKey) -> Option<Arc<DecodedTile>> {
         let (lock, _) = &*self.state;
-        let mut st = lock.lock().unwrap();
-        let tile = st.cache.get(&key).map(|(_, t)| Arc::clone(t))?;
+        let st = &mut *lock.lock().unwrap();
+        let entry = st.cache.get_mut(&key)?;
         st.lru_clock += 1;
-        let clock = st.lru_clock;
-        if let Some(entry) = st.cache.get_mut(&key) {
-            entry.0 = clock;
-        }
-        Some(tile)
+        entry.0 = st.lru_clock;
+        Some(Arc::clone(&entry.1))
     }
 
     /// Size the decoded tile cache to a view showing `visible_tiles` tiles
@@ -202,10 +211,15 @@ fn prune_tile_cache(cache_dir: &PathBuf) {
         for z in z_dirs.flatten() {
             let Ok(entries) = fs::read_dir(z.path()) else { continue };
             for f in entries.flatten() {
+                let path = f.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
                 let Ok(meta) = f.metadata() else { continue };
                 let Ok(mtime) = meta.modified() else { continue };
                 total += meta.len();
-                files.push((mtime, meta.len(), f.path()));
+                files.push((mtime, meta.len(), path));
             }
         }
     }
@@ -258,7 +272,7 @@ fn worker_loop(
         let decoded = (|| -> Option<DecodedTile> {
             if let Ok(b) = fs::read(&disk_path) {
                 if !b.is_empty() {
-                    if let Some(t) = decode_jpeg_bgra(&b) {
+                    if let Some(t) = decode_jpeg_bgra(&b, MAX_TILE_DIM) {
                         return Some(t);
                     }
                 }
@@ -266,7 +280,7 @@ fn worker_loop(
             }
             let url_path = format!("/assets/gtavi/{style}/{}/{}_{}.jpg", key.z, key.x, key.y);
             let b = client.get_https(TILE_HOST, &url_path).ok()?;
-            let t = decode_jpeg_bgra(&b)?;
+            let t = decode_jpeg_bgra(&b, MAX_TILE_DIM)?;
             if let Some(parent) = disk_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
@@ -294,7 +308,10 @@ fn worker_loop(
                 }
             } else {
                 if st.failed.len() > 8192 {
-                    st.failed.clear();
+                    st.failed.retain(|_, t| t.elapsed() < RETRY_COOLDOWN);
+                    if st.failed.len() > 8192 {
+                        st.failed.clear();
+                    }
                 }
                 st.failed.insert(key, Instant::now());
             }
@@ -302,7 +319,7 @@ fn worker_loop(
     }
 }
 
-fn decode_jpeg_bgra(bytes: &[u8]) -> Option<DecodedTile> {
+fn decode_jpeg_bgra(bytes: &[u8], max_dim: usize) -> Option<DecodedTile> {
     let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
     let mut decoder = JpegDecoder::new_with_options(bytes, opts);
     // info() is empty until headers are parsed; parse them before checking size.
@@ -310,7 +327,7 @@ fn decode_jpeg_bgra(bytes: &[u8]) -> Option<DecodedTile> {
     let info = decoder.info()?;
     let w = info.width as usize;
     let h = info.height as usize;
-    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+    if w == 0 || h == 0 || w > max_dim || h > max_dim {
         return None;
     }
     let raw = decoder.decode().ok()?;
@@ -400,6 +417,8 @@ impl ScreenshotCache {
             }),
             Condvar::new(),
         ));
+        let prune_dir = cache_dir.clone();
+        std::thread::spawn(move || prune_screenshot_cache(&prune_dir, SHOT_DISK_BUDGET_BYTES));
         for _ in 0..SHOT_WORKERS {
             let st = Arc::clone(&state);
             let cl = Arc::clone(&client);
@@ -415,14 +434,11 @@ impl ScreenshotCache {
             return None;
         }
         let (lock, cvar) = &*self.state;
-        let mut st = lock.lock().unwrap();
-        if let Some((_, img)) = st.cache.get(rel_path).cloned() {
+        let st = &mut *lock.lock().unwrap();
+        if let Some(entry) = st.cache.get_mut(rel_path) {
             st.lru_clock += 1;
-            let clk = st.lru_clock;
-            if let Some(entry) = st.cache.get_mut(rel_path) {
-                entry.0 = clk;
-            }
-            return Some(img);
+            entry.0 = st.lru_clock;
+            return Some(Arc::clone(&entry.1));
         }
         if st
             .failed
@@ -561,10 +577,45 @@ fn shot_worker(
                 }
             } else {
                 if st.failed.len() > 8192 {
-                    st.failed.clear();
+                    st.failed.retain(|_, t| t.elapsed() < RETRY_COOLDOWN);
+                    if st.failed.len() > 8192 {
+                        st.failed.clear();
+                    }
                 }
                 st.failed.insert(rel, Instant::now());
             }
+        }
+    }
+}
+
+fn prune_screenshot_cache(cache_dir: &PathBuf, budget_bytes: u64) {
+    let Ok(entries) = fs::read_dir(cache_dir) else { return };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total: u64 = 0;
+    for f in entries.flatten() {
+        let path = f.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let Ok(meta) = f.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(mtime) = meta.modified() else { continue };
+        total += meta.len();
+        files.push((mtime, meta.len(), path));
+    }
+    if total <= budget_bytes {
+        return;
+    }
+    files.sort_by_key(|(t, _, _)| *t);
+    for (_, size, path) in files {
+        if total <= budget_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
         }
     }
 }
@@ -574,7 +625,7 @@ fn shot_worker(
 /// preview width the WebP path uses.
 fn decode_screenshot(bytes: &[u8]) -> Option<DecodedTile> {
     if bytes.starts_with(&[0xFF, 0xD8]) {
-        decode_jpeg_bgra(bytes).map(downscale_shot)
+        decode_jpeg_bgra(bytes, MAX_SHOT_DIM).map(downscale_shot)
     } else {
         decode_webp_bgra(bytes)
     }
@@ -728,12 +779,31 @@ mod tests {
 
     #[test]
     fn jpeg_tiles_and_screenshots_decode() {
-        let tile = decode_jpeg_bgra(include_bytes!("../assets/waypoint-sync.jpg"))
-            .expect("JPEG tile decodes");
+        let jpg = include_bytes!("../assets/waypoint-sync.jpg");
+        // Oversized 1600x851 JPEG must be rejected under the tile cap (512 px),
+        // while still decoding under the screenshot cap (4096 px).
+        assert!(decode_jpeg_bgra(jpg, MAX_TILE_DIM).is_none());
+        let tile = decode_jpeg_bgra(jpg, MAX_SHOT_DIM).expect("JPEG decodes");
         assert_eq!((tile.width, tile.height), (1600, 851));
-        let shot = decode_screenshot(include_bytes!("../assets/waypoint-sync.jpg"))
-            .expect("JPEG screenshot decodes");
+        let shot = decode_screenshot(jpg).expect("JPEG screenshot decodes");
         assert!(shot.width <= MAX_SHOT_PREVIEW_W);
+    }
+
+    #[test]
+    fn prune_screenshot_cache_evicts_oldest_and_drops_tmp() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_shot_prune_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("stale.tmp"), vec![0u8; 64]).unwrap();
+        fs::write(dir.join("old.img"), vec![1u8; 100]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(dir.join("new.img"), vec![2u8; 100]).unwrap();
+
+        prune_screenshot_cache(&dir, 120);
+        assert!(!dir.join("stale.tmp").exists());
+        assert!(!dir.join("old.img").exists());
+        assert!(dir.join("new.img").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
