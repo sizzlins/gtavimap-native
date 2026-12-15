@@ -25,6 +25,8 @@
 
 ![Waypoint pin matching between GTAVIMap (left) and the in-game map (right)](assets/waypoint-sync.jpg?v=1)
 
+![Night map with search results, selected pin highlight, and category presets](assets/search-night.jpg?v=1)
+
 ## What it does
 
 ### Tracking
