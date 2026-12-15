@@ -93,7 +93,7 @@ Opt out: set `GTAVIMAP_NO_UPDATE=1`.
 
 Pin counts below come from the 2026-12-15 Open GTA 6 Map snapshot as the app builds it: 64 categories and 9,299 pins. The Refresh button re-fetches every dataset (Open GTA 6 Map, native coordinates, card and weapon data, hash database), so counts can change after a refresh; the status bar shows the loaded totals and native-snap counts. In the sidebar, `found/total` next to a category is your own progress. A green `$` means the category pays cash, and `!` means a chapter or tool lock applies.
 
-Collectibles auto-sync from your ASAV save and from live game RAM while you play. Gang operations, robberies, stunt jumps, knife flights and under-the-bridge flights also sync from save stats. You track everything else by clicking a pin to mark it found (or unfound). Found state saves to `progress.json`.
+Cards, cocaine flamingos, doubloons, book swaps, Ahol Street Art, WAiNK scans, underwater discoveries, 1010 murals, magazines/books/comics, luxury watches, meteorites, Kenton treasures, Wyman cars and discovered standout vehicles auto-sync from your ASAV save and live game RAM. Gang operations, robberies, stunt jumps, knife flights and under-the-bridge flights sync from save stats (and live with the optional VISE mod, which also tracks owned unique weapons). Categories without per-pin save hash tables (basketball hoops, SCOOP containers, hidden packages, messages in a bottle, unique playlists, most clothing pickups, repeatable yellow loot boxes, vehicle requests/spawns) use live RAM proximity while playing where supported, or manual clicking to mark found. Found state saves to `progress.json`.
 
 <details>
 <summary>Collectibles (4,480 pins)</summary>
