@@ -917,27 +917,34 @@ fn valid_bridge_json(bytes: &[u8]) -> bool {
 
 /// `{"cards": {...}}` shape expected by `parse_card_map`.
 fn valid_card_map(bytes: &[u8]) -> bool {
-    matches!(
-        serde_json::from_slice::<Value>(bytes),
-        Ok(Value::Object(ref v)) if matches!(v.get("cards"), Some(Value::Object(_)))
-    )
+    #[derive(Deserialize)]
+    struct Shape {
+        #[allow(dead_code)]
+        cards: HashMap<String, serde::de::IgnoredAny>,
+    }
+    serde_json::from_slice::<Shape>(bytes).is_ok()
 }
 
 /// Top-level JSON array shape expected by `parse_weapon_kits`.
 fn valid_weapons(bytes: &[u8]) -> bool {
-    matches!(serde_json::from_slice::<Value>(bytes), Ok(Value::Array(_)))
+    serde_json::from_slice::<Vec<serde::de::IgnoredAny>>(bytes).is_ok()
 }
 
 /// Top-level object carrying the collectible buckets expected by `parse_collection_details`.
 fn valid_collection_details(bytes: &[u8]) -> bool {
-    matches!(
-        serde_json::from_slice::<Value>(bytes),
-        Ok(Value::Object(ref v)) if matches!(v.get("street"), Some(Value::Object(_))) && matches!(v.get("scans"), Some(Value::Object(_)))
-    )
+    #[derive(Deserialize)]
+    struct Shape {
+        #[allow(dead_code)]
+        street: HashMap<String, serde::de::IgnoredAny>,
+        #[allow(dead_code)]
+        scans: HashMap<String, serde::de::IgnoredAny>,
+    }
+    serde_json::from_slice::<Shape>(bytes).is_ok()
 }
 
 fn valid_nonempty_object(bytes: &[u8]) -> bool {
-    matches!(serde_json::from_slice::<Value>(bytes), Ok(Value::Object(ref v)) if !v.is_empty())
+    serde_json::from_slice::<HashMap<String, serde::de::IgnoredAny>>(bytes)
+        .is_ok_and(|m| !m.is_empty())
 }
 
 fn valid_tsv_robberies(bytes: &[u8]) -> bool {
@@ -1117,7 +1124,6 @@ impl SaveBridge {
                 force_refresh,
                 valid_nonempty_object,
             );
-            let valid_ids: HashSet<&str> = markers.iter().map(|m| m.key.as_str()).collect();
             for (h, id) in parse_standout_vehicles(&details, keys.as_deref()) {
                 if valid_ids.contains(id.as_str()) {
                     add(h, id);
@@ -1492,26 +1498,34 @@ fn markers_named(markers: &[Marker], categories: &[Category], kinds: &[&str], na
 
 /// `[{"id": "unique-weapon-001", "kitHash": "639ca278", ...}]` -> (kit hash, pin id).
 fn parse_weapon_kits(bytes: &[u8]) -> Vec<(u32, String)> {
-    let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(bytes) else { return Vec::new() };
+    #[derive(Deserialize)]
+    struct RawWeapon {
+        id: Option<String>,
+        #[serde(rename = "kitHash")]
+        kit_hash: Option<String>,
+    }
+    let Ok(items) = serde_json::from_slice::<Vec<RawWeapon>>(bytes) else { return Vec::new() };
     items
-        .iter()
-        .filter_map(|w| {
-            let h = parse_hex_u32(w.get("kitHash")?.as_str()?)?;
-            Some((h, w.get("id")?.as_str()?.to_string()))
-        })
+        .into_iter()
+        .filter_map(|w| Some((parse_hex_u32(&w.kit_hash?)?, w.id?)))
         .collect()
 }
 
 /// `{"cards": {"<hex>": {"wx": f, "wy": f, ...}}}` -> (hash, x, y); entries without coords are skipped.
 fn parse_card_map(bytes: &[u8]) -> Vec<(u32, f64, f64)> {
-    let Ok(v) = serde_json::from_slice::<Value>(bytes) else { return Vec::new() };
-    let Some(cards) = v.get("cards").and_then(Value::as_object) else { return Vec::new() };
-    cards
-        .iter()
-        .filter_map(|(k, c)| {
-            let h = u32::from_str_radix(k, 16).ok()?;
-            Some((h, c.get("wx")?.as_f64()?, c.get("wy")?.as_f64()?))
-        })
+    #[derive(Deserialize)]
+    struct RawCardPos {
+        wx: Option<f64>,
+        wy: Option<f64>,
+    }
+    #[derive(Deserialize)]
+    struct RawCardMap {
+        cards: HashMap<String, RawCardPos>,
+    }
+    let Ok(v) = serde_json::from_slice::<RawCardMap>(bytes) else { return Vec::new() };
+    v.cards
+        .into_iter()
+        .filter_map(|(k, c)| Some((u32::from_str_radix(&k, 16).ok()?, c.wx?, c.wy?)))
         .collect()
 }
 
@@ -1540,17 +1554,29 @@ fn collection_detail_target(bucket: &str, kind: &str) -> Option<(&'static str, f
 /// `{"<bucket>": {"items": {"<hex>": {"kind": "...", "pins": [[id, x, y, ...], ...]}}}}`
 /// -> `(hash, open_map_cat_key, gx, gy, snap_radius_m)`.
 fn parse_collection_details(bytes: &[u8]) -> Vec<(u32, &'static str, f64, f64, f64)> {
-    let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(bytes) else { return Vec::new() };
+    #[derive(Deserialize)]
+    struct RawItem {
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        pins: Vec<Vec<Value>>,
+    }
+    #[derive(Deserialize)]
+    struct RawBucket {
+        #[serde(default)]
+        items: HashMap<String, RawItem>,
+    }
+    let Ok(root) = serde_json::from_slice::<HashMap<String, RawBucket>>(bytes) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    for (bucket, bval) in &root {
-        let Some(items) = bval.get("items").and_then(Value::as_object) else { continue };
-        for (hex, item) in items {
+    for (bucket, bval) in root {
+        for (hex, item) in bval.items {
             let Ok(h) = u32::from_str_radix(hex.trim_start_matches("0x"), 16) else { continue };
-            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
-            let Some((cat_key, radius)) = collection_detail_target(bucket, kind) else { continue };
-            let Some(pins) = item.get("pins").and_then(Value::as_array) else { continue };
-            for pin in pins {
-                let Some(arr) = pin.as_array() else { continue };
+            let Some((cat_key, radius)) = collection_detail_target(&bucket, &item.kind) else {
+                continue;
+            };
+            for arr in item.pins {
                 let (Some(gx), Some(gy)) = (
                     arr.get(1).and_then(Value::as_f64),
                     arr.get(2).and_then(Value::as_f64),
@@ -1569,23 +1595,26 @@ fn parse_collection_details(bytes: &[u8]) -> Vec<(u32, &'static str, f64, f64, f
 /// Parse LootGoblinTracker `standout_details.json` (+ optional `standout_keys.json` preset alias map)
 /// -> `(preset_or_alias_hash, open_map_pin_id)` (e.g. `"standout-vehicle-232"`).
 fn parse_standout_vehicles(details_bytes: &[u8], keys_bytes: Option<&[u8]>) -> Vec<(u32, String)> {
-    let Ok(Value::Object(details)) = serde_json::from_slice::<Value>(details_bytes) else {
+    #[derive(Deserialize)]
+    struct RawStandout {
+        #[serde(default)]
+        areas: HashMap<String, serde::de::IgnoredAny>,
+    }
+    let Ok(details) = serde_json::from_slice::<HashMap<String, RawStandout>>(details_bytes) else {
         return Vec::new();
     };
     let mut by_canon: HashMap<u32, Vec<String>> = HashMap::new();
     let mut out = Vec::new();
-    for (hex, entry) in &details {
+    for (hex, entry) in details {
         let Ok(h) = u32::from_str_radix(hex.trim_start_matches("0x"), 16) else { continue };
-        let Some(areas) = entry.get("areas").and_then(Value::as_object) else { continue };
-        for pin_id in areas.keys() {
+        for pin_id in entry.areas.into_keys() {
             by_canon.entry(h).or_default().push(pin_id.clone());
-            out.push((h, pin_id.clone()));
+            out.push((h, pin_id));
         }
     }
     if let Some(kb) = keys_bytes {
-        if let Ok(Value::Object(aliases)) = serde_json::from_slice::<Value>(kb) {
-            for (alias_hex, target) in &aliases {
-                let Some(target_hex) = target.as_str() else { continue };
+        if let Ok(aliases) = serde_json::from_slice::<HashMap<String, String>>(kb) {
+            for (alias_hex, target_hex) in aliases {
                 let (Ok(ah), Ok(th)) = (
                     u32::from_str_radix(alias_hex.trim_start_matches("0x"), 16),
                     u32::from_str_radix(target_hex.trim_start_matches("0x"), 16),

@@ -58,9 +58,8 @@ impl PixelCanvas {
             self.width = w;
             self.height = h;
             self.pixels.resize(w.saturating_mul(h), DAY_BG);
-            // A maximized 4K canvas is about 32 MB; give that back when the
-            // window shrinks instead of keeping the largest allocation.
-            if self.pixels.capacity() > self.pixels.len().saturating_mul(2) {
+            // Release excess pixel buffer promptly when un-maximizing or shrinking.
+            if self.pixels.capacity() > self.pixels.len().saturating_add(self.pixels.len() / 4) {
                 self.pixels.shrink_to_fit();
             }
         }

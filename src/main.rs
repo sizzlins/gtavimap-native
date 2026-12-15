@@ -15,8 +15,9 @@ use coords::{
     Camera, PlayerTrail,
 };
 use data::{
-    is_permanent_category, load_map_data, migrate_enabled_categories, CustomPin, LoadQa, MapData,
-    UserProgress, MAX_CUSTOM_PINS,
+    is_permanent_category, load_map_data, migrate_enabled_categories, next_default_preset_name,
+    upsert_category_preset, CategoryPreset, CustomPin, LoadQa, MapData, UserProgress,
+    MAX_CUSTOM_PINS,
 };
 use http::HttpClient;
 use live::{ram_category_matches, LivePlayer, LiveTracker};
@@ -39,8 +40,8 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_DELETE, VK_ESCAPE, VK_RETURN, VK_SHIFT,
-    VK_TAB,
+    EnableWindow, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_DELETE, VK_ESCAPE,
+    VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -171,8 +172,14 @@ const BTN_TRAIL: u32 = 9;
 const BTN_NEAREST: u32 = 10;
 const BTN_AUTO_OPEN: u32 = 11;
 const BTN_AIM_MODE: u32 = 12;
+const BTN_PRESETS: u32 = 13;
 const MENU_AIM_CAMERA: usize = 1;
 const MENU_AIM_PLAYER: usize = 2;
+const MENU_PRESET_SAVE: usize = 1;
+const MENU_PRESET_UNDO: usize = 2;
+const MENU_PRESET_LOAD_BASE: usize = 100;
+const MENU_PRESET_OVERWRITE_BASE: usize = 200;
+const MENU_PRESET_DELETE_BASE: usize = 300;
 
 /// Result handed from a background save-sync thread to the UI thread.
 struct PendingSaveSync {
@@ -208,68 +215,15 @@ enum ClickAction {
         items: Vec<(String, String)>,
         total: usize,
     },
-}
-
-/// Persistent off-screen DC and DIB-compatible bitmap reused across repaints
-/// so 60 Hz panning/following does not reallocate a window-sized bitmap every frame.
-struct BackBuffer {
-    dc: HDC,
-    bmp: HBITMAP,
-    old_bmp: HGDIOBJ,
-    w: i32,
-    h: i32,
-}
-
-impl BackBuffer {
-    fn new() -> Self {
-        Self {
-            dc: ptr::null_mut(),
-            bmp: ptr::null_mut(),
-            old_bmp: ptr::null_mut(),
-            w: 0,
-            h: 0,
-        }
-    }
-
-    unsafe fn ensure(&mut self, hdc: HDC, w: i32, h: i32) -> HDC {
-        if self.dc.is_null() {
-            self.dc = CreateCompatibleDC(hdc);
-            if self.dc.is_null() {
-                return ptr::null_mut();
-            }
-            // Select stock DC_BRUSH once so SetDCBrushColor drives FillRect/FrameRect.
-            SelectObject(self.dc, GetStockObject(DC_BRUSH));
-        }
-        if self.bmp.is_null() || self.w != w || self.h != h {
-            let new_bmp = CreateCompatibleBitmap(hdc, w, h);
-            if new_bmp.is_null() {
-                return ptr::null_mut();
-            }
-            if !self.bmp.is_null() {
-                SelectObject(self.dc, self.old_bmp);
-                DeleteObject(self.bmp);
-            }
-            self.old_bmp = SelectObject(self.dc, new_bmp);
-            self.bmp = new_bmp;
-            self.w = w;
-            self.h = h;
-        }
-        self.dc
-    }
-}
-
-impl Drop for BackBuffer {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.dc.is_null() {
-                if !self.bmp.is_null() {
-                    SelectObject(self.dc, self.old_bmp);
-                    DeleteObject(self.bmp);
-                }
-                DeleteDC(self.dc);
-            }
-        }
-    }
+    PresetsMenu {
+        x: i32,
+        y: i32,
+        presets: Vec<(String, usize, bool)>,
+        has_prev: bool,
+        default_name: String,
+        font: HFONT,
+        scale: f32,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -357,13 +311,15 @@ struct AppState {
     progress_path: PathBuf,
     collected: HashSet<String>,
     enabled_cats: HashSet<String>,
+    /// Previous category selection captured before a bulk change (All/None/Collectibles/Solo/Preset).
+    prev_enabled_cats: Option<HashSet<String>>,
+    category_presets: Vec<CategoryPreset>,
     hide_collected: bool,
     night_mode: bool,
     sidebar_open: bool,
 
     cam: Camera,
     canvas: PixelCanvas,
-    backbuf: BackBuffer,
     win_w: i32,
     win_h: i32,
 
@@ -517,15 +473,24 @@ impl AppState {
             && Some(mi) != self.selected_marker)
     }
 
-    fn sidebar_buttons(&self) -> [BtnRect; 6] {
+    fn sidebar_buttons(&self) -> [BtnRect; 7] {
         let pad = 10;
         let gap = 6;
+        let inner1 = (self.sidebar_w() - pad * 2 - gap * 3).max(4);
+        let w_col = inner1 * 32 / 100;
+        let w_all = inner1 * 16 / 100;
+        let w_none = inner1 * 19 / 100;
+        let w_pre = inner1 - w_col - w_all - w_none;
         let bw = (self.sidebar_w() - pad * 2 - gap * 2) / 3;
         let t = self.top_layout();
+        let x_all = pad + w_col + gap;
+        let x_none = x_all + w_all + gap;
+        let x_pre = x_none + w_none + gap;
         [
-            BtnRect { id: BTN_COLLECTIBLES, x: pad, y: t.btn1_y, w: bw, h: t.btn_h, label: "Collectibles" },
-            BtnRect { id: BTN_ALL, x: pad + bw + gap, y: t.btn1_y, w: bw, h: t.btn_h, label: "All" },
-            BtnRect { id: BTN_NONE, x: pad + (bw + gap) * 2, y: t.btn1_y, w: bw, h: t.btn_h, label: "None" },
+            BtnRect { id: BTN_COLLECTIBLES, x: pad, y: t.btn1_y, w: w_col, h: t.btn_h, label: "Collectibles" },
+            BtnRect { id: BTN_ALL, x: x_all, y: t.btn1_y, w: w_all, h: t.btn_h, label: "All" },
+            BtnRect { id: BTN_NONE, x: x_none, y: t.btn1_y, w: w_none, h: t.btn_h, label: "None" },
+            BtnRect { id: BTN_PRESETS, x: x_pre, y: t.btn1_y, w: w_pre, h: t.btn_h, label: "Presets \u{25BE}" },
             BtnRect { id: BTN_HIDE_FOUND, x: pad, y: t.btn2_y, w: bw, h: t.btn_h, label: if self.hide_collected { "Show Found" } else { "Hide Found" } },
             BtnRect { id: BTN_DAY_NIGHT, x: pad + bw + gap, y: t.btn2_y, w: bw, h: t.btn_h, label: if self.night_mode { "Day Map" } else { "Night Map" } },
             BtnRect { id: BTN_REFRESH, x: pad + (bw + gap) * 2, y: t.btn2_y, w: bw, h: t.btn_h, label: "Refresh" },
@@ -737,6 +702,7 @@ impl AppState {
             text_scale: self.text_scale,
             waypoint: self.waypoint,
             categories_migrated: self.categories_migrated,
+            category_presets: self.category_presets.clone(),
         };
         if let Err(e) = p.save(&self.progress_path) {
             self.loading_msg = format!("Progress save failed: {e}");
@@ -1394,17 +1360,42 @@ impl AppState {
                     if hit_rect(b, x, y) {
                         match b.id {
                             BTN_COLLECTIBLES => {
+                                self.prev_enabled_cats = Some(self.enabled_cats.clone());
                                 self.enable_collectibles_only();
                                 self.enabled_cats_unset = false;
                             }
                             BTN_ALL => {
+                                self.prev_enabled_cats = Some(self.enabled_cats.clone());
                                 self.enabled_cats =
                                     self.data.categories.iter().map(|c| c.key.clone()).collect();
                                 self.enabled_cats_unset = false;
                             }
                             BTN_NONE => {
+                                self.prev_enabled_cats = Some(self.enabled_cats.clone());
                                 self.enabled_cats.clear();
                                 self.enabled_cats_unset = false;
+                            }
+                            BTN_PRESETS => {
+                                let presets = self
+                                    .category_presets
+                                    .iter()
+                                    .map(|p| {
+                                        let active = p.categories.len() == self.enabled_cats.len()
+                                            && p.categories
+                                                .iter()
+                                                .all(|k| self.enabled_cats.contains(k));
+                                        (p.name.clone(), p.categories.len(), active)
+                                    })
+                                    .collect();
+                                return ClickAction::PresetsMenu {
+                                    x: b.x,
+                                    y: b.y + b.h,
+                                    presets,
+                                    has_prev: self.prev_enabled_cats.is_some(),
+                                    default_name: next_default_preset_name(&self.category_presets),
+                                    font: self.font_regular,
+                                    scale: self.text_scale * self.dpi_scale,
+                                };
                             }
                             BTN_HIDE_FOUND => self.hide_collected = !self.hide_collected,
                             BTN_DAY_NIGHT => self.night_mode = !self.night_mode,
@@ -1424,6 +1415,7 @@ impl AppState {
                         ListRow::Category(ci) => {
                             let key = self.data.categories[ci].key.clone();
                             if right_click {
+                                self.prev_enabled_cats = Some(self.enabled_cats.clone());
                                 // Right-click solos category; right-clicking soloed category resets to collectibles.
                                 if self.enabled_cats.len() == 1 && self.enabled_cats.contains(&key) {
                                     self.enable_collectibles_only();
@@ -1466,12 +1458,19 @@ impl AppState {
         let w = self.win_w.max(1);
         let h = self.win_h.max(1);
         unsafe {
-            let mem_dc = self.backbuf.ensure(hdc, w, h);
+            // Create and release the window backbuffer per paint so we don't pin an
+            // extra 8-33 MB GDI bitmap alongside PixelCanvas while idle.
+            let mem_dc = CreateCompatibleDC(hdc);
             if mem_dc.is_null() {
                 return;
             }
-            // Restore the DC's default font before returning so refresh_fonts()
-            // never deletes an HFONT that is still selected in the persistent DC.
+            let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+            if mem_bmp.is_null() {
+                DeleteDC(mem_dc);
+                return;
+            }
+            let old_bmp = SelectObject(mem_dc, mem_bmp);
+            SelectObject(mem_dc, GetStockObject(DC_BRUSH));
             let old_font = SelectObject(mem_dc, self.font_regular);
 
             // 1. Render map viewport on CPU and blit via StretchDIBits
@@ -1607,6 +1606,9 @@ impl AppState {
 
             BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
             SelectObject(mem_dc, old_font);
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(mem_bmp);
+            DeleteDC(mem_dc);
         }
     }
 
@@ -2261,6 +2263,214 @@ fn hiword_i16(v: isize) -> i32 {
     (((v >> 16) as u16) as i16) as i32
 }
 
+struct PromptState {
+    edit_hwnd: HWND,
+    done: bool,
+    accepted: bool,
+}
+
+unsafe extern "system" fn prompt_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PromptState;
+    if !ptr.is_null() {
+        let st = &mut *ptr;
+        match msg {
+            WM_COMMAND => {
+                let id = (wparam & 0xFFFF) as i32;
+                if id == IDOK {
+                    st.accepted = true;
+                    st.done = true;
+                    return 0;
+                } else if id == IDCANCEL {
+                    st.done = true;
+                    return 0;
+                }
+            }
+            WM_CLOSE => {
+                st.done = true;
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Tiny native modal input prompt for naming a category preset.
+unsafe fn prompt_preset_name(
+    owner: HWND,
+    font: HFONT,
+    scale: f32,
+    default_name: &str,
+) -> Option<String> {
+    static REG: std::sync::Once = std::sync::Once::new();
+    let cls = to_wide("GTAVIMapPresetPrompt");
+    let hinst = GetModuleHandleW(ptr::null());
+    REG.call_once(|| {
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(prompt_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: ptr::null_mut(),
+            hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+            hbrBackground: (COLOR_BTNFACE + 1) as HBRUSH,
+            lpszMenuName: ptr::null(),
+            lpszClassName: cls.as_ptr(),
+        };
+        RegisterClassW(&wc);
+    });
+
+    let s = |v: i32| (v as f32 * scale.clamp(0.75, 2.5)).round() as i32;
+    let cw = s(310);
+    let ch = s(112);
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    let mut wr = RECT { left: 0, top: 0, right: cw, bottom: ch };
+    AdjustWindowRectEx(&mut wr, style, 0, WS_EX_DLGMODALFRAME);
+    let ww = wr.right - wr.left;
+    let wh = wr.bottom - wr.top;
+    let mut orc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    GetWindowRect(owner, &mut orc);
+    let wx = orc.left + ((orc.right - orc.left) - ww) / 2;
+    let wy = orc.top + ((orc.bottom - orc.top) - wh) / 2;
+
+    let title = to_wide("Save Category Preset");
+    let dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        cls.as_ptr(),
+        title.as_ptr(),
+        style,
+        wx,
+        wy,
+        ww,
+        wh,
+        owner,
+        ptr::null_mut(),
+        hinst,
+        ptr::null(),
+    );
+    if dlg.is_null() {
+        return None;
+    }
+
+    let pad = s(12);
+    let lbl_cls = to_wide("STATIC");
+    let lbl_txt = to_wide("Preset name (existing name overwrites):");
+    let lbl = CreateWindowExW(
+        0,
+        lbl_cls.as_ptr(),
+        lbl_txt.as_ptr(),
+        WS_CHILD | WS_VISIBLE,
+        pad,
+        pad,
+        cw - pad * 2,
+        s(20),
+        dlg,
+        ptr::null_mut(),
+        hinst,
+        ptr::null(),
+    );
+    let edit_cls = to_wide("EDIT");
+    let init_w = to_wide(default_name);
+    let edit = CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        edit_cls.as_ptr(),
+        init_w.as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        pad,
+        pad + s(24),
+        cw - pad * 2,
+        s(26),
+        dlg,
+        ptr::null_mut(),
+        hinst,
+        ptr::null(),
+    );
+    let btn_cls = to_wide("BUTTON");
+    let ok_txt = to_wide("Save");
+    let cancel_txt = to_wide("Cancel");
+    let btn_w = s(84);
+    let btn_h = s(28);
+    let btn_y = ch - pad - btn_h;
+    let ok_btn = CreateWindowExW(
+        0,
+        btn_cls.as_ptr(),
+        ok_txt.as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+        cw - pad - btn_w * 2 - s(8),
+        btn_y,
+        btn_w,
+        btn_h,
+        dlg,
+        IDOK as HMENU,
+        hinst,
+        ptr::null(),
+    );
+    let cancel_btn = CreateWindowExW(
+        0,
+        btn_cls.as_ptr(),
+        cancel_txt.as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        cw - pad - btn_w,
+        btn_y,
+        btn_w,
+        btn_h,
+        dlg,
+        IDCANCEL as HMENU,
+        hinst,
+        ptr::null(),
+    );
+    for child in [lbl, edit, ok_btn, cancel_btn] {
+        if !child.is_null() {
+            SendMessageW(child, WM_SETFONT, font as WPARAM, 0);
+        }
+    }
+
+    let mut st = PromptState { edit_hwnd: edit, done: false, accepted: false };
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut st as *mut PromptState) as isize);
+    EnableWindow(owner, 0);
+    ShowWindow(dlg, SW_SHOW);
+    SetFocus(edit);
+    SendMessageW(edit, 0x00B1, 0, -1); // EM_SETSEL all
+
+    let mut msg = std::mem::zeroed::<MSG>();
+    while !st.done && GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+        if msg.message == WM_KEYDOWN {
+            let vk = msg.wParam as u16;
+            if vk == VK_RETURN {
+                st.accepted = true;
+                st.done = true;
+                break;
+            } else if vk == VK_ESCAPE {
+                st.done = true;
+                break;
+            }
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    let result = if st.accepted && !st.edit_hwnd.is_null() {
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(st.edit_hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        let text = String::from_utf16_lossy(&buf[..len.max(0) as usize]).trim().to_string();
+        (!text.is_empty()).then_some(text)
+    } else {
+        None
+    };
+
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
+    EnableWindow(owner, 1);
+    DestroyWindow(dlg);
+    SetForegroundWindow(owner);
+    result
+}
+
 /// Run a modal popup menu outside any `RefCell<AppState>` borrow so nested
 /// Win32 messages (WM_PAINT, WM_TIMER, WM_DATA_READY) can re-enter `wnd_proc`
 /// without aliasing `&mut AppState`.
@@ -2306,6 +2516,135 @@ unsafe fn run_click_action(hwnd: HWND, cell: &RefCell<AppState>, action: ClickAc
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     if let Some(mi) = state.data.markers.iter().position(|m| &m.key == key) {
                         state.toggle_marker_found(mi, false);
+                    }
+                }
+            }
+        }
+        ClickAction::PresetsMenu {
+            x,
+            y,
+            presets,
+            has_prev,
+            default_name,
+            font,
+            scale,
+        } => {
+            let mut pt = POINT { x, y };
+            ClientToScreen(hwnd, &mut pt);
+            let menu = CreatePopupMenu();
+            if presets.is_empty() {
+                let empty_txt = to_wide("(No saved presets yet)");
+                AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, empty_txt.as_ptr());
+            } else {
+                for (i, (name, count, active)) in presets.iter().enumerate() {
+                    let label = to_wide(&format!(
+                        "{} ({count})",
+                        name.replace('&', "&&")
+                    ));
+                    let flags = MF_STRING | if *active { MF_CHECKED } else { MF_UNCHECKED };
+                    AppendMenuW(menu, flags, MENU_PRESET_LOAD_BASE + i, label.as_ptr());
+                }
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+            let save_txt = to_wide("Save current selection...");
+            AppendMenuW(menu, MF_STRING, MENU_PRESET_SAVE, save_txt.as_ptr());
+            if !presets.is_empty() {
+                let ow_menu = CreatePopupMenu();
+                let del_menu = CreatePopupMenu();
+                for (i, (name, count, _)) in presets.iter().enumerate() {
+                    let label = to_wide(&format!("{} ({count})", name.replace('&', "&&")));
+                    AppendMenuW(ow_menu, MF_STRING, MENU_PRESET_OVERWRITE_BASE + i, label.as_ptr());
+                    AppendMenuW(del_menu, MF_STRING, MENU_PRESET_DELETE_BASE + i, label.as_ptr());
+                }
+                let ow_txt = to_wide("Overwrite preset");
+                let del_txt = to_wide("Delete preset");
+                AppendMenuW(menu, MF_POPUP, ow_menu as usize, ow_txt.as_ptr());
+                AppendMenuW(menu, MF_POPUP, del_menu as usize, del_txt.as_ptr());
+            }
+            if has_prev {
+                AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+                let undo_txt = to_wide("Undo last category change");
+                AppendMenuW(menu, MF_STRING, MENU_PRESET_UNDO, undo_txt.as_ptr());
+            }
+            let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, ptr::null()) as usize;
+            DestroyMenu(menu);
+
+            if picked == MENU_PRESET_SAVE {
+                if let Some(name) = prompt_preset_name(hwnd, font, scale, &default_name) {
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        let s = &mut *state;
+                        match upsert_category_preset(&mut s.category_presets, &name, &s.enabled_cats) {
+                            Ok(updated) => {
+                                let count = s.enabled_cats.len();
+                                let verb = if updated { "Updated" } else { "Saved" };
+                                s.loading_msg = format!("{verb} preset \"{name}\" ({count} categories)");
+                                s.save_progress();
+                                s.invalidate();
+                            }
+                            Err(msg) => {
+                                s.loading_msg = msg.into();
+                                s.invalidate();
+                            }
+                        }
+                    }
+                }
+            } else if picked == MENU_PRESET_UNDO {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    if let Some(prev) = state.prev_enabled_cats.take() {
+                        let cur = std::mem::replace(&mut state.enabled_cats, prev);
+                        state.prev_enabled_cats = Some(cur);
+                        state.enabled_cats_unset = false;
+                        state.loading_msg = format!(
+                            "Restored previous selection ({} categories)",
+                            state.enabled_cats.len()
+                        );
+                        state.save_progress();
+                        state.invalidate();
+                    }
+                }
+            } else if picked >= MENU_PRESET_LOAD_BASE && picked < MENU_PRESET_LOAD_BASE + presets.len() {
+                let idx = picked - MENU_PRESET_LOAD_BASE;
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    if let Some(preset) = state.category_presets.get(idx).cloned() {
+                        state.prev_enabled_cats = Some(state.enabled_cats.clone());
+                        let raw: HashSet<String> = preset.categories.into_iter().collect();
+                        state.enabled_cats = if state.data.categories.is_empty() {
+                            raw
+                        } else {
+                            migrate_enabled_categories(&raw, &state.data.categories, false)
+                        };
+                        state.enabled_cats_unset = false;
+                        state.loading_msg = format!(
+                            "Loaded preset \"{}\" ({} categories)",
+                            preset.name,
+                            state.enabled_cats.len()
+                        );
+                        state.save_progress();
+                        state.invalidate();
+                    }
+                }
+            } else if picked >= MENU_PRESET_OVERWRITE_BASE && picked < MENU_PRESET_OVERWRITE_BASE + presets.len() {
+                let idx = picked - MENU_PRESET_OVERWRITE_BASE;
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    let s = &mut *state;
+                    if let Some(name) = s.category_presets.get(idx).map(|p| p.name.clone()) {
+                        let _ = upsert_category_preset(&mut s.category_presets, &name, &s.enabled_cats);
+                        s.loading_msg = format!(
+                            "Updated preset \"{name}\" ({} categories)",
+                            s.enabled_cats.len()
+                        );
+                        s.save_progress();
+                        s.invalidate();
+                    }
+                }
+            } else if picked >= MENU_PRESET_DELETE_BASE && picked < MENU_PRESET_DELETE_BASE + presets.len() {
+                let idx = picked - MENU_PRESET_DELETE_BASE;
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    if idx < state.category_presets.len() {
+                        let removed = state.category_presets.remove(idx);
+                        state.loading_msg = format!("Deleted preset \"{}\"", removed.name);
+                        state.save_progress();
+                        state.invalidate();
                     }
                 }
             }
@@ -2974,12 +3313,13 @@ fn main() {
         collected: progress.collected,
         enabled_cats_unset: progress.enabled_categories.is_none(),
         enabled_cats: progress.enabled_categories.unwrap_or_default(),
+        prev_enabled_cats: None,
+        category_presets: progress.category_presets,
         hide_collected: progress.hide_collected,
         night_mode: progress.night_mode,
         sidebar_open: true,
         cam,
         canvas: PixelCanvas::new(),
-        backbuf: BackBuffer::new(),
         win_w: rc.right - rc.left,
         win_h: rc.bottom - rc.top,
         cat_found_counts: Vec::new(),

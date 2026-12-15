@@ -106,6 +106,59 @@ pub struct MapData {
 /// Hard cap on user-dropped pins so Shift+Right-Click spam cannot bloat progress.json.
 pub const MAX_CUSTOM_PINS: usize = 64;
 
+/// Cap on saved category presets so the menu stays compact and progress.json stays small.
+pub const MAX_CATEGORY_PRESETS: usize = 20;
+
+/// A named snapshot of selected sidebar categories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryPreset {
+    pub name: String,
+    #[serde(default)]
+    pub categories: Vec<String>,
+}
+
+/// Insert or overwrite a named category preset (matched case-insensitively).
+/// Returns `Ok(true)` if an existing preset was overwritten, `Ok(false)` if created.
+pub fn upsert_category_preset(
+    presets: &mut Vec<CategoryPreset>,
+    name: &str,
+    enabled: &HashSet<String>,
+) -> Result<bool, &'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Preset name cannot be empty");
+    }
+    let mut categories: Vec<String> = enabled.iter().cloned().collect();
+    categories.sort_unstable();
+    if let Some(existing) = presets
+        .iter_mut()
+        .find(|p| p.name.eq_ignore_ascii_case(trimmed))
+    {
+        existing.name = trimmed.to_string();
+        existing.categories = categories;
+        return Ok(true);
+    }
+    if presets.len() >= MAX_CATEGORY_PRESETS {
+        return Err("Preset limit reached (delete one first)");
+    }
+    presets.push(CategoryPreset {
+        name: trimmed.to_string(),
+        categories,
+    });
+    Ok(false)
+}
+
+/// Suggest the lowest unused `"Preset N"` name.
+pub fn next_default_preset_name(presets: &[CategoryPreset]) -> String {
+    for n in 1..=(MAX_CATEGORY_PRESETS + 1) {
+        let cand = format!("Preset {n}");
+        if !presets.iter().any(|p| p.name.eq_ignore_ascii_case(&cand)) {
+            return cand;
+        }
+    }
+    format!("Preset {}", presets.len() + 1)
+}
+
 /// A user-dropped pin (Shift+Right-Click). Pins in order also form the route
 /// polyline whose total length is shown on the map.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -150,6 +203,9 @@ pub struct UserProgress {
     /// `vehicle` (which is both a legacy parent and a current category) every launch.
     #[serde(default)]
     pub categories_migrated: bool,
+    /// Named category-selection presets saved by the user; missing in older files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub category_presets: Vec<CategoryPreset>,
 }
 
 fn default_text_scale() -> f32 {
@@ -173,6 +229,7 @@ impl Default for UserProgress {
             text_scale: 1.0,
             waypoint: None,
             categories_migrated: false,
+            category_presets: Vec::new(),
         }
     }
 }
@@ -680,19 +737,55 @@ fn clean_card_pins(data: &mut MapData) {
     data.qa.cards_moved = moved;
 }
 
-fn rpf_group_objects(val: &serde_json::Value) -> Option<Vec<&serde_json::Value>> {
-    let objs: Vec<&serde_json::Value> = match val {
-        serde_json::Value::Array(a) => a.iter().collect(),
-        serde_json::Value::Object(_) => vec![val],
-        _ => return None,
+#[derive(Deserialize)]
+struct RawRpfMarker {
+    #[serde(default)]
+    key: String,
+    x: Option<f64>,
+    y: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct RawRpfGroup {
+    #[serde(default)]
+    key: String,
+    markers: Vec<RawRpfMarker>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawRpfDoc {
+    Many(Vec<RawRpfGroup>),
+    One(RawRpfGroup),
+}
+
+type RpfGroups = Vec<(String, Vec<NativePoint>)>;
+
+fn parse_rpf_doc(bytes: &[u8]) -> Option<RpfGroups> {
+    let groups = match serde_json::from_slice::<RawRpfDoc>(bytes).ok()? {
+        RawRpfDoc::Many(v) => v,
+        RawRpfDoc::One(g) => vec![g],
     };
-    if objs
-        .iter()
-        .any(|o| !o.is_object() || !o.get("markers").is_some_and(|m| m.is_array()))
-    {
-        return None;
-    }
-    Some(objs)
+    Some(
+        groups
+            .into_iter()
+            .map(|g| {
+                let pts = g
+                    .markers
+                    .into_iter()
+                    .filter_map(|m| {
+                        let (x, y) = (m.x?, m.y?);
+                        (x.is_finite() && y.is_finite()).then_some(NativePoint {
+                            x,
+                            y,
+                            key: m.key,
+                        })
+                    })
+                    .collect();
+                (g.key, pts)
+            })
+            .collect(),
+    )
 }
 
 fn fetch_or_cache_rpf(
@@ -700,34 +793,30 @@ fn fetch_or_cache_rpf(
     cache_dir: &Path,
     filename: &str,
     force_refresh: bool,
-) -> Option<serde_json::Value> {
+) -> Option<RpfGroups> {
     let local_path = cache_dir.join("data").join("gtavi").join(filename);
-    let read_disk = || -> Option<serde_json::Value> {
+    let read_disk = || -> Option<RpfGroups> {
         let bytes = fs::read(&local_path).ok()?;
         if !bytes.is_empty() {
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                if rpf_group_objects(&val).is_some() {
-                    return Some(val);
-                }
+            if let Some(groups) = parse_rpf_doc(&bytes) {
+                return Some(groups);
             }
         }
         let _ = fs::remove_file(&local_path);
         None
     };
     if !force_refresh {
-        if let Some(val) = read_disk() {
-            return Some(val);
+        if let Some(groups) = read_disk() {
+            return Some(groups);
         }
     }
     // gtavimap.com stopped serving these files; the JeanRopke GitHub Pages
     // mirror serves the identical dataset under /GTAVIMap/.
     let url_path = format!("/GTAVIMap/data/gtavi/{filename}");
     if let Ok(bytes) = client.get_https(RPF_HOST, &url_path) {
-        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            if rpf_group_objects(&val).is_some() {
-                write_cache_atomic(&local_path, &bytes);
-                return Some(val);
-            }
+        if let Some(groups) = parse_rpf_doc(&bytes) {
+            write_cache_atomic(&local_path, &bytes);
+            return Some(groups);
         }
     }
     // Offline or server hiccup during Refresh: fall back to a valid cached copy instead of dropping it.
@@ -741,34 +830,14 @@ struct NativePoint {
     key: String,
 }
 
-fn parse_rpf_points_val(val: &serde_json::Value, groups: &[&str]) -> Option<Vec<NativePoint>> {
-    let objs = rpf_group_objects(val)?;
-    if !groups.is_empty() && !groups.iter().all(|g| {
-        objs.iter()
-            .any(|o| o.get("key").and_then(|k| k.as_str()) == Some(*g))
-    }) {
+fn select_rpf_points(doc: &RpfGroups, groups: &[&str]) -> Option<Vec<NativePoint>> {
+    if !groups.is_empty() && !groups.iter().all(|g| doc.iter().any(|(k, _)| k == g)) {
         return None;
     }
     let mut pts = Vec::new();
-    for obj in objs {
-        if !groups.is_empty()
-            && obj.get("key").and_then(|k| k.as_str()).is_none_or(|k| !groups.contains(&k))
-        {
-            continue;
-        }
-        for m in obj.get("markers")?.as_array()? {
-            if let (Some(x), Some(y)) = (
-                m.get("x").and_then(|v| v.as_f64()),
-                m.get("y").and_then(|v| v.as_f64()),
-            ) {
-                if x.is_finite() && y.is_finite() {
-                    pts.push(NativePoint {
-                        x,
-                        y,
-                        key: m.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                    });
-                }
-            }
+    for (k, gpts) in doc {
+        if groups.is_empty() || groups.contains(&k.as_str()) {
+            pts.extend_from_slice(gpts);
         }
     }
     Some(pts)
@@ -776,8 +845,8 @@ fn parse_rpf_points_val(val: &serde_json::Value, groups: &[&str]) -> Option<Vec<
 
 #[cfg(test)]
 fn parse_rpf_points(bytes: &[u8], groups: &[&str]) -> Option<Vec<NativePoint>> {
-    let val = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
-    parse_rpf_points_val(&val, groups)
+    let doc = parse_rpf_doc(bytes)?;
+    select_rpf_points(&doc, groups)
 }
 
 fn apply_snap(markers: &mut [Marker], mi: usize, pt: &NativePoint) -> bool {
@@ -1157,7 +1226,15 @@ fn snap_to_rpf_coords(
     data: &mut MapData,
     force_refresh: bool,
 ) {
-    let mut file_cache: HashMap<&str, Option<serde_json::Value>> = HashMap::new();
+    // Only keep parsed points for files referenced by more than one category;
+    // single-use files (e.g. 1.5 MB native-vehicle-spawns.json) drop immediately.
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    for &(_, files, _) in RPF_SNAP_SOURCES {
+        for &(f, _) in files {
+            *uses.entry(f).or_insert(0) += 1;
+        }
+    }
+    let mut file_cache: HashMap<&str, Option<RpfGroups>> = HashMap::new();
     let mut failed: Vec<&str> = Vec::new();
     let mut zero_match: Vec<&str> = Vec::new();
     for &(kind, files, max_dist) in RPF_SNAP_SOURCES {
@@ -1167,10 +1244,18 @@ fn snap_to_rpf_coords(
         let failed_before = failed.len();
         let mut rpf_pts = Vec::new();
         for &(f, groups) in files {
-            let val = file_cache
-                .entry(f)
-                .or_insert_with(|| fetch_or_cache_rpf(client, cache_dir, f, force_refresh));
-            match val.as_ref().map(|v| parse_rpf_points_val(v, groups)) {
+            let shared = uses.get(f).copied().unwrap_or(0) > 1;
+            let loaded_once;
+            let doc_opt = if shared {
+                file_cache
+                    .entry(f)
+                    .or_insert_with(|| fetch_or_cache_rpf(client, cache_dir, f, force_refresh))
+                    .as_ref()
+            } else {
+                loaded_once = fetch_or_cache_rpf(client, cache_dir, f, force_refresh);
+                loaded_once.as_ref()
+            };
+            match doc_opt.map(|doc| select_rpf_points(doc, groups)) {
                 Some(Some(pts)) => rpf_pts.extend_from_slice(&pts),
                 Some(None) => {
                     failed.push(f);
@@ -2189,5 +2274,37 @@ mod tests {
         assert!(warn.is_some());
         assert!(dir.exists(), "unreadable path must not be renamed away");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn category_presets_upsert_overwrite_default_name_and_roundtrip() {
+        let mut presets = Vec::new();
+        assert_eq!(next_default_preset_name(&presets), "Preset 1");
+        let set_a = HashSet::from(["card".into(), "watch".into()]);
+        assert_eq!(upsert_category_preset(&mut presets, "  Cards  ", &set_a), Ok(false));
+        assert_eq!(presets[0].name, "Cards");
+        assert_eq!(presets[0].categories, vec!["card".to_string(), "watch".to_string()]);
+
+        // Case-insensitive overwrite keeps single slot.
+        let set_b = HashSet::from(["flamingo".into()]);
+        assert_eq!(upsert_category_preset(&mut presets, "cards", &set_b), Ok(true));
+        assert_eq!(presets.len(), 1);
+        assert_eq!(presets[0].categories, vec!["flamingo".to_string()]);
+        assert!(upsert_category_preset(&mut presets, "   ", &set_b).is_err());
+
+        assert_eq!(upsert_category_preset(&mut presets, "Preset 1", &set_a), Ok(false));
+        assert_eq!(next_default_preset_name(&presets), "Preset 2");
+
+        // Old progress.json without category_presets still deserializes cleanly.
+        let old: UserProgress =
+            serde_json::from_str(r#"{"collected":[],"enabled_categories":null}"#).unwrap();
+        assert!(old.category_presets.is_empty());
+
+        // Round-trip preserves presets.
+        let mut p = UserProgress::default();
+        p.category_presets = presets.clone();
+        let json = serde_json::to_string(&p).unwrap();
+        let back: UserProgress = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.category_presets, presets);
     }
 }
