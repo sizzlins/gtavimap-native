@@ -847,8 +847,14 @@ impl AppState {
                 if self.enabled_cats.is_empty() {
                     self.enable_collectibles_only();
                 }
+                let qa = self.data.qa;
                 self.loading_msg = format!(
-                    "Loaded {total_markers} markers ({total_cats} categories) · Data: Open GTA 6 Map (CC BY 4.0){warn_suffix}{save_warn}"
+                    "Loaded {total_markers} pins ({total_cats} categories) · snap {}/{} · {} dropped, {} merged, {} moved · Data: Open GTA 6 Map (CC BY 4.0){warn_suffix}{save_warn}",
+                    qa.snap_matched,
+                    qa.snap_eligible,
+                    qa.cards_dropped,
+                    qa.cards_merged,
+                    qa.cards_moved
                 );
                 self.rebuild_list_rows();
                 self.start_save_bridge_init();

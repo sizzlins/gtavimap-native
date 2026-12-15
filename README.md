@@ -91,29 +91,29 @@ Opt out: set `GTAVIMAP_NO_UPDATE=1`.
 
 ## What it tracks
 
-Pin counts come from the current Open GTA 6 Map dataset as the app builds it: 64 categories and 8,788 pins. The Refresh button re-fetches every dataset (Open GTA 6 Map, native coordinates, card and weapon data, hash database), so counts can change after a refresh. In the sidebar, `found/total` next to a category is your own progress. A green `$` means the category pays cash, and `!` means a chapter or tool lock applies.
+Pin counts below come from the 2026-12-15 Open GTA 6 Map snapshot as the app builds it: 64 categories and 9,296 pins. The Refresh button re-fetches every dataset (Open GTA 6 Map, native coordinates, card and weapon data, hash database), so counts can change after a refresh; the status bar shows the loaded totals and native-snap counts. In the sidebar, `found/total` next to a category is your own progress. A green `$` means the category pays cash, and `!` means a chapter or tool lock applies.
 
 Collectibles auto-sync from your ASAV save and from live game RAM while you play. Gang operations, robberies, stunt jumps, knife flights and under-the-bridge flights also sync from save stats. You track everything else by clicking a pin to mark it found (or unfound). Found state saves to `progress.json`.
 
 <details>
-<summary>Collectibles (4,228 pins)</summary>
+<summary>Collectibles (4,477 pins)</summary>
 
 | Category | Pins | Notes |
 | --- | ---: | --- |
 | 1010 murals | 5 | Photo and street art progress and unlocks |
-| Ahol Street Art | 113 | Photo and street art progress and unlocks |
+| Ahol Street Art | 112 | Photo and street art progress and unlocks |
 | Book swaps | 8 | Exploration and 100% progress |
-| Clothing pickups | 68 | Wearable gear and clothing pickups |
+| Clothing pickups | 87 | Wearable gear and clothing pickups |
 | Cocaine flamingos | 125 | $ Destroy a white-beaked flamingo for sellable cocaine. 50 found unlocks a cheat |
-| Collectible cards | 547 | $ Sell cards and sets for milestone rewards and a trophy |
+| Collectible cards | 546 | $ Sell cards and sets for milestone rewards and a trophy |
 | Doubloons | 80 | $ Sell relics to Capt. Kenton. Needs scuba or a metal detector after the Key Lento mission |
-| Hidden packages | 297 | $ Cash, weed, coke and cash stashes |
+| Hidden packages | 344 | $ Cash, weed, coke and cash stashes |
 | Luxury watches | 43 | Wearable watch styles, plus time cheats at 10 and 20 found. Some sit in safes or hideouts |
-| Magazines, books and comics | 187 | Readable or WAiNK scans. Unlocks styles and tattoos |
+| Magazines, books and comics | 189 | Readable or WAiNK scans. Unlocks styles and tattoos |
 | Messages in a bottle | 6 | Exploration and 100% progress |
 | Meteorites | 327 | $ Sell fragments to Kenton, pawn shops or Lifeinvader |
-| SCOOP containers | 370 | $ Cash, drugs, weapons and loot. Locked in chapter 1, needs the Cut-Off Tool in chapter 3 |
-| Standout vehicles | 716 | Unique and standout vehicles. Locked luxury cars may need the Slim Jim or Key Cloner |
+| SCOOP containers | 385 | $ Cash, drugs, weapons and loot. Locked in chapter 1, needs the Cut-Off Tool in chapter 3 |
+| Standout vehicles | 811 | Unique and standout vehicles. Locked luxury cars may need the Slim Jim or Key Cloner |
 | Treasures | 60 | $ Sell relics to Capt. Kenton. Needs scuba or a metal detector |
 | Underwater discoveries | 33 | $ Sell relics to Capt. Kenton. Needs scuba or a metal detector |
 | Unique playlists | 7 | Unlocks music playlists |
@@ -121,12 +121,12 @@ Collectibles auto-sync from your ASAV save and from live game RAM while you play
 | Vehicle requests | 28 | Vehicles wanted by Moses, Randy and Wyman. Locked luxury cars may need the Slim Jim or Key Cloner |
 | Vehicle spawns | 10 | Parked vehicle spawns, including aircraft. Locked luxury cars may need the Slim Jim or Key Cloner |
 | WAiNK scans | 127 | WAiNK phone scan progress and outfit unlocks |
-| Yellow loot boxes | 952 | $ Cards and random loot from yellow boxes and kickable mailboxes |
+| Yellow loot boxes | 1,025 | $ Cards and random loot from yellow boxes and kickable mailboxes |
 
 </details>
 
 <details>
-<summary>Crime (922 pins)</summary>
+<summary>Crime (946 pins)</summary>
 
 | Category | Pins | Notes |
 | --- | ---: | --- |
@@ -136,28 +136,28 @@ Collectibles auto-sync from your ASAV save and from live game RAM while you play
 | Gang operations | 41 | $ Illegal operations. Cleared operations sync from your save |
 | Kitty Litter labs | 20 | $ About $2,000 to $2,500 per lab destroyed. Unlocks in chapter 3 |
 | Payday loans | 7 | $ Robbery payout |
-| Safes | 326 | $ Safe payouts. Codes are in each pin description |
+| Safes | 334 | $ Safe payouts. Codes are in each pin description |
 | Smash 'n' Grabs | 35 | $ Robbery payout |
 | Stores to stick up | 87 | $ Robbery payout |
 | Towable ATMs | 121 | $ Robbery payout |
-| Weapon pickups | 227 | Free weapon pickups |
+| Weapon pickups | 243 | Free weapon pickups |
 
 </details>
 
 <details>
-<summary>Activities (1,688 pins)</summary>
+<summary>Activities (1,865 pins)</summary>
 
 | Category | Pins | Notes |
 | --- | ---: | --- |
-| BASE jumps and parachuting | 60 | Activity and 100% progress |
+| BASE jumps and parachuting | 64 | Activity and 100% progress |
 | Basketball hoops | 100 | Activity and 100% progress |
 | Drone time trials | 42 | Activity and 100% progress |
-| Fishing spots | 38 | Activity and 100% progress |
-| Hunting | 60 | Activity and 100% progress |
+| Fishing spots | 39 | Activity and 100% progress |
+| Hunting | 87 | Activity and 100% progress |
 | Knife flights | 40 | Activity and 100% progress. Syncs from save stats |
 | Meditation spots | 11 | Focus spots and 100% progress. Some unlock by chapter |
 | Races | 56 | Activity and 100% progress |
-| Random events | 883 | Random events around the map |
+| Random events | 1,028 | Random events around the map |
 | Shooting ranges | 15 | Activity and 100% progress |
 | Stunts and stunt jumps | 130 | Activity and 100% progress. Syncs from save stats |
 | Under the bridge | 202 | Fly under bridges. Syncs from save stats |
@@ -166,33 +166,33 @@ Collectibles auto-sync from your ASAV save and from live game RAM while you play
 </details>
 
 <details>
-<summary>Places (1,650 pins)</summary>
+<summary>Places (1,665 pins)</summary>
 
 These pins stay visible with Hide Found on.
 
 | Category | Pins | Notes |
 | --- | ---: | --- |
-| Buildings and landmarks | 79 | Landmarks and named places |
+| Buildings and landmarks | 81 | Landmarks and named places |
 | Food, bars and clubs | 464 | Restaurants, bars, cafes and clubs |
-| Leisure and sport | 14 | Cinemas, golf and gyms |
-| Police, hospitals and government | 47 | Police stations, hospitals, fire stations and government buildings |
+| Leisure and sport | 17 | Cinemas, golf and gyms |
+| Police, hospitals and government | 51 | Police stations, hospitals, fire stations and government buildings |
 | Safehouses | 27 | Safehouses and garages |
-| Shops and services | 558 | Ammu-Nation, ATMs, gas stations, mod shops, clothes, EV chargers, car washes and more |
-| Transport | 461 | Airports, bus stops, ferries, helipads, marinas, parking garages and stations |
+| Shops and services | 559 | Ammu-Nation, ATMs, gas stations, mod shops, clothes, EV chargers, car washes and more |
+| Transport | 466 | Airports, bus stops, ferries, helipads, marinas, parking garages and stations |
 
 </details>
 
 <details>
-<summary>Other (300 pins)</summary>
+<summary>Other (343 pins)</summary>
 
 | Category | Pins | Notes |
 | --- | ---: | --- |
 | Armor Spawn | 2 | Body armor spawns |
-| Car Dealership | 5 | Vehicle dealerships |
-| Car Meet | 6 | Car meet spots |
+| Car Dealership | 7 | Vehicle dealerships |
+| Car Meet | 7 | Car meet spots |
 | Clothing Souvenir | 2 | Souvenir clothing shops |
 | Clothing Sportswear | 1 | Sportswear shop |
-| Secrets and easter eggs | 238 | Easter eggs and secrets |
+| Secrets and easter eggs | 278 | Easter eggs and secrets |
 | Shipwreck | 7 | Shipwrecks, mostly around the Keys |
 | Side Mission | 6 | Side missions and flyer leads |
 | Vice City Portal | 14 | Portal and substation locations |

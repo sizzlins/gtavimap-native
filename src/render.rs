@@ -703,6 +703,7 @@ mod tests {
             }],
             warning: None,
             key_aliases: std::collections::HashMap::new(),
+            qa: Default::default(),
         }
     }
 

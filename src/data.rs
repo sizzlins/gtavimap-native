@@ -46,7 +46,6 @@ const RPF_SNAP_SOURCES: &[(&str, &[(&str, &[&str])], f64)] = &[
     ("fishing", &[("native-fishing-hotspots.json", &["native_fishing_hotspots"])], RPF_SNAP_MAX_M),
     ("basejump", &[("native-base-jumps.json", &["native_base_jumps"])], RPF_SNAP_MAX_M),
     ("gang", &[("native-operation-regions.json", &[])], RPF_SNAP_MAX_M),
-    ("gang-compound", &[("native-criminal-compounds.json", &[])], RPF_SNAP_MAX_M),
 ];
 
 #[derive(Debug, Clone)]
@@ -79,15 +78,27 @@ pub struct Category {
     pub marker_indices: Vec<usize>,
 }
 
+/// Cleanup and native-snap totals surfaced in the status line so silent data
+/// loss or unmatched mappings do not go unnoticed after a refresh.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LoadQa {
+    pub cards_dropped: usize,
+    pub cards_merged: usize,
+    pub cards_moved: usize,
+    pub snap_eligible: usize,
+    pub snap_matched: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct MapData {
     pub categories: Vec<Category>,
     pub markers: Vec<Marker>,
     /// Non-fatal load problems worth showing (for example native-coordinate
-    /// snapping unavailable), instead of silently degrading.
+    /// snapping unavailable or a mapped category matching zero pins).
     pub warning: Option<String>,
     /// Dropped card marker key -> surviving marker key (merged duplicates / re-homed RNG pins).
     pub key_aliases: HashMap<String, String>,
+    pub qa: LoadQa,
 }
 
 /// Hard cap on user-dropped pins so Shift+Right-Click spam cannot bloat progress.json.
@@ -490,6 +501,8 @@ fn clean_card_pins(data: &mut MapData) {
     let mut moved_to_loot: Vec<usize> = Vec::new();
     let mut fixed_cards: Vec<usize> = Vec::new();
     let mut aliases: HashMap<String, String> = HashMap::new();
+    let mut rng_dropped = 0usize;
+    let mut merged = 0usize;
 
     for &mi in &data.categories[card_cat].marker_indices {
         let m = &data.markers[mi];
@@ -506,8 +519,10 @@ fn clean_card_pins(data: &mut MapData) {
             if let Some((_, key)) = nearest_loot {
                 aliases.insert(m.key.clone(), key.clone());
                 drop_indices.insert(mi);
+                rng_dropped += 1;
             } else if loot_cat.is_none() {
                 drop_indices.insert(mi);
+                rng_dropped += 1;
             } else {
                 moved_to_loot.push(mi);
             }
@@ -516,6 +531,7 @@ fn clean_card_pins(data: &mut MapData) {
         }
     }
 
+    let moved = moved_to_loot.len();
     if let Some(lc) = loot_cat {
         for mi in moved_to_loot {
             data.markers[mi].cat_idx = lc;
@@ -559,6 +575,7 @@ fn clean_card_pins(data: &mut MapData) {
                 data.markers[keep].key.clone(),
             );
             drop_indices.insert(drop);
+            merged += 1;
         } else {
             kept_cards.push(mi);
         }
@@ -603,6 +620,9 @@ fn clean_card_pins(data: &mut MapData) {
         resolved.insert(from.clone(), target);
     }
     data.key_aliases = resolved;
+    data.qa.cards_dropped = rng_dropped;
+    data.qa.cards_merged = merged;
+    data.qa.cards_moved = moved;
 }
 
 fn rpf_group_objects(val: &serde_json::Value) -> Option<Vec<&serde_json::Value>> {
@@ -726,6 +746,27 @@ fn snap_category_1to1(
     snapped
 }
 
+fn snap_warnings(failed: &[&str], zero_match: &[&str]) -> Option<String> {
+    let mut parts = Vec::new();
+    if !failed.is_empty() {
+        let mut names = failed.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        parts.push(format!(
+            "native coordinates unavailable for {} files, community positions shown",
+            names.join(", ")
+        ));
+    }
+    if !zero_match.is_empty() {
+        parts.push(format!("native snap matched 0 pins for {}", zero_match.join(", ")));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
 fn snap_to_rpf_coords(
     client: &HttpClient,
     cache_dir: &Path,
@@ -734,10 +775,12 @@ fn snap_to_rpf_coords(
 ) {
     let mut file_cache: HashMap<&str, Option<Vec<u8>>> = HashMap::new();
     let mut failed: Vec<&str> = Vec::new();
+    let mut zero_match: Vec<&str> = Vec::new();
     for &(kind, files, max_dist) in RPF_SNAP_SOURCES {
         let Some(cat_idx) = data.categories.iter().position(|c| c.key == kind) else {
             continue;
         };
+        let failed_before = failed.len();
         let mut rpf_pts = Vec::new();
         for &(f, groups) in files {
             let bytes = file_cache
@@ -753,16 +796,20 @@ fn snap_to_rpf_coords(
             }
         }
         let indices = data.categories[cat_idx].marker_indices.clone();
-        snap_category_1to1(&mut data.markers, &indices, &rpf_pts, max_dist, kind == "card");
+        let eligible = indices
+            .iter()
+            .filter(|&&mi| kind != "card" || !data.markers[mi].rng_warning)
+            .count();
+        let snapped =
+            snap_category_1to1(&mut data.markers, &indices, &rpf_pts, max_dist, kind == "card");
+        data.qa.snap_eligible += eligible;
+        data.qa.snap_matched += snapped;
+        if eligible > 0 && snapped == 0 && failed.len() == failed_before {
+            zero_match.push(kind);
+        }
     }
-    if !failed.is_empty() {
-        let mut names: Vec<&str> = failed.clone();
-        names.sort_unstable();
-        names.dedup();
-        data.warning = Some(format!(
-            "native coordinates unavailable for {} files, community positions shown",
-            names.join(", ")
-        ));
+    if let Some(warning) = snap_warnings(&failed, &zero_match) {
+        data.warning = Some(warning);
     }
 }
 
@@ -1413,6 +1460,22 @@ mod tests {
         for kind in ["hoop", "towatm", "payday", "basejump"] {
             let _ = source(kind);
         }
+        assert!(!RPF_SNAP_SOURCES.iter().any(|(k, _, _)| *k == "gang-compound"));
+    }
+
+    #[test]
+    fn snap_warnings_report_failed_files_and_zero_match_kinds() {
+        assert_eq!(snap_warnings(&[], &[]), None);
+        assert_eq!(
+            snap_warnings(&["b.json", "a.json", "b.json"], &["gang-compound"]),
+            Some(
+                "native coordinates unavailable for a.json, b.json files, community positions shown; native snap matched 0 pins for gang-compound".into()
+            )
+        );
+        assert_eq!(
+            snap_warnings(&[], &["kind-a"]),
+            Some("native snap matched 0 pins for kind-a".into())
+        );
     }
 
     #[test]
@@ -1436,6 +1499,7 @@ mod tests {
             }],
             warning: None,
             key_aliases: HashMap::new(),
+            qa: Default::default(),
         };
         apply_verified_pin_overrides(&mut data);
         let m = &data.markers[0];
@@ -1527,6 +1591,10 @@ mod tests {
 
         let mut data = build_map_data(&kinds, &locs);
         clean_card_pins(&mut data);
+        assert_eq!(
+            (data.qa.cards_dropped, data.qa.cards_moved, data.qa.cards_merged),
+            (1, 1, 1)
+        );
 
         let cards = data.categories.iter().find(|c| c.key == "card").unwrap();
         let loots = data.categories.iter().find(|c| c.key == "loot").unwrap();
@@ -1579,6 +1647,10 @@ mod tests {
         ];
         let mut data = build_map_data(&kinds, &locs);
         clean_card_pins(&mut data);
+        assert_eq!(
+            (data.qa.cards_dropped, data.qa.cards_moved, data.qa.cards_merged),
+            (0, 0, 1)
+        );
         let keys: HashSet<&str> = data
             .categories
             .iter()
