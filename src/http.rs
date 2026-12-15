@@ -1,6 +1,7 @@
 //! Minimal HTTPS GET client built directly on Windows WinHTTP (zero external TLS/HTTP crates).
 
 use std::ptr;
+use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::*;
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -72,13 +73,25 @@ impl HttpClient {
             return Err(format!("WinHttpOpenRequest failed for {path}"));
         }
         let _req_guard = HandleGuard(req);
+        unsafe {
+            // Never auto-send Windows NTLM/Negotiate credentials if an endpoint redirects to intranet.
+            let policy = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
+            WinHttpSetOption(
+                req,
+                WINHTTP_OPTION_AUTOLOGON_POLICY,
+                (&policy as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
 
         let sent = unsafe { WinHttpSendRequest(req, ptr::null(), 0, ptr::null(), 0, 0, 0) };
         if sent == 0 {
-            return Err(format!("WinHttpSendRequest failed for {host}{path}"));
+            let err = unsafe { GetLastError() };
+            return Err(format!("WinHttpSendRequest failed ({err}) for {host}{path}"));
         }
         if unsafe { WinHttpReceiveResponse(req, ptr::null_mut()) } == 0 {
-            return Err(format!("WinHttpReceiveResponse failed for {host}{path}"));
+            let err = unsafe { GetLastError() };
+            return Err(format!("WinHttpReceiveResponse failed ({err}) for {host}{path}"));
         }
 
         let mut status_code: u32 = 0;
@@ -97,11 +110,38 @@ impl HttpClient {
             return Err(format!("HTTP {status_code} for https://{host}{path}"));
         }
 
+        let expected_len: Option<u64> = {
+            let mut cl_buf = [0u16; 32];
+            let mut cl_bytes = (cl_buf.len() * 2) as u32;
+            let ok = unsafe {
+                WinHttpQueryHeaders(
+                    req,
+                    WINHTTP_QUERY_CONTENT_LENGTH,
+                    ptr::null(),
+                    cl_buf.as_mut_ptr().cast(),
+                    &mut cl_bytes,
+                    ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                let n = (cl_bytes as usize) / 2;
+                String::from_utf16_lossy(&cl_buf[..n]).trim().parse::<u64>().ok()
+            } else {
+                None
+            }
+        };
+        if let Some(cl) = expected_len {
+            if cl > 64 * 1024 * 1024 {
+                return Err("response too large".into());
+            }
+        }
+
         let mut out = Vec::new();
         loop {
             let mut avail: u32 = 0;
             if unsafe { WinHttpQueryDataAvailable(req, &mut avail) } == 0 {
-                return Err("WinHttpQueryDataAvailable failed".into());
+                let err = unsafe { GetLastError() };
+                return Err(format!("WinHttpQueryDataAvailable failed ({err})"));
             }
             if avail == 0 {
                 break;
@@ -115,11 +155,17 @@ impl HttpClient {
             if unsafe { WinHttpReadData(req, out[old_len..].as_mut_ptr().cast(), avail, &mut read) }
                 == 0
             {
-                return Err("WinHttpReadData failed".into());
+                let err = unsafe { GetLastError() };
+                return Err(format!("WinHttpReadData failed ({err})"));
             }
             out.truncate(old_len + read as usize);
             if read == 0 {
                 break;
+            }
+        }
+        if let Some(cl) = expected_len {
+            if out.len() as u64 != cl {
+                return Err(format!("truncated response: got {} of {cl} bytes", out.len()));
             }
         }
         Ok(out)
