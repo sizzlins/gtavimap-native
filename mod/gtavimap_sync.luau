@@ -204,7 +204,7 @@ local function write_cam_yaw(dt: number)
     end
     cam_clock = 0
     local ok, _, _, yaw = pcall(vise.native.call, "CAMERA::GET_FINAL_RENDERED_CAM_ROT", "i32->v3", 2)
-    if not ok or type(yaw) ~= "number" or yaw ~= yaw then
+    if not ok or type(yaw) ~= "number" or yaw ~= yaw or math.abs(yaw) == math.huge then
         return
     end
     yaw = math.deg(yaw) -- GTA VI returns radians (verified live), unlike GTA V's degrees
@@ -234,7 +234,7 @@ local function write_waypoint(dt: number)
     local value: string
     if active == true then
         local ok, x, y = pcall(vise.native.call, "MAP::_GET_WAYPOINT_COORDS", "->v3")
-        if not ok or type(x) ~= "number" or type(y) ~= "number" or x ~= x or y ~= y then
+        if not ok or type(x) ~= "number" or type(y) ~= "number" or x ~= x or y ~= y or math.abs(x) == math.huge or math.abs(y) == math.huge then
             return
         end
         value = string.format("%.1f,%.1f", x, y)
@@ -247,30 +247,44 @@ local function write_waypoint(dt: number)
     end
 end
 
+local sweep_ok = true
 vise.on_tick(function(dt)
     if not vise.native.available() then
         return
     end
     local ok, ped = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->h")
-    if not ok or type(ped) ~= "string" then
-        cursor, sweep = 1, {} -- not in play (menu / loading): restart the sweep once back
+    if not ok or type(ped) ~= "string" or ped == "" or ped == "0" then
+        cursor, sweep, sweep_ok = 1, {}, true -- not in play (menu / loading): restart the sweep once back
         return
     end
     write_cam_yaw(dt)
     write_waypoint(dt)
     if cursor == 1 then
+        sweep_ok = true
         refresh_inventories(ped)
     end
     for _ = 1, READS_PER_TICK do
         local w = WATCH[cursor]
-        local done = if w[1] == 0 then owns_kit(ped, w[2]) else read_done(w)
-        if done then
-            sweep[w[4]] = true
+        if w[1] == 0 then
+            if owns_kit(ped, w[2]) then
+                sweep[w[4]] = true
+            end
+        else
+            local done = read_done(w)
+            if done == nil then
+                sweep_ok = false
+            elseif done then
+                sweep[w[4]] = true
+            end
         end
         cursor += 1
         if cursor > #WATCH then
             cursor = 1
-            finish_sweep()
+            if sweep_ok then
+                finish_sweep()
+            else
+                sweep = {}
+            end
             return
         end
     end

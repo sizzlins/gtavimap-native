@@ -124,6 +124,9 @@ where
     let mut best: Option<(usize, f64)> = None;
     for (id, px, py) in points {
         let d = (px - x).hypot(py - y);
+        if !d.is_finite() {
+            continue;
+        }
         if best.map_or(true, |(_, bd)| d < bd) {
             best = Some((id, d));
         }
@@ -151,7 +154,11 @@ where
     for (id, px, py) in points {
         let (dx, dy) = (px - x, py - y);
         let d = dx.hypot(dy);
-        if d > max_range || d < 1e-9 || (dx * fwd_x + dy * fwd_y) / d < min_cos {
+        if !d.is_finite() || d > max_range || d < 1e-9 {
+            continue;
+        }
+        let cos = (dx * fwd_x + dy * fwd_y) / d;
+        if !cos.is_finite() || cos < min_cos {
             continue;
         }
         if best.map_or(true, |(_, bd)| d < bd) {
@@ -176,6 +183,9 @@ pub struct PlayerTrail {
 impl PlayerTrail {
     /// Record a position; returns true when a point was actually added.
     pub fn record(&mut self, u: f64, v: f64) -> bool {
+        if !u.is_finite() || !v.is_finite() {
+            return false;
+        }
         if let Some(&(lu, lv)) = self.points.back() {
             let moved_m = (u - lu).hypot(v - lv) * WORLD_SIZE;
             if moved_m < TRAIL_MIN_MOVE_M {
@@ -337,5 +347,24 @@ mod tests {
         let pts = [(0, 100.0, 100.0), (1, 104.0, 103.0), (2, 130.0, 100.0)];
         assert_eq!(hit_test(pts, 105.0, 104.0, 10.0), Some(1));
         assert_eq!(hit_test(pts, 200.0, 200.0, 10.0), None);
+    }
+
+    #[test]
+    fn nan_inputs_do_not_poison_trail_or_nearest_helpers() {
+        let mut trail = PlayerTrail::default();
+        assert!(!trail.record(f64::NAN, 0.5));
+        assert_eq!(trail.len(), 0);
+        assert!(trail.record(0.5, 0.5));
+        assert!(!trail.record(0.5, f64::INFINITY));
+        assert_eq!(trail.len(), 1);
+
+        assert_eq!(
+            nearest_point([(0, f64::NAN, 0.0), (1, 10.0, 0.0)], 0.0, 0.0),
+            Some(1)
+        );
+        assert_eq!(
+            aimed_point([(0, f64::NAN, 0.0), (1, 0.0, 10.0)], 0.0, 0.0, 0.0, 1.0, 50.0, 30.0),
+            Some(1)
+        );
     }
 }

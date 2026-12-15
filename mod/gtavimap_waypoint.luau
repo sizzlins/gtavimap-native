@@ -8,21 +8,31 @@
 -- Install: copy this file to <runner>/scripts/ (VODKA: vodka\scripts\,
 -- LarpCity: bin\scripts\), next to gtavimap_sync.luau.
 local ENABLED = false
+local REQ_ID = ""
 local CLEAR_WAYPOINT = false
 local WAYPOINT_X = 0.0
 local WAYPOINT_Y = 0.0
 
 if ENABLED then
-    local done = false
+    local done = (REQ_ID ~= "" and vise.storage.get("last_req_id") == REQ_ID)
     local logged_fail = false
+    local attempts = 0
     vise.on_tick(function()
-        if done or not vise.native.available() then
+        if done or attempts >= 30 or not vise.native.available() then
             return
         end
+        local ok_ped, ped = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->h")
+        if not ok_ped or type(ped) ~= "string" or ped == "" or ped == "0" then
+            return
+        end
+        attempts += 1
         if CLEAR_WAYPOINT then
             local ok = pcall(vise.native.call, "MAP::_CLEAR_ACTIVE_WAYPOINTS", "->")
             if ok then
                 done = true
+                if REQ_ID ~= "" then
+                    vise.storage.set("last_req_id", REQ_ID)
+                end
                 vise.log("gtavimap_waypoint: cleared ok=true")
             elseif not logged_fail then
                 logged_fail = true
@@ -30,12 +40,8 @@ if ENABLED then
             end
             return
         end
-        local ok_ped, ped = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->h")
-        if not ok_ped or type(ped) ~= "string" then
-            return
-        end
         local ok_pos, _, _, pz = pcall(vise.native.call, "ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
-        local z = if ok_pos and type(pz) == "number" then pz else 0.0
+        local z = if ok_pos and type(pz) == "number" and pz == pz and math.abs(pz) ~= math.huge then pz else 0.0
         local ok = pcall(
             vise.native.call,
             "HUD::_SET_NEW_WAYPOINT_AT_COORD",
@@ -47,6 +53,9 @@ if ENABLED then
         )
         if ok then
             done = true
+            if REQ_ID ~= "" then
+                vise.storage.set("last_req_id", REQ_ID)
+            end
             vise.log("gtavimap_waypoint: set (" .. tostring(WAYPOINT_X) .. ", " .. tostring(WAYPOINT_Y) .. ") ok=true")
         elseif not logged_fail then
             logged_fail = true
