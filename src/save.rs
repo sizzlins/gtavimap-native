@@ -328,14 +328,18 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {
 /// SHA-256 continued from a state that has already absorbed one 64-byte block.
 fn sha256_resume(initial_state: [u32; 8], message: &[u8]) -> [u8; 32] {
     let mut state = initial_state;
-    let total = 64 + message.len();
-    let mut padded = Vec::with_capacity(message.len() + 72);
-    padded.extend_from_slice(message);
-    padded.push(0x80);
-    let zeros = (56 + 64 - (total + 1) % 64) % 64;
-    padded.resize(padded.len() + zeros, 0);
-    padded.extend_from_slice(&(total as u64).wrapping_mul(8).to_be_bytes());
-    for chunk in padded.chunks_exact(64) {
+    let total = 64u64.wrapping_add(message.len() as u64);
+    let mut chunks = message.chunks_exact(64);
+    for chunk in &mut chunks {
+        sha256_compress(&mut state, chunk);
+    }
+    let rem = chunks.remainder();
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let tail_len = if rem.len() + 1 + 8 <= 64 { 64 } else { 128 };
+    tail[tail_len - 8..tail_len].copy_from_slice(&total.wrapping_mul(8).to_be_bytes());
+    for chunk in tail[..tail_len].chunks_exact(64) {
         sha256_compress(&mut state, chunk);
     }
     let mut out = [0u8; 32];
@@ -494,20 +498,23 @@ fn decode_jsav_value(params: &CryptoParams, raw: &[u8]) -> Result<(Value, f32), 
         }
     }
     let ct = &raw[HDR_LEN..end - trailer];
-    let comp = if flags & FLAG_ENCRYPTED != 0 {
+    let mut decrypted = Vec::new();
+    let comp: &[u8] = if flags & FLAG_ENCRYPTED != 0 {
         if ct.is_empty() || ct.len() % 16 != 0 {
             return Err("encrypted payload length is not a positive multiple of 16".into());
         }
-        let mut plain = ct.to_vec();
+        decrypted.extend_from_slice(ct);
         let mut cipher = ctr::Ctr128BE::<Aes256>::new_from_slices(&params.key, &params.counter)
             .map_err(|e| e.to_string())?;
-        cipher.apply_keystream(&mut plain);
-        pkcs7_unpad(&plain).ok_or("invalid PKCS#7 padding")?.to_vec()
+        cipher.apply_keystream(&mut decrypted);
+        let unpadded_len = pkcs7_unpad(&decrypted).ok_or("invalid PKCS#7 padding")?.len();
+        decrypted.truncate(unpadded_len);
+        &decrypted
     } else {
-        ct.to_vec()
+        ct
     };
 
-    let jsav = lz4_decompress(&comp)?;
+    let jsav = lz4_decompress(comp)?;
     let bs = jsav
         .windows(BODY_MAGIC.len())
         .position(|w| w == BODY_MAGIC)
@@ -560,18 +567,18 @@ fn extract_save_sections(doc: &Value, completion_pct: f32) -> DecodedSaveCollect
     out
 }
 
-/// Normalize a JSAV key for comparison: strip a leading `$` / `0x` and lowercase.
-/// Handles `$0xe4fcc5fa`, `0xE4FCC5FA`, `e4fcc5fa` and plain field names alike.
-fn norm_key(s: &str) -> String {
-    let s = s.trim().strip_prefix('$').unwrap_or(s.trim());
-    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
-    s.to_ascii_lowercase()
+/// Normalize a JSAV key for case-insensitive comparison without allocating:
+/// strip whitespace plus a leading `$` / `0x` / `0X`.
+fn norm_key(s: &str) -> &str {
+    let s = s.trim();
+    let s = s.strip_prefix('$').unwrap_or(s);
+    s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s)
 }
 
 /// Stats are stored column-wise per value type: `baseIds`/`itemIds`/`scopes` index into the
 /// `UniqueBaseIds`/`UniqueItemIds`/`UniqueScopes` hash lists, `DataValues` holds the values.
 fn read_stats(stats: &Value, out: &mut DecodedSaveCollectibles) {
-    let list = |k: &str| stats.get(k).and_then(as_jsav_array).cloned().unwrap_or_default();
+    let list = |k: &str| stats.get(k).and_then(as_jsav_array).map(Vec::as_slice).unwrap_or(&[]);
     let (bases, items, scopes) = (list(STATS_BASES), list(STATS_ITEMS), list(STATS_SCOPES));
     let Some(obj) = stats.as_object() else { return };
     for table in obj.values() {
@@ -581,7 +588,7 @@ fn read_stats(stats: &Value, out: &mut DecodedSaveCollectibles) {
         };
         for r in 0..b.len().min(i.len()).min(sc.len()).min(v.len()) {
             let at = |ids: &[Value], idx: &Value| idx.as_u64().and_then(|n| ids.get(n as usize)).and_then(parse_hash_val);
-            let (Some(base), Some(item), Some(scope)) = (at(&bases, &b[r]), at(&items, &i[r]), at(&scopes, &sc[r])) else {
+            let (Some(base), Some(item), Some(scope)) = (at(bases, &b[r]), at(items, &i[r]), at(scopes, &sc[r])) else {
                 continue;
             };
             let set = match base {
@@ -597,17 +604,16 @@ fn read_stats(stats: &Value, out: &mut DecodedSaveCollectibles) {
     }
 }
 
-fn find_object_key_ci<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
-    let want = norm_key(key);
+fn find_object_key_norm<'a>(v: &'a Value, want: &str) -> Option<&'a Value> {
     match v {
         Value::Object(obj) => {
             for (k, val) in obj {
-                if norm_key(k) == want {
+                if norm_key(k).eq_ignore_ascii_case(want) {
                     return Some(val);
                 }
             }
             for val in obj.values() {
-                if let Some(hit) = find_object_key_ci(val, key) {
+                if let Some(hit) = find_object_key_norm(val, want) {
                     return Some(hit);
                 }
             }
@@ -615,7 +621,7 @@ fn find_object_key_ci<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
         }
         Value::Array(arr) => {
             for item in arr {
-                if let Some(hit) = find_object_key_ci(item, key) {
+                if let Some(hit) = find_object_key_norm(item, want) {
                     return Some(hit);
                 }
             }
@@ -625,12 +631,16 @@ fn find_object_key_ci<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     }
 }
 
+fn find_object_key_ci<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    find_object_key_norm(v, norm_key(key))
+}
+
 /// Direct (non-recursive) field lookup by normalized key names.
 fn get_field<'a>(v: &'a Value, names: &[&str]) -> Option<&'a Value> {
     let Value::Object(obj) = v else { return None };
     for name in names {
         let want = norm_key(name);
-        if let Some((_, val)) = obj.iter().find(|(k, _)| norm_key(k) == want) {
+        if let Some((_, val)) = obj.iter().find(|(k, _)| norm_key(k).eq_ignore_ascii_case(want)) {
             return Some(val);
         }
     }
@@ -673,13 +683,13 @@ fn section_payloads<'a>(blocks: &'a [Value], section: &str) -> Vec<&'a Value> {
     for blk in blocks {
         if let Some(name) = get_field(blk, &["name"]) {
             if let Some(id) = parse_hash_val(name) {
-                if norm_key(&format!("{id:08x}")) == want {
+                if format!("{id:08x}").eq_ignore_ascii_case(want) {
                     out.push(get_field(blk, &["data"]).unwrap_or(blk));
                     continue;
                 }
             }
         }
-        if let Some(v) = find_object_key_ci(blk, section) {
+        if let Some(v) = find_object_key_norm(blk, want) {
             out.push(v);
         }
     }
@@ -775,6 +785,14 @@ fn extract_discovered_vehicles(blocks: &[Value], out_found: &mut HashSet<u32>) {
     }
 }
 
+fn parse_hex_u32(s: &str) -> Option<u32> {
+    let hex = norm_key(s);
+    if hex.is_empty() || hex.len() > 8 {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
 fn parse_hash_val(v: &Value) -> Option<u32> {
     // Typed-value wrapper: {"$data": "0x..."} (also plain arrays are handled by as_jsav_array).
     if let Value::Object(obj) = v {
@@ -791,10 +809,7 @@ fn parse_hash_val(v: &Value) -> Option<u32> {
         return Some(n as u32);
     }
     if let Some(s) = v.as_str() {
-        let hex = s.trim_start_matches("$0x").trim_start_matches("0x");
-        if let Ok(h) = u32::from_str_radix(hex, 16) {
-            return Some(h);
-        }
+        return parse_hex_u32(s);
     }
     None
 }
@@ -1029,9 +1044,10 @@ impl SaveBridge {
         }
 
         // 1b'. LootGoblinTracker unique weapons: owned weapon-kit hash (from the VISE mod) -> pin id.
+        let valid_ids: HashSet<&str> = markers.iter().map(|m| m.key.as_str()).collect();
         if let Some(bytes) = fetch_cached(client, cache_dir, WEAPONS_REL, CARD_MAP_HOST, WEAPONS_PATH, force_refresh, valid_weapons) {
             for (h, id) in parse_weapon_kits(&bytes) {
-                if markers.iter().any(|m| m.key == id) {
+                if valid_ids.contains(id.as_str()) {
                     add(h, id);
                 }
             }
@@ -1183,18 +1199,18 @@ impl SaveBridge {
 
         // A card exists once, but the map can list it at several community-reported spots:
         // a hash that marks one pin of a card marks every pin of that card.
-        let card_name = |k: &str| {
-            markers
-                .iter()
-                .find(|m| m.key == k && categories[m.cat_idx].key == "card")
-                .map(|m| card_identity(&m.name))
-        };
         let mut by_card: HashMap<String, Vec<String>> = HashMap::new();
+        let mut card_key_to_id: HashMap<&str, String> = HashMap::new();
         for m in markers.iter().filter(|m| categories[m.cat_idx].key == "card") {
-            by_card.entry(card_identity(&m.name)).or_default().push(m.key.clone());
+            let cid = card_identity(&m.name);
+            by_card.entry(cid.clone()).or_default().push(m.key.clone());
+            card_key_to_id.insert(m.key.as_str(), cid);
         }
         for keys in bridge.hash_to_keys.values_mut() {
-            let names: Vec<String> = keys.iter().filter_map(|k| card_name(k)).collect();
+            let names: Vec<String> = keys
+                .iter()
+                .filter_map(|k| card_key_to_id.get(k.as_str()).cloned())
+                .collect();
             for n in names {
                 for k in by_card.get(&n).into_iter().flatten() {
                     if !keys.contains(k) {
@@ -1366,7 +1382,7 @@ fn parse_weapon_kits(bytes: &[u8]) -> Vec<(u32, String)> {
     items
         .iter()
         .filter_map(|w| {
-            let h = u32::from_str_radix(w.get("kitHash")?.as_str()?.trim_start_matches("0x"), 16).ok()?;
+            let h = parse_hex_u32(w.get("kitHash")?.as_str()?)?;
             Some((h, w.get("id")?.as_str()?.to_string()))
         })
         .collect()
@@ -1812,6 +1828,29 @@ mod tests {
         assert!(pkcs7_unpad(&[0u8; 16]).is_none());
         assert_eq!(pkcs7_unpad(&[16u8; 16]).unwrap(), &[] as &[u8]);
         assert_eq!(pkcs7_unpad(&[1u8; 16]).unwrap(), &[1u8; 15] as &[u8]);
+    }
+
+    #[test]
+    fn parse_hex_u32_and_sha256_resume_edge_lengths() {
+        assert_eq!(parse_hex_u32("$0xE4FCC5FA"), Some(0xE4FC_C5FA));
+        assert_eq!(parse_hex_u32("0X639ca278"), Some(0x639C_A278));
+        assert_eq!(parse_hex_u32("0x0x1234"), None);
+        assert_eq!(parse_hex_u32(""), None);
+
+        // Verify streaming sha256_resume across 1-block and 2-block padding boundaries.
+        let mut init = [
+            0x6a09e667u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        ];
+        let prefix = [0x36u8; 64];
+        sha256_compress(&mut init, &prefix);
+        for len in [0usize, 1, 55, 56, 63, 64, 119, 120, 128] {
+            let msg: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(31)).collect();
+            let mut full = prefix.to_vec();
+            full.extend_from_slice(&msg);
+            let expected: [u8; 32] = Sha256::digest(&full).into();
+            assert_eq!(sha256_resume(init, &msg), expected, "len={len}");
+        }
     }
 
     #[test]
