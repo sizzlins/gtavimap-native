@@ -1,10 +1,19 @@
 <p align="center"><a href="assets/app.png"><img src="assets/app.png" alt="GTAVIMap icon" width="128" height="128"></a></p>
 
-# GTAVIMap Native
+<h1 align="center">GTAVIMap Native</h1>
 
-A small native Windows companion map (a single ~1 MB `.exe`, written in Rust with Win32/GDI) for tracking GTA VI collectibles alongside LarpCity and VODKA. It renders on the CPU (0 MB dedicated GPU VRAM, usually 20 to 45 MB of RAM; a maximized 4K view holds more tile cache), so you can `Alt+Tab` to it on 8 GB GPUs without triggering VRAM spillover.
+<p align="center">A small native Windows companion map (a single ~1 MB <code>.exe</code>, written in Rust with Win32/GDI) for tracking GTA VI collectibles alongside LarpCity and VODKA. It renders on the CPU (0 MB dedicated GPU VRAM, usually 20 to 45 MB of RAM; a maximized 4K view holds more tile cache), so you can <code>Alt+Tab</code> to it on 8 GB GPUs without triggering VRAM spillover.</p>
 
-Download the [latest release](https://github.com/sizzlins/gtavimap-native/releases/latest) and run `GTAVIMap.exe`. Community: [Fluxer](https://fluxer.com/channels/1578808364215840768/1580864011774197761).
+<p align="center">
+  <a href="https://github.com/sizzlins/gtavimap-native/releases/latest"><img src="https://img.shields.io/github/v/release/sizzlins/gtavimap-native?style=for-the-badge&logo=github&label=release&color=B7410E" alt="Latest release"></a>
+  <a href="https://github.com/sizzlins/gtavimap-native/releases"><img src="https://img.shields.io/github/downloads/sizzlins/gtavimap-native/total?style=for-the-badge&label=downloads&color=0078D4" alt="Downloads"></a>
+</p>
+<p align="center">
+  <img src="https://img.shields.io/badge/made%20with-Rust-B7410E?style=flat-square&logo=rust&logoColor=white" alt="Made with Rust">
+  <a href="https://github.com/sizzlins/gtavimap-native/stargazers"><img src="https://img.shields.io/github/stars/sizzlins/gtavimap-native?style=flat-square&logo=github&color=E3B341" alt="Stars"></a>
+</p>
+
+<p align="center">Download the <a href="https://github.com/sizzlins/gtavimap-native/releases/latest">latest release</a> and run <code>GTAVIMap.exe</code>. Community: <a href="https://fluxer.com/channels/1578808364215840768/1580864011774197761">Fluxer</a>.</p>
 
 ## Start in 30 seconds
 
