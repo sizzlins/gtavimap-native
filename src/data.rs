@@ -313,30 +313,49 @@ pub(crate) fn write_cache_atomic(path: &Path, bytes: &[u8]) {
     }
 }
 
-fn fetch_or_cache(
+fn fetch_or_cache_json<T: serde::de::DeserializeOwned>(
     client: &HttpClient,
     cache_dir: &Path,
     rel_path: &str,
     force_refresh: bool,
-    valid: fn(&[u8]) -> bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<T, String> {
     let local_path = cache_dir.join("open_gta6").join(rel_path.replace('/', "\\"));
-    if !force_refresh {
-        if let Ok(bytes) = fs::read(&local_path) {
-            if !bytes.is_empty() && valid(&bytes) {
-                return Ok(bytes);
+    let read_disk = || -> Option<T> {
+        let bytes = fs::read(&local_path).ok()?;
+        if !bytes.is_empty() {
+            if let Ok(parsed) = serde_json::from_slice::<T>(&bytes) {
+                return Some(parsed);
             }
-            // Poisoned cache entry: drop it and refetch below.
-            let _ = fs::remove_file(&local_path);
+        }
+        // Poisoned cache entry: drop it so the next fetch heals.
+        let _ = fs::remove_file(&local_path);
+        None
+    };
+    if !force_refresh {
+        if let Some(parsed) = read_disk() {
+            return Ok(parsed);
         }
     }
     let url_path = format!("{DATA_PREFIX}{}", rel_path.trim_start_matches('/'));
-    let bytes = client.get_https(DATA_HOST, &url_path)?;
-    if !valid(&bytes) {
-        return Err(format!("invalid data from server for {rel_path}"));
+    let fetched = client.get_https(DATA_HOST, &url_path).and_then(|bytes| {
+        let parsed: T = serde_json::from_slice(&bytes)
+            .map_err(|_| format!("invalid data from server for {rel_path}"))?;
+        Ok((bytes, parsed))
+    });
+    match fetched {
+        Ok((bytes, parsed)) => {
+            write_cache_atomic(&local_path, &bytes);
+            Ok(parsed)
+        }
+        Err(e) => {
+            if force_refresh {
+                if let Some(parsed) = read_disk() {
+                    return Ok(parsed);
+                }
+            }
+            Err(e)
+        }
     }
-    write_cache_atomic(&local_path, &bytes);
-    Ok(bytes)
 }
 
 fn parse_hex_color(hex: &str, fallback: u32) -> u32 {
@@ -476,17 +495,10 @@ pub fn load_map_data(
     cache_dir: &Path,
     force_refresh: bool,
 ) -> Result<MapData, String> {
-    let cat_bytes = fetch_or_cache(&client, cache_dir, "data/categories.json", force_refresh, |b| {
-        serde_json::from_slice::<RawCategories>(b).is_ok()
-    })?;
     let raw_cats: RawCategories =
-        serde_json::from_slice(&cat_bytes).map_err(|e| format!("categories.json: {e}"))?;
-
-    let loc_bytes = fetch_or_cache(&client, cache_dir, "data/locations.json", force_refresh, |b| {
-        serde_json::from_slice::<Vec<RawLocation>>(b).is_ok()
-    })?;
+        fetch_or_cache_json(&client, cache_dir, "data/categories.json", force_refresh)?;
     let raw_locs: Vec<RawLocation> =
-        serde_json::from_slice(&loc_bytes).map_err(|e| format!("locations.json: {e}"))?;
+        fetch_or_cache_json(&client, cache_dir, "data/locations.json", force_refresh)?;
 
     let mut data = build_map_data(&raw_cats.kinds, &raw_locs);
     clean_card_pins(&mut data);
@@ -688,29 +700,34 @@ fn fetch_or_cache_rpf(
     cache_dir: &Path,
     filename: &str,
     force_refresh: bool,
-) -> Option<Vec<u8>> {
+) -> Option<serde_json::Value> {
     let local_path = cache_dir.join("data").join("gtavi").join(filename);
-    let read_disk = || -> Option<Vec<u8>> {
+    let read_disk = || -> Option<serde_json::Value> {
         let bytes = fs::read(&local_path).ok()?;
-        if !bytes.is_empty() && parse_rpf_points(&bytes, &[]).is_some() {
-            Some(bytes)
-        } else {
-            let _ = fs::remove_file(&local_path);
-            None
+        if !bytes.is_empty() {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if rpf_group_objects(&val).is_some() {
+                    return Some(val);
+                }
+            }
         }
+        let _ = fs::remove_file(&local_path);
+        None
     };
     if !force_refresh {
-        if let Some(bytes) = read_disk() {
-            return Some(bytes);
+        if let Some(val) = read_disk() {
+            return Some(val);
         }
     }
     // gtavimap.com stopped serving these files; the JeanRopke GitHub Pages
     // mirror serves the identical dataset under /GTAVIMap/.
     let url_path = format!("/GTAVIMap/data/gtavi/{filename}");
     if let Ok(bytes) = client.get_https(RPF_HOST, &url_path) {
-        if parse_rpf_points(&bytes, &[]).is_some() {
-            write_cache_atomic(&local_path, &bytes);
-            return Some(bytes);
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if rpf_group_objects(&val).is_some() {
+                write_cache_atomic(&local_path, &bytes);
+                return Some(val);
+            }
         }
     }
     // Offline or server hiccup during Refresh: fall back to a valid cached copy instead of dropping it.
@@ -724,9 +741,8 @@ struct NativePoint {
     key: String,
 }
 
-fn parse_rpf_points(bytes: &[u8], groups: &[&str]) -> Option<Vec<NativePoint>> {
-    let val = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
-    let objs = rpf_group_objects(&val)?;
+fn parse_rpf_points_val(val: &serde_json::Value, groups: &[&str]) -> Option<Vec<NativePoint>> {
+    let objs = rpf_group_objects(val)?;
     if !groups.is_empty() && !groups.iter().all(|g| {
         objs.iter()
             .any(|o| o.get("key").and_then(|k| k.as_str()) == Some(*g))
@@ -756,6 +772,12 @@ fn parse_rpf_points(bytes: &[u8], groups: &[&str]) -> Option<Vec<NativePoint>> {
         }
     }
     Some(pts)
+}
+
+#[cfg(test)]
+fn parse_rpf_points(bytes: &[u8], groups: &[&str]) -> Option<Vec<NativePoint>> {
+    let val = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    parse_rpf_points_val(&val, groups)
 }
 
 fn apply_snap(markers: &mut [Marker], mi: usize, pt: &NativePoint) -> bool {
@@ -1135,7 +1157,7 @@ fn snap_to_rpf_coords(
     data: &mut MapData,
     force_refresh: bool,
 ) {
-    let mut file_cache: HashMap<&str, Option<Vec<u8>>> = HashMap::new();
+    let mut file_cache: HashMap<&str, Option<serde_json::Value>> = HashMap::new();
     let mut failed: Vec<&str> = Vec::new();
     let mut zero_match: Vec<&str> = Vec::new();
     for &(kind, files, max_dist) in RPF_SNAP_SOURCES {
@@ -1145,10 +1167,10 @@ fn snap_to_rpf_coords(
         let failed_before = failed.len();
         let mut rpf_pts = Vec::new();
         for &(f, groups) in files {
-            let bytes = file_cache
+            let val = file_cache
                 .entry(f)
                 .or_insert_with(|| fetch_or_cache_rpf(client, cache_dir, f, force_refresh));
-            match bytes.as_deref().map(|b| parse_rpf_points(b, groups)) {
+            match val.as_ref().map(|v| parse_rpf_points_val(v, groups)) {
                 Some(Some(pts)) => rpf_pts.extend_from_slice(&pts),
                 Some(None) => {
                     failed.push(f);
