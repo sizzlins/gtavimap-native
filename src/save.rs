@@ -36,6 +36,8 @@ const BRIDGE_FILES: &[(&str, &str)] = &[
     ("bookswaps", "data/gtavi/native-book-swaps.json"),
     ("scans", "data/gtavi/native-scanning-collections.json"),
     ("style_mags", "data/gtavi/native-style-magazines.json"),
+    ("mags", "data/gtavi/native-magazine-collections.json"),
+    ("murals", "data/gtavi/native-1010-murals.json"),
 ];
 
 const CARD_MAP_HOST: &str = "raw.githubusercontent.com";
@@ -1137,12 +1139,10 @@ impl SaveBridge {
                             }
                         }
                         "scans" => {
-                            if let Some(h) = extract_prefixed_hex(bm.screenshot.as_ref(), "native_scan_") {
-                                let want_kind = if c.key == "native_ahol_street_art" {
-                                    "streetart"
-                                } else {
-                                    "waink"
-                                };
+                            if let (Some(want_kind), Some(h)) = (
+                                scan_category_kind(&c.key),
+                                extract_prefixed_hex(bm.screenshot.as_ref(), "native_scan_"),
+                            ) {
                                 if let Some(mk) = nearest_marker_key(markers, categories, want_kind, gx, gy, 45.0) {
                                     add(h, mk);
                                 }
@@ -1153,12 +1153,24 @@ impl SaveBridge {
                                 if let Some(h) = extract_prefixed_hex(bm.screenshot.as_ref(), "native_scan_") {
                                     add(h, mk.clone());
                                 }
-                                if let Some(num) = bm
-                                    .key
-                                    .strip_prefix("style_magazine_jason_")
-                                    .and_then(|s| s.parse::<u32>().ok())
-                                {
-                                    add(joaat(&format!("uniquelookhairstylemale{num:03}")), mk);
+                                if let Some(h) = style_magazine_hash(&bm.key) {
+                                    add(h, mk);
+                                }
+                            }
+                        }
+                        "mags" => {
+                            if let Some(h) = extract_prefixed_hex(bm.screenshot.as_ref(), "native_tattoo_magazine_")
+                                .or_else(|| extract_prefixed_hex(bm.screenshot.as_ref(), "native_readable_"))
+                            {
+                                if let Some(mk) = nearest_marker_key(markers, categories, "magazine", gx, gy, 45.0) {
+                                    add(h, mk);
+                                }
+                            }
+                        }
+                        "murals" => {
+                            if let Some(h) = extract_prefixed_hex(bm.screenshot.as_ref(), "native_mural_1010_") {
+                                if let Some(mk) = nearest_marker_key(markers, categories, "mural", gx, gy, 45.0) {
+                                    add(h, mk);
                                 }
                             }
                         }
@@ -1276,6 +1288,36 @@ fn hideout_watch_hashes_prepared(marker: &Marker, anchors: &[(String, f64, f64)]
         }
     }
     out
+}
+
+fn scan_category_kind(cat_key: &str) -> Option<&'static str> {
+    match cat_key {
+        "native_ahol_street_art" => Some("streetart"),
+        "native_underwater_discoveries" => Some("underwater"),
+        "native_unique_playlists" => Some("playlist"),
+        k if k.starts_with("native_waink_") => Some("waink"),
+        _ => None,
+    }
+}
+
+/// Verified against NotHGM/gta6-hash-database `collectibles.tsv`:
+/// Jason 01..07 = male hairstyles (08..13 are facial hair, matched via `native_scan_`);
+/// Lucia 01..07 = female hairstyles; Lucia 08..15 = makeup 001..008.
+fn style_magazine_hash(key: &str) -> Option<u32> {
+    if let Some(num) = key.strip_prefix("style_magazine_jason_").and_then(|s| s.parse::<u32>().ok()) {
+        return (1..=7)
+            .contains(&num)
+            .then(|| joaat(&format!("uniquelookhairstylemale{num:03}")));
+    }
+    if let Some(num) = key.strip_prefix("style_magazine_lucia_").and_then(|s| s.parse::<u32>().ok()) {
+        if (1..=7).contains(&num) {
+            return Some(joaat(&format!("uniquelookhairstylefemale{num:03}")));
+        }
+        if (8..=15).contains(&num) {
+            return Some(joaat(&format!("uniquelookmakeup{:03}", num - 7)));
+        }
+    }
+    None
 }
 
 fn extract_prefixed_hex(shot: Option<&Value>, prefix: &str) -> Option<u32> {
@@ -1812,6 +1854,30 @@ mod tests {
         assert!(pkcs7_unpad(&[0u8; 16]).is_none());
         assert_eq!(pkcs7_unpad(&[16u8; 16]).unwrap(), &[] as &[u8]);
         assert_eq!(pkcs7_unpad(&[1u8; 16]).unwrap(), &[1u8; 15] as &[u8]);
+    }
+
+    #[test]
+    fn scan_routing_and_style_magazine_hashes_match_known_save_ids() {
+        assert_eq!(scan_category_kind("native_ahol_street_art"), Some("streetart"));
+        assert_eq!(scan_category_kind("native_underwater_discoveries"), Some("underwater"));
+        assert_eq!(scan_category_kind("native_unique_playlists"), Some("playlist"));
+        assert_eq!(scan_category_kind("native_waink_landmarks"), Some("waink"));
+        assert_eq!(scan_category_kind("native_unknown"), None);
+
+        // Verified against NotHGM/gta6-hash-database collectibles.tsv & native_scan_ shots.
+        assert_eq!(style_magazine_hash("style_magazine_jason_01"), Some(0x1227_a854));
+        assert_eq!(style_magazine_hash("style_magazine_jason_08"), None);
+        assert_eq!(style_magazine_hash("style_magazine_lucia_06"), Some(0xa7da_339a));
+        assert_eq!(style_magazine_hash("style_magazine_lucia_07"), Some(0x79ac_573f));
+        assert_eq!(style_magazine_hash("style_magazine_lucia_09"), Some(0x40f2_f6a3));
+        assert_eq!(style_magazine_hash("style_magazine_lucia_15"), Some(0x9785_a3c7));
+
+        let shot = Value::String("media/gtavi/native_readable_f117fc1a_19229014d500ef7b.webp".into());
+        assert_eq!(extract_prefixed_hex(Some(&shot), "native_readable_"), Some(0xf117_fc1a));
+        let tattoo = Value::String("media/gtavi/native_tattoo_magazine_8a720ed6.webp".into());
+        assert_eq!(extract_prefixed_hex(Some(&tattoo), "native_tattoo_magazine_"), Some(0x8a72_0ed6));
+        let mural = Value::String("media/gtavi/native_mural_1010_9c16f4d0.webp".into());
+        assert_eq!(extract_prefixed_hex(Some(&mural), "native_mural_1010_"), Some(0x9c16_f4d0));
     }
 
     #[test]
