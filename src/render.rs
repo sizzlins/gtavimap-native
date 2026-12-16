@@ -8,6 +8,7 @@ use crate::icons::{self, icon_row};
 use crate::live::LivePlayer;
 use crate::tiles::{DecodedTile, TileKey, TileManager};
 use std::collections::HashSet;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub const DAY_BG: u32 = 0x0054_9CB4;
 pub const NIGHT_BG: u32 = 0x0027_2962;
@@ -768,7 +769,7 @@ fn blend_rgb(a: u32, b: u32, t: u32) -> u32 {
 }
 
 fn resample_threads() -> usize {
-    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static CORES: OnceLock<usize> = OnceLock::new();
     (*CORES.get_or_init(|| {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
     }))
@@ -821,6 +822,116 @@ fn resample_rows(
     }
 }
 
+struct ResampleJob {
+    dst: *mut u32,
+    src: *const u32,
+    w: usize,
+    h: usize,
+    rows_per: usize,
+    side: usize,
+    sx0: i64,
+    sy0: i64,
+    sin_sc: i64,
+    cos_sc: i64,
+    bg: u32,
+}
+
+struct ResampleShared {
+    job: usize,
+    generation: u64,
+    workers_done: usize,
+}
+
+/// Fixed-size worker pool for the rotated resample: threads are hired once and woken
+/// per paint, so a high-refresh follow loop never pays thread creation per frame.
+struct ResamplePool {
+    shared: Arc<(Mutex<ResampleShared>, Condvar, Condvar)>,
+    run_lock: Mutex<()>,
+    threads: usize,
+}
+
+impl ResamplePool {
+    fn global() -> &'static ResamplePool {
+        static POOL: OnceLock<ResamplePool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let threads = resample_threads();
+            let shared = Arc::new((
+                Mutex::new(ResampleShared { job: 0, generation: 0, workers_done: 0 }),
+                Condvar::new(),
+                Condvar::new(),
+            ));
+            for id in 1..threads {
+                let sh = Arc::clone(&shared);
+                std::thread::spawn(move || resample_worker(sh, id));
+            }
+            ResamplePool { shared, run_lock: Mutex::new(()), threads }
+        })
+    }
+
+    fn run(&self, job: &ResampleJob) {
+        // Concurrent callers (unit tests) share the pool one job at a time.
+        let _serial = self.run_lock.lock().unwrap();
+        let (lock, cv_job, cv_done) = &*self.shared;
+        {
+            let mut st = lock.lock().unwrap();
+            st.job = job as *const ResampleJob as usize;
+            st.workers_done = 0;
+            st.generation = st.generation.wrapping_add(1);
+            cv_job.notify_all();
+        }
+        resample_chunk(job, 0);
+        let mut st = lock.lock().unwrap();
+        while st.workers_done < self.threads - 1 {
+            st = cv_done.wait(st).unwrap();
+        }
+        st.job = 0;
+    }
+}
+
+fn resample_worker(shared: Arc<(Mutex<ResampleShared>, Condvar, Condvar)>, id: usize) {
+    let (lock, cv_job, cv_done) = &*shared;
+    let mut seen = 0u64;
+    loop {
+        let job_addr = {
+            let mut st = lock.lock().unwrap();
+            while st.generation == seen {
+                st = cv_job.wait(st).unwrap();
+            }
+            seen = st.generation;
+            st.job
+        };
+        // SAFETY: the caller blocks until every worker reports done, so the job
+        // outlives this call, and its fields are immutable while the job runs.
+        resample_chunk(unsafe { &*(job_addr as *const ResampleJob) }, id);
+        let mut st = lock.lock().unwrap();
+        st.workers_done += 1;
+        cv_done.notify_all();
+    }
+}
+
+fn resample_chunk(job: &ResampleJob, id: usize) {
+    let y = id * job.rows_per;
+    if y >= job.h {
+        return;
+    }
+    let rows = (job.h - y).min(job.rows_per);
+    // SAFETY: each id owns a disjoint set of rows of dst, and src is read-only.
+    let dst = unsafe { std::slice::from_raw_parts_mut(job.dst.add(y * job.w), rows * job.w) };
+    let src = unsafe { std::slice::from_raw_parts(job.src, job.side * job.side) };
+    resample_rows(
+        dst,
+        job.w,
+        rows,
+        src,
+        job.side,
+        job.sx0 + job.sin_sc * y as i64,
+        job.sy0 + job.cos_sc * y as i64,
+        job.sin_sc,
+        job.cos_sc,
+        job.bg,
+    );
+}
+
 /// Bilinearly sample a north-up square buffer into a viewport rotated clockwise by `rotation`.
 /// Scratch coordinates are pixel-index space (pixel centres at index + 0.5).
 fn resample_rotated(
@@ -846,33 +957,25 @@ fn resample_rotated(
     let cos_sc = (cos * scale).round() as i64;
     let sx0 = ((base + wx0) * scale).round() as i64;
     let sy0 = ((base + wy0) * scale).round() as i64;
-    let threads = if w.saturating_mul(h) >= 400_000 {
-        resample_threads()
-    } else {
-        1
-    };
-    if threads <= 1 {
+    let pool = ResamplePool::global();
+    if pool.threads <= 1 || w.saturating_mul(h) < 400_000 {
         resample_rows(dst, w, h, src, side, sx0, sy0, sin_sc, cos_sc, bg);
         return;
     }
-    let rows_per = h.div_ceil(threads);
-    // shortcut: threads spawn per rotated paint (up to 8); use a persistent
-    // pool if frame profiling ever shows spawn overhead.
-    std::thread::scope(|scope| {
-        let mut rest = dst;
-        let mut y = 0;
-        while y < h {
-            let rows = (h - y).min(rows_per);
-            let (chunk, tail) = rest.split_at_mut(rows * w);
-            rest = tail;
-            let sx_row = sx0 + sin_sc * y as i64;
-            let sy_row = sy0 + cos_sc * y as i64;
-            scope.spawn(move || {
-                resample_rows(chunk, w, rows, src, side, sx_row, sy_row, sin_sc, cos_sc, bg)
-            });
-            y += rows;
-        }
-    });
+    let job = ResampleJob {
+        dst: dst.as_mut_ptr(),
+        src: src.as_ptr(),
+        w,
+        h,
+        rows_per: h.div_ceil(pool.threads),
+        side,
+        sx0,
+        sy0,
+        sin_sc,
+        cos_sc,
+        bg,
+    };
+    pool.run(&job);
 }
 
 /// Convert 0x00RRGGBB to Win32 COLORREF (0x00BBGGRR).

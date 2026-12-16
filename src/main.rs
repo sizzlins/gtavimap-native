@@ -11,8 +11,8 @@ mod tiles;
 mod update;
 
 use coords::{
-    aimed_point, distance_m, format_distance, heading_rotation, hit_test, nearest_point,
-    route_distance_m, uv_to_game, Camera, PlayerTrail,
+    aimed_point, distance_m, format_distance, game_to_uv, heading_rotation, hit_test,
+    nearest_point, route_distance_m, uv_to_game, Camera, PlayerTrail,
 };
 use data::{
     is_permanent_category, load_map_data, migrate_enabled_categories, next_default_preset_name,
@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tiles::{ScreenshotCache, TileManager};
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{
@@ -317,6 +318,259 @@ fn waypoint_report_matches(a: Option<(f64, f64)>, b: Option<(f64, f64)>) -> bool
     }
 }
 
+/// Window of change events (seconds) used to estimate camera/player velocity.
+const TRACK_EVENT_WINDOW: f64 = 0.12;
+/// No memory change for this long means motion stopped: stop extrapolating.
+const TRACK_STALE: f64 = 0.05;
+/// Never predict further ahead than this from the last detected change.
+const TRACK_HORIZON: f64 = 0.02;
+/// Display value catches up to the predicted target with this time constant.
+const TRACK_SMOOTH_TAU: f64 = 0.02;
+const TRACK_MAX_EVENTS: usize = 8;
+
+/// One smoothed scalar stream fed by sampled game memory (camera yaw or a player
+/// coordinate). Game values step once per game frame; a short least-squares slope
+/// over recent changes predicts between frames, and `shown` eases toward that
+/// prediction so the value advances a little every display refresh instead of
+/// jumping in game-frame steps.
+struct MotionTrack {
+    wrap: bool,
+    snap_step: f64,
+    eps: f64,
+    events: std::collections::VecDeque<(f64, f64)>,
+    latest: f64,
+    last_sample: f64,
+    last_event_t: f64,
+    last_read_t: f64,
+    shown: f64,
+    last_predict_t: f64,
+    initialized: bool,
+}
+
+impl MotionTrack {
+    fn new(wrap: bool, snap_step: f64, eps: f64) -> Self {
+        Self {
+            wrap,
+            snap_step,
+            eps,
+            events: std::collections::VecDeque::new(),
+            latest: 0.0,
+            last_sample: 0.0,
+            last_event_t: 0.0,
+            last_read_t: 0.0,
+            shown: 0.0,
+            last_predict_t: 0.0,
+            initialized: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.initialized = false;
+        self.events.clear();
+    }
+
+    /// Feed one sampled value. Returns true when the value changed (or snapped).
+    fn sample(&mut self, now: f64, raw: f64) -> bool {
+        if !raw.is_finite() {
+            return false;
+        }
+        if !self.initialized {
+            self.initialized = true;
+            self.latest = raw;
+            self.last_sample = raw;
+            self.last_event_t = now;
+            self.last_read_t = now;
+            self.shown = raw;
+            self.last_predict_t = now;
+            self.events.clear();
+            return false;
+        }
+        let new = if self.wrap {
+            self.latest + shortest_angle_delta(self.last_sample, raw)
+        } else {
+            raw
+        };
+        self.last_sample = raw;
+        if (new - self.latest).abs() <= self.eps {
+            self.last_read_t = now;
+            return false;
+        }
+        // The memory write happened between the previous read and this one.
+        let t_ev = if self.last_read_t < now { 0.5 * (self.last_read_t + now) } else { now };
+        let delta = new - self.latest;
+        self.latest = new;
+        self.last_read_t = now;
+        if delta.abs() > self.snap_step {
+            // Camera cut, respawn or teleport: jump instead of extrapolating.
+            self.events.clear();
+            self.last_event_t = now;
+            self.shown = new;
+            self.last_predict_t = now;
+            return true;
+        }
+        self.last_event_t = t_ev;
+        self.events.push_back((t_ev, new));
+        while self.events.len() > TRACK_MAX_EVENTS
+            || self.events.front().is_some_and(|&(t, _)| t < t_ev - TRACK_EVENT_WINDOW)
+        {
+            self.events.pop_front();
+        }
+        true
+    }
+
+    fn slope(&mut self, now: f64, max_slope: f64) -> f64 {
+        while self.events.front().is_some_and(|&(t, _)| t < now - TRACK_EVENT_WINDOW) {
+            self.events.pop_front();
+        }
+        if self.events.len() < 2 || now - self.last_event_t > TRACK_STALE {
+            return 0.0;
+        }
+        let n = self.events.len() as f64;
+        let (mut st, mut sv) = (0.0, 0.0);
+        for &(t, v) in &self.events {
+            st += t;
+            sv += v;
+        }
+        let (mt, mv) = (st / n, sv / n);
+        let (mut num, mut den) = (0.0, 0.0);
+        for &(t, v) in &self.events {
+            let dt = t - mt;
+            num += dt * (v - mv);
+            den += dt * dt;
+        }
+        if den <= 1e-12 {
+            0.0
+        } else {
+            (num / den).clamp(-max_slope, max_slope)
+        }
+    }
+
+    /// Update the displayed value for time `now`; returns (shown, settled).
+    fn predict(
+        &mut self,
+        now: f64,
+        max_slope: f64,
+        settle_slope: f64,
+        settle_eps: f64,
+    ) -> (f64, bool) {
+        if !self.initialized {
+            return (self.shown, true);
+        }
+        let slope = self.slope(now, max_slope);
+        let age = (now - self.last_event_t).max(0.0);
+        let target = self.latest + slope * age.min(TRACK_HORIZON);
+        let dt = (now - self.last_predict_t).clamp(0.0, 0.05);
+        self.last_predict_t = now;
+        let k = 1.0 - (-dt / TRACK_SMOOTH_TAU).exp();
+        self.shown += (target - self.shown) * k;
+        let settled = slope.abs() < settle_slope && (target - self.shown).abs() < settle_eps;
+        if settled {
+            self.shown = target;
+        }
+        (self.shown, settled)
+    }
+}
+
+/// Full-window GDI memory DC reused only while live-follow frames are animating,
+/// so each refresh skips allocating a new screen-compatible bitmap. Dropped as
+/// soon as motion settles (idle RAM stays as before).
+struct FrameBuffer {
+    dc: HDC,
+    bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    w: i32,
+    h: i32,
+}
+
+impl FrameBuffer {
+    unsafe fn new(hdc: HDC, w: i32, h: i32) -> Option<Self> {
+        let dc = CreateCompatibleDC(hdc);
+        if dc.is_null() {
+            return None;
+        }
+        let bmp = CreateCompatibleBitmap(hdc, w, h);
+        if bmp.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        let old_bmp = SelectObject(dc, bmp);
+        Some(Self { dc, bmp, old_bmp, w, h })
+    }
+}
+
+impl Drop for FrameBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old_bmp);
+            DeleteObject(self.bmp);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RowsCacheKey {
+    sw: i32,
+    top: i32,
+    rows_h: i32,
+    scroll: i32,
+    hovered_row: Option<usize>,
+    rows_rev: u64,
+    enabled_hash: u64,
+    text_bits: u32,
+    dpi_bits: u32,
+}
+
+/// Offscreen bitmap for the scrollable sidebar list rows, which change far less
+/// often than the map while following. Redrawn only when its key changes, then BitBlt'd.
+struct SidebarRowsCache {
+    dc: HDC,
+    bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    key: RowsCacheKey,
+}
+
+impl SidebarRowsCache {
+    unsafe fn new(hdc: HDC, w: i32, rows_h: i32, key: RowsCacheKey) -> Option<Self> {
+        if w <= 0 || rows_h <= 0 {
+            return None;
+        }
+        let dc = CreateCompatibleDC(hdc);
+        if dc.is_null() {
+            return None;
+        }
+        let bmp = CreateCompatibleBitmap(hdc, w, rows_h);
+        if bmp.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        let old_bmp = SelectObject(dc, bmp);
+        Some(Self { dc, bmp, old_bmp, key })
+    }
+}
+
+impl Drop for SidebarRowsCache {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old_bmp);
+            DeleteObject(self.bmp);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+fn enabled_cats_hash(set: &HashSet<String>) -> u64 {
+    let mut acc = set.len() as u64;
+    for key in set {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in key.as_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        acc = acc.wrapping_add(h);
+    }
+    acc
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_map_buttons(
     mx: i32,
@@ -470,6 +724,18 @@ struct AppState {
     compass_last_tick: Option<Instant>,
     aimed_marker: Option<usize>,
     aim_camera: bool,
+    // Smooth live-follow motion, advanced in the display-refresh present loop.
+    motion_clock: Instant,
+    motion_last_frame: Option<Instant>,
+    motion_player_x: MotionTrack,
+    motion_player_y: MotionTrack,
+    motion_cam_yaw: MotionTrack,
+    smooth_player: Option<(f64, f64)>,
+    smooth_cam_fwd: Option<(f64, f64)>,
+    motion_animating: bool,
+    frame_buffer: Option<FrameBuffer>,
+    rows_rev: u64,
+    rows_cache: Option<SidebarRowsCache>,
 }
 
 impl AppState {
@@ -613,15 +879,16 @@ impl AppState {
     /// Direction auto-open aims along and the map arrow points: the camera (direct game memory, mod yaw fallback) or the character.
     fn aim_dir(&self, p: &LivePlayer) -> (f64, f64) {
         match self.live.cam_fwd {
-            Some(fwd) if self.aim_camera => fwd,
+            Some(fwd) if self.aim_camera => self.smooth_cam_fwd.unwrap_or(fwd),
             _ => (p.fwd_x, p.fwd_y),
         }
     }
 
     /// Keep the map rotated to the live look direction while Compass is on and Following.
     /// With Compass on but Follow off, freeze at the current heading; Compass off is north-up.
-    /// Direct 60 Hz camera memory snaps tightly to the game camera; the 10 Hz mod yaw
-    /// fallback uses the smooth tween. `dt: None` snaps immediately (toggles/startup).
+    /// Direct camera memory is smoothed by advance_smooth_motion() and snapped here to that
+    /// smoothed heading; the 10 Hz mod yaw fallback uses the smooth tween. `dt: None` snaps
+    /// immediately (toggles/startup).
     fn update_compass_rotation(&mut self, dt: Option<f64>) -> bool {
         let aim = if self.compass_rotate && self.follow_player {
             self.live.player.as_ref().map(|p| self.aim_dir(p))
@@ -654,6 +921,86 @@ impl AppState {
         } else {
             false
         }
+    }
+
+    fn reset_motion(&mut self) {
+        self.motion_player_x.reset();
+        self.motion_player_y.reset();
+        self.motion_cam_yaw.reset();
+        self.smooth_player = None;
+        self.smooth_cam_fwd = None;
+        self.motion_last_frame = None;
+        self.motion_animating = false;
+        self.frame_buffer = None;
+    }
+
+    /// Advance the live-follow view for the current display frame. Runs in the
+    /// present loop instead of WM_TIMER: samples the player position and direct
+    /// camera yaw from game memory, predicts between game-frame updates and eases
+    /// the view so it moves every refresh. Returns true while frames should be
+    /// presented (motion, settling, or a running compass tween).
+    fn advance_smooth_motion(&mut self) -> bool {
+        let following = self.follow_player && self.live.player.is_some();
+        if !following || self.win_w <= 0 || self.win_h <= 0 {
+            self.reset_motion();
+            return false;
+        }
+        let Some(sample) = self.live.sample_motion() else {
+            self.motion_animating = false;
+            self.frame_buffer = None;
+            return false;
+        };
+        let now_i = Instant::now();
+        let now = now_i.duration_since(self.motion_clock).as_secs_f64();
+        let frame_dt = self
+            .motion_last_frame
+            .map_or(1.0 / 60.0, |t| (now_i - t).as_secs_f64().clamp(0.0, 0.1));
+        self.motion_last_frame = Some(now_i);
+
+        self.motion_player_x.sample(now, sample.x);
+        self.motion_player_y.sample(now, sample.y);
+        let (px, settled_x) = self.motion_player_x.predict(now, 250.0, 0.05, 0.002);
+        let (py, settled_y) = self.motion_player_y.predict(now, 250.0, 0.05, 0.002);
+        let (u, v) = game_to_uv(px, py);
+        let old_center = (self.cam.center_u, self.cam.center_v);
+        self.cam.center_u = u;
+        self.cam.center_v = v;
+        self.cam.clamp();
+        self.smooth_player = Some((self.cam.center_u, self.cam.center_v));
+        let center_moved = (old_center.0 - self.cam.center_u).abs() > 1e-9
+            || (old_center.1 - self.cam.center_v).abs() > 1e-9;
+
+        let direct_cam = self.aim_camera && self.live.cam_fwd_direct;
+        let mut settled_yaw = true;
+        if direct_cam {
+            if let Some((fx, fy)) = sample.cam_fwd {
+                self.motion_cam_yaw.sample(now, heading_rotation(fx, fy));
+            }
+            if self.motion_cam_yaw.initialized {
+                let (yaw, settled) = self.motion_cam_yaw.predict(now, 20.0, 0.01, 2e-4);
+                settled_yaw = settled;
+                self.smooth_cam_fwd = Some((-yaw.sin(), yaw.cos()));
+            }
+        } else {
+            self.motion_cam_yaw.reset();
+            self.smooth_cam_fwd = None;
+        }
+
+        let old_rotation = self.cam.rotation;
+        let rot_changed = self.update_compass_rotation(Some(frame_dt));
+        let compass_tweening = self.compass_tween.is_some();
+        let rotation_moved = rot_changed || self.cam.rotation != old_rotation;
+        if (center_moved || rotation_moved) && !self.dragging && self.hovered_marker.is_some() {
+            let (mx, my) = (self.mouse_x, self.mouse_y);
+            self.update_hover(mx, my);
+        }
+        let moving = !(settled_x && settled_y) || (direct_cam && !settled_yaw) || compass_tweening;
+        let keep = moving || center_moved || rotation_moved;
+        self.motion_animating = keep;
+        if !keep {
+            self.frame_buffer = None;
+        }
+        keep
     }
 
     fn toggle_compass(&mut self) {
@@ -915,6 +1262,7 @@ impl AppState {
     }
 
     fn rebuild_list_rows(&mut self) {
+        self.rows_rev = self.rows_rev.wrapping_add(1);
         self.list_rows.clear();
         let q = self.search_text.trim().to_lowercase();
         if q.is_empty() {
@@ -1494,6 +1842,7 @@ impl AppState {
     }
 
     fn recompute_found_counts(&mut self) {
+        self.rows_rev = self.rows_rev.wrapping_add(1);
         self.cat_found_counts.clear();
         self.cat_found_counts.reserve(self.data.categories.len());
         let mut col_found = 0usize;
@@ -1659,18 +2008,33 @@ impl AppState {
         let w = self.win_w.max(1);
         let h = self.win_h.max(1);
         unsafe {
-            // Create and release the window backbuffer per paint so we don't pin an
-            // extra 8-33 MB GDI bitmap alongside PixelCanvas while idle.
-            let mem_dc = CreateCompatibleDC(hdc);
+            // One-off paints create and release a window backbuffer so idle RAM stays low;
+            // live-follow animation keeps one resident to skip per-frame GDI allocation.
+            let mut mem_dc: HDC = ptr::null_mut();
+            let mut owned = false;
+            let mut unique_bmp: HBITMAP = ptr::null_mut();
+            let mut old_bmp: HGDIOBJ = ptr::null_mut();
+            if self.motion_animating {
+                if self.frame_buffer.as_ref().is_none_or(|fb| fb.w != w || fb.h != h) {
+                    self.frame_buffer = FrameBuffer::new(hdc, w, h);
+                }
+                if let Some(ref fb) = self.frame_buffer {
+                    mem_dc = fb.dc;
+                }
+            }
             if mem_dc.is_null() {
-                return;
+                mem_dc = CreateCompatibleDC(hdc);
+                if mem_dc.is_null() {
+                    return;
+                }
+                unique_bmp = CreateCompatibleBitmap(hdc, w, h);
+                if unique_bmp.is_null() {
+                    DeleteDC(mem_dc);
+                    return;
+                }
+                old_bmp = SelectObject(mem_dc, unique_bmp);
+                owned = true;
             }
-            let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-            if mem_bmp.is_null() {
-                DeleteDC(mem_dc);
-                return;
-            }
-            let old_bmp = SelectObject(mem_dc, mem_bmp);
             SelectObject(mem_dc, GetStockObject(DC_BRUSH));
             let old_font = SelectObject(mem_dc, self.font_regular);
 
@@ -1698,6 +2062,10 @@ impl AppState {
             if let Some(ref p) = self.live.player {
                 let mut shown = p.clone();
                 (shown.fwd_x, shown.fwd_y) = self.aim_dir(p);
+                if let Some((u, v)) = self.smooth_player {
+                    shown.u = u;
+                    shown.v = v;
+                }
                 self.canvas.draw_player(&self.cam, &shown);
             }
 
@@ -1820,13 +2188,15 @@ impl AppState {
 
             BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
             SelectObject(mem_dc, old_font);
-            SelectObject(mem_dc, old_bmp);
-            DeleteObject(mem_bmp);
-            DeleteDC(mem_dc);
+            if owned {
+                SelectObject(mem_dc, old_bmp);
+                DeleteObject(unique_bmp);
+                DeleteDC(mem_dc);
+            }
         }
     }
 
-    unsafe fn draw_sidebar(&self, hdc: HDC) {
+    unsafe fn draw_sidebar(&mut self, hdc: HDC) {
         let sw = self.sidebar_w();
         let sh = (self.win_h - self.status_height()).max(1);
         let t = self.top_layout();
@@ -1920,99 +2290,115 @@ impl AppState {
         SetTextColor(hdc, rgb_to_colorref(if self.live.player.is_some() { COL_TEXT } else { COL_MUTED }));
         draw_text_line(hdc, &live_txt, 22 + dot_d, t.live_y, sw - 14, t.live_y + t.live_h, DT_LEFT | DT_END_ELLIPSIS);
 
-        // Clip region for scrollable category/search list (guard against inverted rect when short)
+        // Scrollable category/search list (guard against inverted rect when short)
         let list_top = self.list_top();
         let row_h = self.row_height();
-        if sh <= list_top || sw <= 1 {
+        let rows_h = sh - list_top;
+        if rows_h <= 0 || sw <= 1 {
             return;
         }
-        let rgn = CreateRectRgn(0, list_top, sw - 1, sh);
-        SelectClipRgn(hdc, rgn);
+        let key = RowsCacheKey {
+            sw,
+            top: list_top,
+            rows_h,
+            scroll: self.list_scroll,
+            hovered_row: self.hovered_row,
+            rows_rev: self.rows_rev,
+            enabled_hash: enabled_cats_hash(&self.enabled_cats),
+            text_bits: self.text_scale.to_bits(),
+            dpi_bits: self.dpi_scale.to_bits(),
+        };
+        if self.rows_cache.as_ref().is_none_or(|c| c.key != key) {
+            self.rows_cache = SidebarRowsCache::new(hdc, sw, rows_h, key);
+            let cdc = self.rows_cache.as_ref().map_or(ptr::null_mut(), |c| c.dc);
+            if !cdc.is_null() {
+                fill_rect_rgb(cdc, 0, 0, sw, rows_h, COL_PANEL);
+                let first_row = (self.list_scroll / row_h).max(0) as usize;
+                let visible_rows = (rows_h / row_h + 2).max(1) as usize;
+                let last_row = (first_row + visible_rows).min(self.list_rows.len());
 
-        let first_row = (self.list_scroll / row_h).max(0) as usize;
-        let visible_rows = ((sh - list_top) / row_h + 2).max(1) as usize;
-        let last_row = (first_row + visible_rows).min(self.list_rows.len());
-
-        for idx in first_row..last_row {
-            let ry = list_top + idx as i32 * row_h - self.list_scroll;
-            if self.hovered_row == Some(idx) {
-                fill_rect_rgb(hdc, 2, ry, sw - 3, ry + row_h, COL_ROW_HOVER);
-            }
-            match self.list_rows[idx] {
-                ListRow::Category(ci) => {
-                    let c = &self.data.categories[ci];
-                    let enabled = self.enabled_cats.contains(&c.key);
-                    let c_found = self.cat_found_counts.get(ci).copied().unwrap_or(0);
-                    let c_total = c.marker_indices.len();
-
-                    // Checkbox
-                    let bx = 10;
-                    let cb = self.scaled(14).max(10);
-                    let by = ry + (row_h - cb) / 2;
-                    fill_rect_rgb(hdc, bx, by, bx + cb, by + cb, if enabled { COL_BTN_ACTIVE } else { COL_BG });
-                    frame_rect_rgb(hdc, bx, by, bx + cb, by + cb, COL_BORDER);
-                    if enabled {
-                        SelectObject(hdc, self.font_small);
-                        SetTextColor(hdc, rgb_to_colorref(COL_TEXT));
-                        draw_text_line(hdc, "✓", bx, by, bx + cb, by + cb, DT_CENTER);
+                for idx in first_row..last_row {
+                    let ry = idx as i32 * row_h - self.list_scroll;
+                    if self.hovered_row == Some(idx) {
+                        fill_rect_rgb(cdc, 2, ry, sw - 3, ry + row_h, COL_ROW_HOVER);
                     }
+                    match self.list_rows[idx] {
+                        ListRow::Category(ci) => {
+                            let c = &self.data.categories[ci];
+                            let enabled = self.enabled_cats.contains(&c.key);
+                            let c_found = self.cat_found_counts.get(ci).copied().unwrap_or(0);
+                            let c_total = c.marker_indices.len();
 
-                    let row_bg = if self.hovered_row == Some(idx) { COL_ROW_HOVER } else { COL_PANEL };
-                    let icon_sz = self.scaled(16);
-                    let icon_x = bx + cb + self.scaled(3);
-                    blit_icon(hdc, icon_x, ry + (row_h - icon_sz) / 2, icons::icon_row(&c.key), row_bg, icon_sz);
+                            // Checkbox
+                            let bx = 10;
+                            let cb = self.scaled(14).max(10);
+                            let by = ry + (row_h - cb) / 2;
+                            fill_rect_rgb(cdc, bx, by, bx + cb, by + cb, if enabled { COL_BTN_ACTIVE } else { COL_BG });
+                            frame_rect_rgb(cdc, bx, by, bx + cb, by + cb, COL_BORDER);
+                            if enabled {
+                                SelectObject(cdc, self.font_small);
+                                SetTextColor(cdc, rgb_to_colorref(COL_TEXT));
+                                draw_text_line(cdc, "✓", bx, by, bx + cb, by + cb, DT_CENTER);
+                            }
 
-                    // Category name + optional $ / lock tag before count
-                    let is_ch_locked = c.unlock_note.starts_with("Locked");
-                    let badge_space = self.scaled(if c.pays_money && is_ch_locked {
-                        30
-                    } else if c.pays_money || is_ch_locked {
-                        16
-                    } else {
-                        0
-                    });
-                    let count_w = self.scaled(54).max(54);
-                    let name_right = sw - 10 - count_w - badge_space;
-                    SelectObject(hdc, if c.collectible { self.font_bold } else { self.font_regular });
-                    SetTextColor(hdc, rgb_to_colorref(if enabled { COL_TEXT } else { COL_MUTED }));
-                    draw_text_line(hdc, &c.name, icon_x + icon_sz + self.scaled(3), ry, name_right, ry + row_h, DT_LEFT | DT_END_ELLIPSIS);
+                            let row_bg = if self.hovered_row == Some(idx) { COL_ROW_HOVER } else { COL_PANEL };
+                            let icon_sz = self.scaled(16);
+                            let icon_x = bx + cb + self.scaled(3);
+                            blit_icon(cdc, icon_x, ry + (row_h - icon_sz) / 2, icons::icon_row(&c.key), row_bg, icon_sz);
 
-                    let mut bx_tag = name_right + 2;
-                    SelectObject(hdc, self.font_small);
-                    if c.pays_money {
-                        SetTextColor(hdc, rgb_to_colorref(COL_GREEN));
-                        draw_text_line(hdc, "$", bx_tag, ry, bx_tag + self.scaled(12), ry + row_h, DT_CENTER);
-                        bx_tag += self.scaled(14);
+                            // Category name + optional $ / lock tag before count
+                            let is_ch_locked = c.unlock_note.starts_with("Locked");
+                            let badge_space = self.scaled(if c.pays_money && is_ch_locked {
+                                30
+                            } else if c.pays_money || is_ch_locked {
+                                16
+                            } else {
+                                0
+                            });
+                            let count_w = self.scaled(54).max(54);
+                            let name_right = sw - 10 - count_w - badge_space;
+                            SelectObject(cdc, if c.collectible { self.font_bold } else { self.font_regular });
+                            SetTextColor(cdc, rgb_to_colorref(if enabled { COL_TEXT } else { COL_MUTED }));
+                            draw_text_line(cdc, &c.name, icon_x + icon_sz + self.scaled(3), ry, name_right, ry + row_h, DT_LEFT | DT_END_ELLIPSIS);
+
+                            let mut bx_tag = name_right + 2;
+                            SelectObject(cdc, self.font_small);
+                            if c.pays_money {
+                                SetTextColor(cdc, rgb_to_colorref(COL_GREEN));
+                                draw_text_line(cdc, "$", bx_tag, ry, bx_tag + self.scaled(12), ry + row_h, DT_CENTER);
+                                bx_tag += self.scaled(14);
+                            }
+                            if is_ch_locked {
+                                SetTextColor(cdc, rgb_to_colorref(COL_AMBER));
+                                draw_text_line(cdc, "!", bx_tag, ry, bx_tag + self.scaled(12), ry + row_h, DT_CENTER);
+                            }
+
+                            // Count right-aligned
+                            let cnt_col = if c_total > 0 && c_found == c_total { COL_GREEN } else { COL_MUTED };
+                            SetTextColor(cdc, rgb_to_colorref(cnt_col));
+                            let cnt = format!("{c_found}/{c_total}");
+                            draw_text_line(cdc, &cnt, sw - 10 - count_w, ry, sw - 10, ry + row_h, DT_RIGHT);
+                        }
+                        ListRow::Marker(mi) => {
+                            let m = &self.data.markers[mi];
+                            let cat = &self.data.categories[m.cat_idx];
+                            let found = self.collected.contains(&m.key);
+                            let row_bg = if self.hovered_row == Some(idx) { COL_ROW_HOVER } else { COL_PANEL };
+                            let icon_sz = self.scaled(16);
+                            let ix = self.scaled(9);
+                            blit_icon(cdc, ix, ry + (row_h - icon_sz) / 2, icons::icon_row(&cat.key), row_bg, icon_sz);
+                            SelectObject(cdc, self.font_small);
+                            SetTextColor(cdc, rgb_to_colorref(if found { COL_GREEN } else { COL_TEXT }));
+                            let label = format!("{} ({})", m.name, cat.name);
+                            draw_text_line(cdc, &label, ix + icon_sz + self.scaled(3), ry, sw - 10, ry + row_h, DT_LEFT | DT_END_ELLIPSIS);
+                        }
                     }
-                    if is_ch_locked {
-                        SetTextColor(hdc, rgb_to_colorref(COL_AMBER));
-                        draw_text_line(hdc, "!", bx_tag, ry, bx_tag + self.scaled(12), ry + row_h, DT_CENTER);
-                    }
-
-                    // Count right-aligned
-                    let cnt_col = if c_total > 0 && c_found == c_total { COL_GREEN } else { COL_MUTED };
-                    SetTextColor(hdc, rgb_to_colorref(cnt_col));
-                    let cnt = format!("{c_found}/{c_total}");
-                    draw_text_line(hdc, &cnt, sw - 10 - count_w, ry, sw - 10, ry + row_h, DT_RIGHT);
-                }
-                ListRow::Marker(mi) => {
-                    let m = &self.data.markers[mi];
-                    let cat = &self.data.categories[m.cat_idx];
-                    let found = self.collected.contains(&m.key);
-                    let row_bg = if self.hovered_row == Some(idx) { COL_ROW_HOVER } else { COL_PANEL };
-                    let icon_sz = self.scaled(16);
-                    let ix = self.scaled(9);
-                    blit_icon(hdc, ix, ry + (row_h - icon_sz) / 2, icons::icon_row(&cat.key), row_bg, icon_sz);
-                    SelectObject(hdc, self.font_small);
-                    SetTextColor(hdc, rgb_to_colorref(if found { COL_GREEN } else { COL_TEXT }));
-                    let label = format!("{} ({})", m.name, cat.name);
-                    draw_text_line(hdc, &label, ix + icon_sz + self.scaled(3), ry, sw - 10, ry + row_h, DT_LEFT | DT_END_ELLIPSIS);
                 }
             }
         }
-
-        SelectClipRgn(hdc, ptr::null_mut());
-        DeleteObject(rgn);
+        if let Some(cdc) = self.rows_cache.as_ref().map(|c| c.dc) {
+            BitBlt(hdc, 0, list_top, sw, rows_h, cdc, 0, 0, SRCCOPY);
+        }
     }
 
     unsafe fn draw_tooltip(&self, hdc: HDC, mi: usize, mx: i32, my: i32, mw: i32, mh: i32, bottom_right: bool) {
@@ -3153,34 +3539,35 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     if state.update_aimed() {
                         dirty = true;
                     }
-                    if state.follow_player
-                        && ((state.cam.center_u - pu).abs() > 1e-6
-                            || (state.cam.center_v - pv).abs() > 1e-6)
-                    {
-                        state.cam.center_u = pu;
-                        state.cam.center_v = pv;
-                        state.cam.clamp();
-                        if state.hovered_marker.is_some() {
-                            let (mx, my) = (state.mouse_x, state.mouse_y);
-                            state.update_hover(mx, my);
-                        }
-                        dirty = true;
-                    }
                 } else {
                     state.auto_followed_session = false;
                     dirty |= state.update_aimed();
                 }
-                let now = Instant::now();
-                let compass_dt = state
-                    .compass_last_tick
-                    .map_or(1.0 / 60.0, |t| (now - t).as_secs_f64().clamp(0.0, 0.1));
-                state.compass_last_tick = Some(now);
-                if state.update_compass_rotation(Some(compass_dt)) {
-                    dirty = true;
-                    if !state.dragging && state.hovered_marker.is_some() {
-                        let (mx, my) = (state.mouse_x, state.mouse_y);
-                        state.update_hover(mx, my);
+                // Follow centering and live compass animation run at display refresh in
+                // advance_smooth_motion(); the timer only handles non-following snaps.
+                let live_follow =
+                    state.compass_rotate && state.follow_player && state.live.player.is_some();
+                if !live_follow {
+                    let now = Instant::now();
+                    let compass_dt = state
+                        .compass_last_tick
+                        .map_or(1.0 / 60.0, |t| (now - t).as_secs_f64().clamp(0.0, 0.1));
+                    state.compass_last_tick = Some(now);
+                    if state.update_compass_rotation(Some(compass_dt)) {
+                        dirty = true;
+                        if !state.dragging && state.hovered_marker.is_some() {
+                            let (mx, my) = (state.mouse_x, state.mouse_y);
+                            state.update_hover(mx, my);
+                        }
                     }
+                }
+                // Also step here so live follow keeps moving inside modal menu/prompt loops,
+                // which block the present loop but still dispatch WM_TIMER.
+                if state.follow_player
+                    && state.live.player.is_some()
+                    && state.advance_smooth_motion()
+                {
+                    dirty = true;
                 }
                 if dirty {
                     state.invalidate();
@@ -3643,6 +4030,17 @@ fn main() {
         compass_last_tick: None,
         aimed_marker: None,
         aim_camera: !progress.aim_with_player,
+        motion_clock: Instant::now(),
+        motion_last_frame: None,
+        motion_player_x: MotionTrack::new(false, 40.0, 0.002),
+        motion_player_y: MotionTrack::new(false, 40.0, 0.002),
+        motion_cam_yaw: MotionTrack::new(true, 0.35, 1e-5),
+        smooth_player: None,
+        smooth_cam_fwd: None,
+        motion_animating: false,
+        frame_buffer: None,
+        rows_rev: 0,
+        rows_cache: None,
     });
 
     state.live.poll();
@@ -3667,20 +4065,53 @@ fn main() {
     let state_ptr = Box::into_raw(Box::new(RefCell::new(*state)));
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-        // ~60 Hz so Follow tracks smoothly; heavier scans inside poll() are time-gated.
+        // ~60 Hz logic/telemetry poll; live-follow frames are paced in the present loop below.
         SetTimer(hwnd, IDT_LIVE_POLL, 16, None);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
 
         let accel = ACCEL { fVirt: 1, key: VK_RETURN as u16, cmd: IDC_FIRST_RESULT as u16 };
         let accel_table = CreateAcceleratorTableW(&accel, 1);
+        let cell = &*state_ptr;
         let mut msg = std::mem::zeroed::<MSG>();
-        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-            if !accel_table.is_null() && TranslateAcceleratorW(hwnd, accel_table, &msg) != 0 {
-                continue;
+        let mut paint_pending = false;
+        'messages: loop {
+            // Drain queued messages; WM_PAINT is coalesced into the paced repaint below.
+            while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) > 0 {
+                if msg.message == WM_QUIT {
+                    break 'messages;
+                }
+                if msg.message == WM_PAINT {
+                    ValidateRect(hwnd, ptr::null());
+                    paint_pending = true;
+                    continue;
+                }
+                if !accel_table.is_null() && TranslateAcceleratorW(hwnd, accel_table, &msg) != 0 {
+                    continue;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            let animating = match cell.try_borrow_mut() {
+                Ok(mut state) => {
+                    let animating = state.advance_smooth_motion();
+                    if animating || paint_pending {
+                        state.invalidate();
+                    }
+                    animating
+                }
+                Err(_) => false,
+            };
+            if animating || paint_pending {
+                paint_pending = false;
+                UpdateWindow(hwnd);
+                // Pace live-follow frames to the compositor's refresh (60/120/144 Hz).
+                if animating && DwmFlush() < 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            } else if WaitMessage() == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         if !accel_table.is_null() {
             DestroyAcceleratorTable(accel_table);
@@ -3894,6 +4325,94 @@ mod font_scale_tests {
         let (done, tw) = step_compass_rotation(held, 1.0, 0.14, tw);
         assert_eq!(done, 1.0);
         assert!(tw.is_none());
+    }
+
+    #[test]
+    fn motion_track_predicts_between_60hz_game_steps_at_144hz() {
+        let mut track = MotionTrack::new(true, 0.35, 1e-5);
+        let rate = 1.5f64; // rad/s camera turn
+        let dt_read = 1.0 / 144.0;
+        let mut max_step_ratio = 0.0f64;
+        let mut min_step_ratio = f64::INFINITY;
+        let mut prev = 0.0;
+        let mut settled = true;
+        // 0.5 s of a steady turn: game memory changes every 1/60 s, read at 144 Hz.
+        for i in 0..72 {
+            let now = i as f64 * dt_read;
+            let game_t = (now * 60.0).floor() / 60.0;
+            let raw = wrap_angle(rate * game_t);
+            track.sample(now, raw);
+            let (shown, s) = track.predict(now, 20.0, 0.01, 2e-4);
+            settled = s;
+            if i >= 36 {
+                let ideal = rate * dt_read;
+                let ratio = (shown - prev) / ideal;
+                max_step_ratio = max_step_ratio.max(ratio);
+                min_step_ratio = min_step_ratio.min(ratio);
+            }
+            prev = shown;
+        }
+        assert!(!settled, "steady turn must keep animating");
+        assert!(max_step_ratio < 1.4, "max step ratio {max_step_ratio}");
+        assert!(min_step_ratio > 0.6, "min step ratio {min_step_ratio}");
+
+        // Position track: stepped 2 m/s walk at 60 Hz predicted at 60 Hz reads.
+        let mut x = MotionTrack::new(false, 40.0, 0.002);
+        let mut shown_x = 0.0;
+        for i in 0..200 {
+            let now = 0.5 + i as f64 / 60.0;
+            let raw = 10.0 + 2.0 * ((now - 0.5) * 60.0).floor() / 60.0;
+            x.sample(now, raw);
+            shown_x = x.predict(now, 250.0, 0.05, 0.002).0;
+        }
+        let expected = 10.0 + 2.0 * 199.0 / 60.0;
+        assert!((shown_x - expected).abs() < 0.1, "shown_x {shown_x} expected {expected}");
+    }
+
+    #[test]
+    fn motion_track_handles_angle_wrap_stops_and_snaps() {
+        let mut yaw = MotionTrack::new(true, 0.35, 1e-5);
+        let mut shown = 0.0;
+        let last_i = 119;
+        for i in 0..=last_i {
+            let now = i as f64 / 144.0;
+            let game_t = (now * 60.0).floor() / 60.0;
+            let raw = wrap_angle(3.0 + 9.0 * game_t);
+            yaw.sample(now, raw);
+            shown = yaw.predict(now, 20.0, 0.01, 2e-4).0;
+        }
+        let base = 3.0 + 9.0 * ((last_i as f64 / 144.0 * 60.0).floor() / 60.0);
+        // Crossing +/-pi stays continuous in unwrapped space (no 2*pi jump);
+        // the display sits near the latest game value with smoothing/prediction offset.
+        assert!(shown > 3.5 && (shown - base).abs() < 0.3, "shown {shown} base {base}");
+
+        // Once the game stops updating, the slope decays and the track settles.
+        let last_raw = wrap_angle(base);
+        let mut settled = false;
+        for j in 1..=90 {
+            let now = last_i as f64 / 144.0 + j as f64 / 144.0;
+            yaw.sample(now, last_raw);
+            let (v, s) = yaw.predict(now, 20.0, 0.01, 2e-4);
+            shown = v;
+            settled = s;
+        }
+        assert!(settled, "stopped camera must settle");
+        assert!((shown - base).abs() < 2e-4, "settled at {shown}, expected {base}");
+
+        // A camera cut (> snap step) jumps straight to the new heading.
+        let cut_raw = 1.0;
+        assert!(yaw.sample(2.0, cut_raw));
+        let (after, _) = yaw.predict(2.0, 20.0, 0.01, 2e-4);
+        let cut_unwrapped = base + shortest_angle_delta(last_raw, cut_raw);
+        assert!((after - cut_unwrapped).abs() < 1e-9, "cut snaps: {after} vs {cut_unwrapped}");
+
+        // Player position teleport snaps the same way.
+        let mut px = MotionTrack::new(false, 40.0, 0.002);
+        px.sample(0.0, 100.0);
+        px.sample(0.01, 100.1);
+        px.sample(0.02, 250.0);
+        let (v, _) = px.predict(0.02, 250.0, 0.05, 0.002);
+        assert!((v - 250.0).abs() < 1e-9, "teleport snaps: {v}");
     }
 
     #[test]
@@ -4166,6 +4685,17 @@ mod state_tests {
             compass_last_tick: None,
             aimed_marker: None,
             aim_camera: false,
+            motion_clock: Instant::now(),
+            motion_last_frame: None,
+            motion_player_x: MotionTrack::new(false, 40.0, 0.002),
+            motion_player_y: MotionTrack::new(false, 40.0, 0.002),
+            motion_cam_yaw: MotionTrack::new(true, 0.35, 1e-5),
+            smooth_player: None,
+            smooth_cam_fwd: None,
+            motion_animating: false,
+            frame_buffer: None,
+            rows_rev: 0,
+            rows_cache: None,
         }
     }
 

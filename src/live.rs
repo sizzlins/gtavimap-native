@@ -53,6 +53,15 @@ pub struct LivePlayer {
     pub v: f64,
 }
 
+/// Cheap read-only sample for the present loop: player world position and the
+/// direct camera forward vector when the rendered camera matrix is readable.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MotionSample {
+    pub x: f64,
+    pub y: f64,
+    pub cam_fwd: Option<(f64, f64)>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SaveInfo {
     pub mission: String,
@@ -440,6 +449,20 @@ impl LiveTracker {
         ok != 0 && read_n == buf.len()
     }
 
+    /// Fast read-only sample of the player position and direct camera heading,
+    /// used by the display-refresh present loop. Heavy scans stay in `poll`.
+    pub fn sample_motion(&self) -> Option<MotionSample> {
+        if self.proc_handle.is_null() {
+            return None;
+        }
+        let ReadStatus::Ok(p) = self.read_live_player() else { return None; };
+        Some(MotionSample {
+            x: p.x,
+            y: p.y,
+            cam_fwd: self.read_memory_cam_fwd(),
+        })
+    }
+
     /// Read the final rendered camera basis directly from game memory (60 Hz).
     fn read_memory_cam_fwd(&self) -> Option<(f64, f64)> {
         if self.proc_handle.is_null() {
@@ -481,7 +504,7 @@ impl LiveTracker {
         self.read_mem(addr, &mut b).then(|| u64::from_le_bytes(b))
     }
 
-    fn read_live_player(&mut self) -> ReadStatus {
+    fn read_live_player(&self) -> ReadStatus {
         let Some(addr) = self.game_base.checked_add(LOCAL_PLAYER_RVA) else {
             return ReadStatus::ProcessGone;
         };
@@ -1618,6 +1641,11 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert!(t.cam_fwd.is_none());
         assert_eq!(t.mod_done, HashSet::new());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unattached_tracker_has_no_motion_sample() {
+        assert!(LiveTracker::new().sample_motion().is_none());
     }
 
     #[test]

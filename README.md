@@ -2,7 +2,7 @@
 
 <h1 align="center">GTAVIMap Native</h1>
 
-<p align="center">A small native Windows companion map (a single ~1 MB <code>.exe</code>, written in Rust with Win32/GDI) for tracking GTA VI collectibles alongside LarpCity and VODKA. It renders on the CPU (0 MB dedicated GPU VRAM, usually 20 to 45 MB of RAM; a maximized 4K view holds more tile cache), so you can <code>Alt+Tab</code> to it on 8 GB GPUs without triggering VRAM spillover.</p>
+<p align="center">A small native Windows companion map (a single under-2 MB <code>.exe</code>, written in Rust with Win32/GDI) for tracking GTA VI collectibles alongside LarpCity and VODKA. It renders on the CPU (0 MB dedicated GPU VRAM, usually 20 to 45 MB of RAM; a maximized 4K view holds more tile cache), so you can <code>Alt+Tab</code> to it on 8 GB GPUs without triggering VRAM spillover.</p>
 
 <p align="center">
   <a href="https://github.com/sizzlins/gtavimap-native/releases/latest"><img src="https://img.shields.io/github/v/release/sizzlins/gtavimap-native?style=for-the-badge&logo=github&label=release&color=B7410E" alt="Latest release"></a>
@@ -35,7 +35,7 @@
 - Permanent places (safehouses, shops, ATMs, hospitals, ...) stay visible with Hide Found on.
 - Syncs your latest `ASAV` save offline: collectibles, hideout luxury watches, completion %, discovered locations, cleared gang operations, and discovered vehicles.
 - With the VISE sync mod, robberies, stunts, gang operations, and owned unique weapons update live from game stats instead of at the next save.
-- Live player position, heading, and the rendered camera orientation come from read-only game memory (60 Hz poll, so Follow and Compass track smoothly); camera yaw falls back to the VISE sync mod when the camera matrix is unavailable. `Follow (G)` turns on by itself once per session.
+- Live player position, heading, and the rendered camera orientation come from read-only game memory. While Following, frames are presented on the display's refresh clock with interpolation between game-frame updates, so Follow and Compass move smoothly; camera yaw falls back to the VISE sync mod when the camera matrix is unavailable. `Follow (G)` turns on by itself once per session.
 
 ### Map
 
@@ -44,7 +44,7 @@
 - Hover a pin for its wrapped description, screenshot (`.webp` or `.jpg`, decoded on the CPU), and distance. `$` marks cash/drug pins, and `!` marks chapter/tool locks.
 - `T` toggles a 250-point breadcrumb trail (`Shift+T` clears it), `N` jumps to the nearest uncollected pin, and `Shift` + right-click drops a custom pin with a route-distance line (`X` clears custom pins).
 - While Following, `A` (auto-open) shows the nearest marker near where you aim in a bottom-right card and rings it on the map. The `Camera ▾` menu chooses whether auto-open and Compass use the camera (game memory first, VISE mod fallback) or your character, and also holds the Compass toggle.
-- `Compass (C)` rotates the map so your look direction points up while following. Toggle it from the `Camera ▾` menu or with `C`; it is off (north-up) by default, freezes when you stop following or drag the map, and turns back to north-up when toggled off. Compass rotation follows the 60 Hz rendered camera matrix directly from game memory; if only the mod's 10 Hz yaw is available it eases toward each new heading at constant speed (0.14 s tween) instead of snapping.
+- `Compass (C)` rotates the map so your look direction points up while following. Toggle it from the `Camera ▾` menu or with `C`; it is off (north-up) by default, freezes when you stop following or drag the map, and turns back to north-up when toggled off. Compass rotation follows the rendered camera matrix directly from game memory every display refresh; if only the mod's 10 Hz yaw is available it eases toward each new heading at constant speed (0.14 s tween) instead of snapping.
 
 ### Waypoint
 

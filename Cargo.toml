@@ -17,6 +17,7 @@ sha2 = { version = "0.10", features = ["compress"] }
 zune-jpeg = "0.4"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
     "Win32_System_Diagnostics_Debug",
@@ -33,7 +34,7 @@ windows-sys = { version = "0.61", features = [
 embed-resource = "3"
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
