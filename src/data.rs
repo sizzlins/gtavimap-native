@@ -2342,4 +2342,339 @@ mod tests {
         let back: UserProgress = serde_json::from_str(&json).unwrap();
         assert_eq!(back.category_presets, presets);
     }
+
+    #[test]
+    fn progress_round_trips_every_field_and_defaults_are_off() {
+        let d = UserProgress::default();
+        assert!(d.collected.is_empty());
+        assert!(d.enabled_categories.is_none());
+        assert!(!d.hide_collected && !d.night_mode && !d.seen_follow_tip);
+        assert!(!d.auto_open && !d.aim_with_player && !d.compass_rotate);
+        assert_eq!((d.center_u, d.center_v, d.zoom), (None, None, None));
+        assert_eq!((d.text_scale, d.waypoint), (1.0, None));
+        assert!(!d.categories_migrated);
+        assert!(d.custom_pins.is_empty() && d.category_presets.is_empty());
+
+        let dir = std::env::temp_dir().join(format!("gtavimap_progress_all_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("progress.json");
+        let mut p = UserProgress::default();
+        p.collected = HashSet::from(["card-1".into(), "watch-2".into()]);
+        p.enabled_categories = Some(HashSet::from(["card".into(), "watch".into()]));
+        p.hide_collected = true;
+        p.night_mode = true;
+        p.center_u = Some(0.25);
+        p.center_v = Some(0.75);
+        p.zoom = Some(12.5);
+        p.seen_follow_tip = true;
+        p.custom_pins = vec![CustomPin { u: 0.1, v: 0.9, label: "Pin 1".into() }];
+        p.auto_open = true;
+        p.aim_with_player = true;
+        p.compass_rotate = true;
+        p.text_scale = 1.75;
+        p.waypoint = Some((1234.5, -678.9));
+        p.categories_migrated = true;
+        p.category_presets = vec![CategoryPreset {
+            name: "Night".into(),
+            categories: vec!["card".into(), "watch".into()],
+        }];
+        p.save(&path).unwrap();
+        let (q, warn) = UserProgress::load(&path);
+        assert!(warn.is_none());
+        assert_eq!(q.collected, p.collected);
+        assert_eq!(q.enabled_categories, p.enabled_categories);
+        assert!(q.hide_collected && q.night_mode && q.seen_follow_tip);
+        assert_eq!((q.center_u, q.center_v, q.zoom), (Some(0.25), Some(0.75), Some(12.5)));
+        assert_eq!(q.custom_pins, p.custom_pins);
+        assert!(q.auto_open && q.aim_with_player && q.compass_rotate);
+        assert_eq!(q.text_scale, 1.75);
+        assert_eq!(q.waypoint, p.waypoint);
+        assert!(q.categories_migrated);
+        assert_eq!(q.category_presets, p.category_presets);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_hex_color_category_meta_and_slug_formatting() {
+        assert_eq!(parse_hex_color("ff8000", 0), 0xFF8000);
+        assert_eq!(parse_hex_color(" #00FF7f ", 0), 0x00FF7F);
+        assert_eq!(parse_hex_color("12345", 0xABCDEF), 0xABCDEF);
+        assert_eq!(parse_hex_color("#GGGGGG", 0xABCDEF), 0xABCDEF);
+        assert_eq!(parse_hex_color("", 0x123456), 0x123456);
+
+        let (cash, reward, note) = category_meta("flamingo", "Collectibles");
+        assert!(cash && reward.contains("Cash") && note.is_empty());
+        let (cash, _, note) = category_meta("watch", "Collectibles");
+        assert!(!cash && note.contains("safes"));
+        assert_eq!(category_meta("unknown", "Crime"), (true, "$ Cash / loot \u{2014} crime activity", ""));
+        assert_eq!(
+            category_meta("unknown", "Activities"),
+            (false, "No cash \u{2014} activity / 100% progress", "")
+        );
+        assert_eq!(category_meta("unknown", "Places"), (false, "", ""));
+
+        assert_eq!(slugify("Hello, World!"), "hello-world");
+        assert_eq!(slugify("  Multiple---Spaces  "), "multiple-spaces");
+        assert_eq!(slugify(""), "");
+        assert_eq!(slugify("A & B 2"), "a-b-2");
+    }
+
+    #[test]
+    fn split_subcategory_handles_weapons_vehicles_gangs_other_and_unknowns() {
+        assert_eq!(
+            split_subcategory("weapon", "Unique Weapon", "Any"),
+            Some(("weapon-unique".into(), "Unique weapons".into()))
+        );
+        assert_eq!(
+            split_subcategory("weapon", "Weapon pickup", "Legendary Pistol"),
+            Some(("weapon-unique".into(), "Unique weapons".into()))
+        );
+        assert_eq!(
+            split_subcategory("weapon", "Weapon pickup", "Regular Pistol"),
+            Some(("weapon-pickup".into(), "Weapon pickups".into()))
+        );
+        assert_eq!(split_subcategory("weapon", "Other", "X"), None);
+        assert_eq!(
+            split_subcategory("vehicle", "Vehicle request", "X"),
+            Some(("vehicle-request".into(), "Vehicle requests".into()))
+        );
+        assert_eq!(
+            split_subcategory("vehicle", "Vehicle spawn", "X"),
+            Some(("vehicle-spawn".into(), "Vehicle spawns".into()))
+        );
+        assert_eq!(split_subcategory("vehicle", "", "X"), None);
+        assert_eq!(
+            split_subcategory("gang", "Gang compound", "X"),
+            Some(("gang-compound".into(), "Gang compounds".into()))
+        );
+        assert_eq!(
+            split_subcategory("other", "Wyman Car", "X"),
+            Some(("other-wyman-car".into(), "Wyman Car".into()))
+        );
+        assert_eq!(split_subcategory("other", "   ", "X"), None);
+        assert_eq!(split_subcategory("card", "Anything", "X"), None);
+    }
+
+    #[test]
+    fn migrate_enabled_categories_expands_legacy_parents_once_and_filters_unknowns() {
+        let cat = |key: &str| Category {
+            key: key.into(),
+            name: key.into(),
+            group: "Other".into(),
+            collectible: false,
+            pays_money: false,
+            reward: "",
+            unlock_note: "",
+            color_rgb: 0,
+            marker_indices: vec![],
+        };
+        let cats = vec![
+            cat("vehicle"),
+            cat("vehicle-spawn"),
+            cat("weapon-unique"),
+            cat("weapon-pickup"),
+            cat("gang-compound"),
+            cat("other-wyman-car"),
+            cat("card"),
+        ];
+        let enabled: HashSet<String> = ["vehicle", "weapon", "gang", "other", "card", "bogus"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let expanded = migrate_enabled_categories(&enabled, &cats, true);
+        assert_eq!(
+            expanded,
+            ["vehicle", "vehicle-spawn", "weapon-unique", "weapon-pickup", "gang-compound", "other-wyman-car", "card"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+        let filtered = migrate_enabled_categories(&enabled, &cats, false);
+        assert_eq!(
+            filtered,
+            ["vehicle", "card"].into_iter().map(String::from).collect()
+        );
+        assert!(migrate_enabled_categories(&HashSet::new(), &cats, true).is_empty());
+    }
+
+    #[test]
+    fn presets_enforce_limit_dedupe_and_case_insensitive_default_names() {
+        let mut presets = Vec::new();
+        let cards = HashSet::from(["card".into()]);
+        for i in 1..=MAX_CATEGORY_PRESETS {
+            assert_eq!(
+                upsert_category_preset(&mut presets, &format!("Preset {i}"), &cards),
+                Ok(false)
+            );
+        }
+        assert!(upsert_category_preset(&mut presets, "One More", &cards).is_err());
+        // Existing names can still be overwritten at the limit.
+        assert_eq!(upsert_category_preset(&mut presets, "PRESET 3", &cards), Ok(true));
+        assert_eq!(presets.len(), MAX_CATEGORY_PRESETS);
+
+        let mut custom = vec![
+            CategoryPreset { name: "preset 1".into(), categories: vec![] },
+            CategoryPreset { name: "Preset 3".into(), categories: vec![] },
+        ];
+        assert_eq!(next_default_preset_name(&custom), "Preset 2");
+        custom.push(CategoryPreset { name: "PRESET 2".into(), categories: vec![] });
+        assert_eq!(next_default_preset_name(&custom), "Preset 4");
+    }
+
+    #[test]
+    fn write_cache_atomic_replaces_file_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let nested = dir.join("a").join("b");
+        let path = nested.join("data.json");
+        write_cache_atomic(&path, b"first");
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        write_cache_atomic(&path, b"second-version");
+        assert_eq!(fs::read(&path).unwrap(), b"second-version");
+        let entries: Vec<_> = fs::read_dir(&nested).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file_name().to_string_lossy(), "data.json");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_or_cache_reads_valid_cached_json_and_rpf_without_network() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_cache_read_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let json_path = dir.join("open_gta6").join("data").join("categories.json");
+        write_cache_atomic(
+            &json_path,
+            br##"{"kinds":[{"key":"custom","name":"Custom","colour":"#112233","group":"Other"}]}"##,
+        );
+        let client = HttpClient::new().unwrap();
+        let cats: RawCategories =
+            fetch_or_cache_json(&client, &dir, "data/categories.json", false).unwrap();
+        assert_eq!(cats.kinds.len(), 1);
+        assert_eq!(cats.kinds[0].key, "custom");
+
+        let rpf_path = dir.join("data").join("gtavi").join("native-test.json");
+        write_cache_atomic(
+            &rpf_path,
+            br#"[{"key":"g1","markers":[{"x":1.0,"y":2.0},{"y":3.0},{"x":4.0}]}]"#,
+        );
+        let groups = fetch_or_cache_rpf(&client, &dir, "native-test.json", false).unwrap();
+        assert_eq!(groups, vec![("g1".to_string(), vec![NativePoint { x: 1.0, y: 2.0, key: String::new() }])]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_map_data_reads_cache_end_to_end_without_snap_sources() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_load_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let data_dir = dir.join("open_gta6").join("data");
+        write_cache_atomic(
+            &data_dir.join("categories.json"),
+            br##"{"kinds":[{"key":"customtest","name":"Custom Test","colour":"#112233","group":"Other"}]}"##,
+        );
+        write_cache_atomic(
+            &data_dir.join("locations.json"),
+            br#"[{"id":"custom-1","kind":"customtest","x":500.0,"y":500.0,"name":"Cache Pin","description":"hello"}]"#,
+        );
+        let client = Arc::new(HttpClient::new().unwrap());
+        let map = load_map_data(client, &dir, false).unwrap();
+        assert_eq!(map.categories.len(), 1);
+        assert_eq!(map.categories[0].key, "customtest");
+        assert_eq!(map.categories[0].color_rgb, 0x112233);
+        assert_eq!(map.markers.len(), 1);
+        assert_eq!(map.markers[0].key, "custom-1");
+        assert_eq!(map.markers[0].name, "Cache Pin");
+        assert_eq!(map.markers[0].desc, "hello");
+        assert!(map.warning.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn card_probe_and_native_identity_helpers_cover_variants_and_edges() {
+        let probe = parse_card_probe("Los Santos Corkers card: Victor Maravilla (Standard)").unwrap();
+        assert_eq!(probe.team_prefix, Some("card_corkers_"));
+        assert_eq!(probe.player_key, "victormaravilla");
+        assert_eq!(probe.color_key.as_deref(), Some("standard"));
+        let native = parse_native_card("card_corkers_victor_maravilla_standard").unwrap();
+        assert_eq!((native.team_prefix, native.player_key.as_str(), native.color_key.as_str()),
+            ("card_corkers_", "victormaravilla", "standard"));
+        assert!(card_identity_matches(&probe, &native));
+        let wrong_color = parse_native_card("card_corkers_victor_maravilla_gold").unwrap();
+        assert!(!card_identity_matches(&probe, &wrong_color));
+        let plain = parse_card_probe("Victor Maravilla").unwrap();
+        assert!(plain.team_prefix.is_none() && plain.color_key.is_none());
+        assert!(card_identity_matches(&plain, &native));
+        // Team prefix and XX set delimiter both parse.
+        assert_eq!(
+            parse_card_probe("Legends of Ratface card: Wokester (Purple)").unwrap().color_key.as_deref(),
+            Some("purple")
+        );
+        assert_eq!(
+            parse_card_probe("The Los Santos Corkers card: Victor Maravilla").unwrap().team_prefix,
+            Some("card_corkers_")
+        );
+        // Leading "The" in native player keys is stripped; two-word colours are combined.
+        let leading = parse_native_card("card_ed_comics_the_fornicator_bright_orange").unwrap();
+        assert_eq!(leading.color_key, "brightorange");
+        assert_eq!(leading.player_key, "fornicator");
+        // Malformed names are rejected.
+        assert!(parse_card_probe("Plain thing").is_some());
+        assert!(parse_card_probe("Some card seller").is_none());
+        assert!(parse_card_probe("Los Santos Corkers card: ").is_none());
+        assert!(parse_native_card("unknown_team_player_standard").is_none());
+        assert!(parse_native_card("card_corkers_only").is_none());
+        assert_eq!(split_player_color("Wokester (Purple)"), ("Wokester", Some("Purple")));
+        assert_eq!(split_player_color("Wokester"), ("Wokester", None));
+        assert_eq!(split_player_color("Wokester ()"), ("Wokester ()", None));
+    }
+
+    #[test]
+    fn clean_card_pins_drops_rng_when_loot_category_is_absent_and_snap_skips_bad_points() {
+        let kinds = vec![RawKind {
+            key: "card".into(),
+            name: "Collectible cards".into(),
+            colour: "#ffd166".into(),
+            group: "Collectibles".into(),
+        }];
+        let locs = vec![RawLocation {
+            id: "card-rng-no-loot".into(),
+            kind: "card".into(),
+            x: 500.0,
+            y: 500.0,
+            name: "Backyard Wrestling card: Katie K".into(),
+            item_type: "Collectible card".into(),
+            description: "Inside a yellow box behind the house.".into(),
+            area: "".into(),
+            region: "".into(),
+            screenshot: None,
+        }];
+        let mut data = build_map_data(&kinds, &locs);
+        assert_eq!(data.markers.len(), 1);
+        assert!(data.markers[0].rng_warning);
+        clean_card_pins(&mut data);
+        assert!(data.markers.is_empty());
+        assert_eq!(data.qa.cards_dropped, 1);
+        assert!(data.categories[0].marker_indices.is_empty());
+
+        let m = Marker {
+            key: "m".into(),
+            cat_idx: 0,
+            name: "M".into(),
+            area: String::new(),
+            desc: String::new(),
+            screenshot: String::new(),
+            rng_warning: false,
+            pays_money: false,
+            game_x: 10.0,
+            game_y: 20.0,
+            u: 0.5,
+            v: 0.5,
+        };
+        assert!(!apply_snap(&mut [m.clone()][..], 0, &NativePoint { x: f64::NAN, y: 0.0, key: String::new() }));
+        // Normally unreachable because snap_category_1to1 filters finite distances.
+        let mut markers = vec![m.clone(), m.clone()];
+        let pts = vec![NativePoint { x: 10.0, y: 20.0, key: String::new() }];
+        assert_eq!(snap_category_1to1(&mut markers, &[0, 1], &pts, 25.0), 1);
+        assert!(!apply_snap(&mut [m][..], 0, &NativePoint { x: f64::NAN, y: 0.0, key: String::new() }));
+    }
 }

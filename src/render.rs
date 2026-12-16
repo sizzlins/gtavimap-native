@@ -764,13 +764,67 @@ impl RotatedViewClip {
     }
 }
 
-#[inline]
-fn lerp_rgb(a: u32, b: u32, t: u32) -> u32 {
+#[inline(always)]
+fn blend_rgb(a: u32, b: u32, t: u32) -> u32 {
     let inv = 256 - t;
-    let r = (((a >> 16) & 0xFF) * inv + ((b >> 16) & 0xFF) * t) >> 8;
-    let g = (((a >> 8) & 0xFF) * inv + ((b >> 8) & 0xFF) * t) >> 8;
-    let bl = ((a & 0xFF) * inv + (b & 0xFF) * t) >> 8;
-    (r << 16) | (g << 8) | bl
+    // R and B share 16-bit lanes (no carry at t <= 256); G stays separate.
+    let rb = (((a & 0x00FF_00FF) * inv + (b & 0x00FF_00FF) * t) >> 8) & 0x00FF_00FF;
+    let g = ((((a >> 8) & 0xFF) * inv + ((b >> 8) & 0xFF) * t) >> 8) & 0xFF;
+    rb | (g << 8)
+}
+
+fn resample_threads() -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    (*CORES.get_or_init(|| {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+    }))
+    .clamp(1, 8)
+}
+
+/// Fixed-point 16.16 bilinear rows of the rotated resample (split across threads).
+/// Q16 stepping avoids per-pixel float floor/snap; packed RGB blending keeps the
+/// inner loop integer-only (~4x faster than the old float sampler single-threaded).
+#[allow(clippy::too_many_arguments)]
+fn resample_rows(
+    dst: &mut [u32],
+    w: usize,
+    rows: usize,
+    src: &[u32],
+    side: usize,
+    mut sx_row: i64,
+    mut sy_row: i64,
+    sin_sc: i64,
+    cos_sc: i64,
+    bg: u32,
+) {
+    let max_i = (side - 1) as i64;
+    for y in 0..rows {
+        let row = &mut dst[y * w..(y + 1) * w];
+        let (mut sx, mut sy) = (sx_row, sy_row);
+        for out in row {
+            let x0 = sx >> 16;
+            let y0 = sy >> 16;
+            if x0 < 0 || y0 < 0 || x0 > max_i || y0 > max_i {
+                *out = bg;
+            } else {
+                let x0u = x0 as usize;
+                let y0u = y0 as usize;
+                let x1u = if x0u < side - 1 { x0u + 1 } else { x0u };
+                let y1u = if y0u < side - 1 { y0u + 1 } else { y0u };
+                let tx = ((sx >> 8) & 0xFF) as u32;
+                let ty = ((sy >> 8) & 0xFF) as u32;
+                let r0 = y0u * side;
+                let r1 = y1u * side;
+                let top = blend_rgb(src[r0 + x0u], src[r0 + x1u], tx);
+                let bot = blend_rgb(src[r1 + x0u], src[r1 + x1u], tx);
+                *out = blend_rgb(top, bot, ty);
+            }
+            sx += cos_sc;
+            sy -= sin_sc;
+        }
+        sx_row += sin_sc;
+        sy_row += cos_sc;
+    }
 }
 
 /// Bilinearly sample a north-up square buffer into a viewport rotated clockwise by `rotation`.
@@ -790,42 +844,41 @@ fn resample_rotated(
     let (sin, cos) = rotation.sin_cos();
     let dx0 = 0.5 - w as f64 * 0.5;
     let dy0 = 0.5 - h as f64 * 0.5;
-    let (wx0, wy0) = (dx0 * cos + dy0 * sin, -dx0 * sin + dy0 * cos);
+    let wx0 = dx0 * cos + dy0 * sin;
+    let wy0 = -dx0 * sin + dy0 * cos;
     let base = side as f64 * 0.5 - 0.5;
-    let max = (side - 1) as f64;
-    let snap = |v: f64| {
-        let r = v.round();
-        if (v - r).abs() < 1e-6 { r } else { v }
+    let scale = 65536.0;
+    let sin_sc = (sin * scale).round() as i64;
+    let cos_sc = (cos * scale).round() as i64;
+    let sx0 = ((base + wx0) * scale).round() as i64;
+    let sy0 = ((base + wy0) * scale).round() as i64;
+    let threads = if w.saturating_mul(h) >= 400_000 {
+        resample_threads()
+    } else {
+        1
     };
-    for y in 0..h {
-        let yf = y as f64;
-        let mut wx = wx0 + yf * sin;
-        let mut wy = wy0 + yf * cos;
-        let row = &mut dst[y * w..(y + 1) * w];
-        for out in row {
-            let sx = snap(base + wx);
-            let sy = snap(base + wy);
-            if sx < 0.0 || sy < 0.0 || sx > max || sy > max {
-                *out = bg;
-            } else {
-                let x0f = sx.floor();
-                let y0f = sy.floor();
-                let x0 = x0f as usize;
-                let y0 = y0f as usize;
-                let x1 = (x0 + 1).min(side - 1);
-                let y1 = (y0 + 1).min(side - 1);
-                let tx = (((sx - x0f) * 256.0) as u32).min(256);
-                let ty = (((sy - y0f) * 256.0) as u32).min(256);
-                let r0 = y0 * side;
-                let r1 = y1 * side;
-                let top = lerp_rgb(src[r0 + x0], src[r0 + x1], tx);
-                let bot = lerp_rgb(src[r1 + x0], src[r1 + x1], tx);
-                *out = lerp_rgb(top, bot, ty);
-            }
-            wx += cos;
-            wy -= sin;
-        }
+    if threads <= 1 {
+        resample_rows(dst, w, h, src, side, sx0, sy0, sin_sc, cos_sc, bg);
+        return;
     }
+    let rows_per = h.div_ceil(threads);
+    // shortcut: threads spawn per rotated paint (up to 8); use a persistent
+    // pool if frame profiling ever shows spawn overhead.
+    std::thread::scope(|scope| {
+        let mut rest = dst;
+        let mut y = 0;
+        while y < h {
+            let rows = (h - y).min(rows_per);
+            let (chunk, tail) = rest.split_at_mut(rows * w);
+            rest = tail;
+            let sx_row = sx0 + sin_sc * y as i64;
+            let sy_row = sy0 + cos_sc * y as i64;
+            scope.spawn(move || {
+                resample_rows(chunk, w, rows, src, side, sx_row, sy_row, sin_sc, cos_sc, bg)
+            });
+            y += rows;
+        }
+    });
 }
 
 /// Convert 0x00RRGGBB to Win32 COLORREF (0x00BBGGRR).
@@ -1068,6 +1121,18 @@ mod tests {
     }
 
     #[test]
+    fn blend_rgb_interpolates_channels_independently() {
+        let a = 0x0010_8040;
+        let b = 0x00F0_20C0;
+        assert_eq!(blend_rgb(a, b, 0), a);
+        assert_eq!(blend_rgb(a, b, 256), b);
+        let mid = blend_rgb(a, b, 128);
+        assert_eq!((mid >> 16) & 0xFF, 0x80);
+        assert_eq!((mid >> 8) & 0xFF, 0x50);
+        assert_eq!(mid & 0xFF, 0x80);
+    }
+
+    #[test]
     fn rotated_resample_turns_source_pixels_and_keeps_center() {
         let src: Vec<u32> = (0..16)
             .map(|i| {
@@ -1206,5 +1271,297 @@ mod tests {
         unfound_only.resize(64, 64);
         unfound_only.draw_pin(32, 32, 2, icon_row("card"), false);
         assert_eq!(both.pixels[32 * 64 + 32], unfound_only.pixels[32 * 64 + 32]);
+    }
+
+    #[test]
+    fn parallel_resample_matches_single_thread_rows_bit_for_bit() {
+        let (w, h) = (1000usize, 400usize); // 400k pixels crosses the worker threshold
+        assert!(w * h >= 400_000);
+        let side = ((w as f64).hypot(h as f64)).ceil() as usize + 2;
+        let src: Vec<u32> = (0..side * side)
+            .map(|i| ((i as u64 * 2654435761u64) as u32) & 0x00FF_FFFF)
+            .collect();
+        let rotation = 0.73f64;
+        let bg = 0x0012_3456;
+        let mut got = vec![0u32; w * h];
+        resample_rotated(&mut got, w, h, &src, side, rotation, bg);
+
+        let (sin, cos) = rotation.sin_cos();
+        let dx0 = 0.5 - w as f64 * 0.5;
+        let dy0 = 0.5 - h as f64 * 0.5;
+        let wx0 = dx0 * cos + dy0 * sin;
+        let wy0 = -dx0 * sin + dy0 * cos;
+        let base = side as f64 * 0.5 - 0.5;
+        let scale = 65536.0;
+        let mut want = vec![0u32; w * h];
+        resample_rows(
+            &mut want,
+            w,
+            h,
+            &src,
+            side,
+            ((base + wx0) * scale).round() as i64,
+            ((base + wy0) * scale).round() as i64,
+            (sin * scale).round() as i64,
+            (cos * scale).round() as i64,
+            bg,
+        );
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn rotated_clip_keeps_center_and_rejects_corner_tiles() {
+        let clip = RotatedViewClip::new(100.0, 100.0, std::f64::consts::FRAC_PI_4);
+        // Center tile at (0,0) relative to camera center.
+        assert!(clip.tile_hits(50, 50, 100, 10.0, 1000.0, 0.5, 0.5));
+        // Corner of the north-up bounding square is far outside the rotated view.
+        assert!(!clip.tile_hits(0, 0, 100, 10.0, 1000.0, 0.5, 0.5));
+        assert!(!clip.tile_hits(99, 0, 100, 10.0, 1000.0, 0.5, 0.5));
+    }
+
+    #[test]
+    fn rotated_markers_draw_at_projected_positions_and_near_edges() {
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0, rotation: 0.9 };
+        let (w, h) = (64usize, 64usize);
+        let mk = |key: &str, u: f64, v: f64| {
+            use crate::data::{Category, Marker};
+            (
+                Category {
+                    key: "card".into(),
+                    name: "Cards".into(),
+                    group: "Collectibles".into(),
+                    collectible: true,
+                    pays_money: false,
+                    reward: "",
+                    unlock_note: "",
+                    color_rgb: 0xFF0000,
+                    marker_indices: vec![0, 1],
+                },
+                vec![
+                    Marker {
+                        key: key.into(),
+                        cat_idx: 0,
+                        name: key.into(),
+                        area: String::new(),
+                        desc: String::new(),
+                        screenshot: String::new(),
+                        rng_warning: false,
+                        pays_money: false,
+                        game_x: 0.0,
+                        game_y: 0.0,
+                        u,
+                        v,
+                    },
+                    Marker {
+                        key: "edge".into(),
+                        cat_idx: 0,
+                        name: "edge".into(),
+                        area: String::new(),
+                        desc: String::new(),
+                        screenshot: String::new(),
+                        rng_warning: false,
+                        pays_money: false,
+                        game_x: 0.0,
+                        game_y: 0.0,
+                        u: cam.viewport_to_uv(1.0, 1.0, w as f64, h as f64).0,
+                        v: cam.viewport_to_uv(1.0, 1.0, w as f64, h as f64).1,
+                    },
+                ],
+            )
+        };
+        let (u, v) = cam.viewport_to_uv(48.0, 28.0, w as f64, h as f64);
+        let (cat, markers) = mk("center", u, v);
+        let data = MapData {
+            categories: vec![cat],
+            markers,
+            warning: None,
+            qa: Default::default(),
+            key_aliases: std::collections::HashMap::new(),
+        };
+        let enabled = HashSet::from(["card".into()]);
+        let collected = HashSet::from(["center".into(), "edge".into()]);
+        let mut c = PixelCanvas::new();
+        c.resize(w, h);
+        c.draw_markers(&cam, &data, &enabled, &collected, false, None, None);
+        assert_ne!(c.pixels[28 * w + 48], DAY_BG, "found marker at rotated projection");
+        assert_ne!(c.pixels[1 * w + 1], DAY_BG, "near-edge marker still painted after rotation");
+    }
+
+    #[test]
+    fn hide_found_and_selected_hovered_marker_rules() {
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0, rotation: 0.0 };
+        let data = one_marker_data("card", "Collectibles");
+        let enabled = HashSet::from(["card".into()]);
+        let collected = HashSet::from(["m1".into()]);
+
+        // Found collectible hidden by Hide Found.
+        let mut hidden = PixelCanvas::new();
+        hidden.resize(64, 64);
+        hidden.draw_markers(&cam, &data, &enabled, &collected, true, None, None);
+        assert_eq!(hidden.pixels[32 * 64 + 32], DAY_BG);
+
+        // Hovered found collectible is still hidden under Hide Found.
+        let mut hovered = PixelCanvas::new();
+        hovered.resize(64, 64);
+        hovered.draw_markers(&cam, &data, &enabled, &collected, true, Some(0), None);
+        assert_eq!(hovered.pixels[32 * 64 + 32], DAY_BG);
+
+        // Selected found collectible stays visible with its selection ring.
+        let mut selected = PixelCanvas::new();
+        selected.resize(64, 64);
+        selected.draw_markers(&cam, &data, &enabled, &collected, true, None, Some(0));
+        assert_ne!(selected.pixels[32 * 64 + 32], DAY_BG);
+        assert_eq!(selected.pixels[32 * 64 + 42], 0x00FF_FFFF);
+
+        // Hovered unfound collectible has a white radius-14 ring + pin.
+        let empty = HashSet::new();
+        let mut hovered_unfound = PixelCanvas::new();
+        hovered_unfound.resize(64, 64);
+        hovered_unfound.draw_markers(&cam, &data, &enabled, &empty, false, Some(0), None);
+        if hovered_unfound.pixels[32 * 64 + 46] != 0x00FF_FFFF {
+            // The pin may paint over the rightmost ring pixel at small radii; try the diagonal.
+            assert_eq!(hovered_unfound.pixels[(32 - 10) * 64 + (32 + 10)], 0x00FF_FFFF);
+        }
+    }
+
+    #[test]
+    fn custom_pins_draw_route_and_clip_offscreen_pins() {
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0, rotation: 0.0 };
+        let dx = 20.0 / cam.world_pixels();
+        let mut c = PixelCanvas::new();
+        c.resize(128, 64);
+        c.draw_custom_pins(
+            &cam,
+            &[
+                CustomPin { u: 0.5 - dx, v: 0.5, label: "A".into() },
+                CustomPin { u: 0.5 + dx, v: 0.5, label: "B".into() },
+            ],
+        );
+        assert_eq!(c.pixels[32 * 128 + 64], 0x00E8_79F9, "route line between pins");
+        assert_eq!(c.pixels[32 * 128 + 44], 0x00FF_FFFF, "pin A center");
+        assert_eq!(c.pixels[32 * 128 + 84], 0x00FF_FFFF, "pin B center");
+
+        let mut off = PixelCanvas::new();
+        off.resize(64, 64);
+        off.draw_custom_pins(
+            &cam,
+            &[CustomPin { u: 5.0, v: 5.0, label: "off".into() }],
+        );
+        assert!(off.pixels.iter().all(|&p| p == DAY_BG));
+    }
+
+    #[test]
+    fn rgb_to_colorref_swaps_red_and_blue_channels() {
+        assert_eq!(rgb_to_colorref(0x0011_2233), 0x0033_2211);
+        assert_eq!(rgb_to_colorref(0x00FF_8040), 0x0040_80FF);
+    }
+
+    #[test]
+    fn player_arrow_rotates_with_camera_for_other_headings() {
+        let mut c = PixelCanvas::new();
+        c.resize(64, 64);
+        let cam = Camera {
+            center_u: 0.5,
+            center_v: 0.5,
+            zoom: 12.0,
+            rotation: crate::coords::heading_rotation(0.0, 1.0),
+        };
+        let north = LivePlayer {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            fwd_x: 0.0,
+            fwd_y: 1.0,
+            u: 0.5,
+            v: 0.5,
+        };
+        c.draw_player(&cam, &north);
+        assert_eq!(c.pixels[20 * 64 + 32], 0x00FF_FFFF, "north with red rotation ticks up");
+        let cam_west = Camera {
+            rotation: crate::coords::heading_rotation(-1.0, 0.0),
+            ..cam
+        };
+        let west = LivePlayer { fwd_x: -1.0, fwd_y: 0.0, ..north };
+        let mut c2 = PixelCanvas::new();
+        c2.resize(64, 64);
+        c2.draw_player(&cam_west, &west);
+        assert_eq!(c2.pixels[20 * 64 + 32], 0x00FF_FFFF, "west with red rotation ticks up");
+    }
+
+    #[test]
+    fn draw_tiles_paints_cached_tile_north_up_and_rotates_with_camera() {
+        let key = TileKey {
+            night: false,
+            z: 8,
+            x: crate::coords::ORIGIN_X,
+            y: crate::coords::ORIGIN_Y,
+        };
+        let mut pixels = vec![0u32; 256 * 256];
+        for y in 0..256 {
+            for x in 0..256 {
+                pixels[y * 256 + x] = if x < 128 { 0x00FF_0000 } else { 0x0000_00FF };
+            }
+        }
+        let tiles = TileManager::test_new_with_tiles(vec![(
+            key,
+            std::sync::Arc::new(DecodedTile { width: 256, height: 256, pixels }),
+        )]);
+        let mut c = PixelCanvas::new();
+        c.resize(64, 64);
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 8.0, rotation: 0.0 };
+        c.draw_tiles(&cam, &tiles, false);
+        assert_eq!(c.pixels[32 * 64 + 16], 0x00FF_0000);
+        assert_eq!(c.pixels[32 * 64 + 48], 0x0000_00FF);
+        assert!(c.rot_canvas.is_none());
+
+        let rotated = Camera { rotation: std::f64::consts::FRAC_PI_2, ..cam };
+        c.draw_tiles(&rotated, &tiles, false);
+        assert_eq!(c.pixels[16 * 64 + 32], 0x00FF_0000, "left/west half rotates to top");
+        assert_eq!(c.pixels[48 * 64 + 32], 0x0000_00FF, "right/east half rotates to bottom");
+        assert!(c.rot_canvas.is_some());
+
+        c.draw_tiles(&cam, &tiles, false);
+        assert!(c.rot_canvas.is_none(), "north-up releases the scratch canvas");
+
+        // Night tiles have their own cache key; a day-only cache falls back to background.
+        c.draw_tiles(&cam, &tiles, true);
+        assert!(c.pixels.iter().all(|&p| p == NIGHT_BG));
+    }
+
+    #[test]
+    fn draw_tiles_falls_back_to_parent_tile_while_children_download() {
+        const A: u32 = 0x00AA_1100;
+        const B: u32 = 0x0011_BB00;
+        const C: u32 = 0x0000_22CC;
+        const D: u32 = 0x00DD_CC00;
+        let parent = TileKey {
+            night: false,
+            z: 8,
+            x: crate::coords::ORIGIN_X,
+            y: crate::coords::ORIGIN_Y,
+        };
+        let mut pixels = vec![0u32; 256 * 256];
+        for y in 0..256 {
+            for x in 0..256 {
+                pixels[y * 256 + x] = match (x < 128, y < 128) {
+                    (true, true) => A,
+                    (false, true) => B,
+                    (true, false) => C,
+                    (false, false) => D,
+                };
+            }
+        }
+        let tiles = TileManager::test_new_with_tiles(vec![(
+            parent,
+            std::sync::Arc::new(DecodedTile { width: 256, height: 256, pixels }),
+        )]);
+        let mut c = PixelCanvas::new();
+        c.resize(64, 64);
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 9.0, rotation: 0.0 };
+        c.draw_tiles(&cam, &tiles, false);
+        assert_eq!(c.pixels[16 * 64 + 16], A, "top-left child samples parent top-left");
+        assert_eq!(c.pixels[16 * 64 + 48], B, "top-right child samples parent top-right");
+        assert_eq!(c.pixels[48 * 64 + 16], C, "bottom-left child samples parent bottom-left");
+        assert_eq!(c.pixels[48 * 64 + 48], D, "bottom-right child samples parent bottom-right");
     }
 }

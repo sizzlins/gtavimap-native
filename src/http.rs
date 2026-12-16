@@ -179,3 +179,24 @@ impl Drop for HttpClient {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_wide_encodes_utf16_with_nul_terminator() {
+        assert_eq!(to_wide(""), vec![0u16]);
+        assert_eq!(to_wide("GET"), vec![b'G' as u16, b'E' as u16, b'T' as u16, 0]);
+        let wide = to_wide("é✓");
+        assert_eq!(&wide[..wide.len() - 1], "é✓".encode_utf16().collect::<Vec<_>>().as_slice());
+        assert_eq!(*wide.last().unwrap(), 0);
+    }
+
+    #[test]
+    fn client_initializes_and_rejects_empty_host_without_network() {
+        let client = HttpClient::new().expect("WinHTTP session opens");
+        let err = client.get_https("", "/").unwrap_err();
+        assert!(err.contains("WinHttpConnect") || err.contains("WinHttpOpen"), "{err}");
+    }
+}

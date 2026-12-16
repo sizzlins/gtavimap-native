@@ -7,7 +7,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::{Duration, Instant, SystemTime};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+    STILL_ACTIVE,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -18,8 +21,8 @@ use windows_sys::Win32::System::Memory::{
     PAGE_READWRITE, PAGE_WRITECOPY,
 };
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 
 /// Supported runner executables (VODKA and upstream LarpCity).
@@ -31,6 +34,10 @@ const BUILD_1_0_2_1_PE_IMAGE_SIZE: u32 = 184_995_840; // 0x0B06_D000
 const LOCAL_PLAYER_RVA: usize = 0x0ab5_6e38;
 /// CCollectableManager* singleton RVA for build 1.0.2.1 (from COLLECTABLE::_COLLECTABLE_GET_NUM_FOUND).
 const COLLECTABLE_MGR_RVA: usize = 0x09dc_62b8;
+/// Final rendered camera frame in `.data` for build 1.0.2.1 (`0x14A02CF40`).
+/// `CAMERA::GET_FINAL_RENDERED_CAM_ROT` (impl `0x03CE1A50` -> `0x0520BD90`)
+/// reads this basis; its first row is `[cos yaw, sin yaw, 0]` in RAGE radians.
+const FINAL_RENDERED_CAM_BASIS_RVA: usize = 0x0A02_CF40;
 const ENTITY_TYPE_PED: u8 = 3;
 const SAVE_TITLE_SUBDIR: &str = r"saves\0009000000000001\00000000-0000-0000-0000-00007952987a";
 
@@ -77,9 +84,14 @@ pub struct LiveTracker {
     last_collectible_scan: Option<Instant>,
     mod_file: Option<PathBuf>,
     mod_file_mtime: Option<SystemTime>,
-    attached_at: Option<SystemTime>,
-    /// Unit camera forward (East, North) from the mod's `cam_yaw`, written this game session.
+    /// Lower bound for mod writes from the current game session (game process
+    /// start time, or attach time if the process timestamp is unavailable).
+    session_started_at: Option<SystemTime>,
+    /// Unit camera forward (East, North), read from the rendered camera matrix
+    /// every poll when available; falls back to the mod's `cam_yaw`.
     pub cam_fwd: Option<(f64, f64)>,
+    /// True once `cam_fwd` came from the 60 Hz game-memory camera matrix.
+    pub cam_fwd_direct: bool,
     /// Waypoint the mod last reported: outer `None` = no report yet (old mod
     /// or mod absent), `Some(None)` = game has no destination,
     /// `Some(Some((x, y)))` = active destination in game-world metres.
@@ -150,8 +162,9 @@ impl LiveTracker {
             game_running: false,
             mod_file: None,
             mod_file_mtime: None,
-            attached_at: None,
+            session_started_at: None,
             cam_fwd: None,
+            cam_fwd_direct: false,
             mod_waypoint: None,
             mod_done: HashSet::new(),
             mod_done_dirty: false,
@@ -177,8 +190,9 @@ impl LiveTracker {
         self.live_found_dirty = false;
         self.game_running = false;
         self.access_denied = false;
-        self.attached_at = None;
+        self.session_started_at = None;
         self.cam_fwd = None;
+        self.cam_fwd_direct = false;
         self.mod_waypoint = None;
         self.mod_done.clear();
         self.mod_file_mtime = None;
@@ -266,6 +280,10 @@ impl LiveTracker {
                     changed = true;
                 }
             }
+            if !self.proc_handle.is_null() {
+                let sample = self.read_memory_cam_fwd();
+                changed |= self.apply_memory_cam_sample(sample);
+            }
         }
 
         // 2. Save header watcher (works whether game is running or closed)
@@ -305,9 +323,9 @@ impl LiveTracker {
                                         self.mod_done_dirty = true;
                                     }
                                 }
-                                let fresh = self.attached_at.is_some_and(|a| mtime >= a);
+                                let fresh = self.session_started_at.is_some_and(|a| mtime >= a);
                                 let cam_fwd = parse_mod_cam_yaw_value(&v).filter(|_| fresh).map(yaw_to_fwd);
-                                if cam_fwd != self.cam_fwd {
+                                if !self.cam_fwd_direct && cam_fwd != self.cam_fwd {
                                     self.cam_fwd = cam_fwd;
                                     changed = true;
                                 }
@@ -404,7 +422,7 @@ impl LiveTracker {
             self.larp_root = Some(r);
         }
         self.game_running = true;
-        self.attached_at = Some(SystemTime::now());
+        self.session_started_at = Some(process_start_time(handle).unwrap_or_else(SystemTime::now));
         true
     }
 
@@ -420,6 +438,42 @@ impl LiveTracker {
             )
         };
         ok != 0 && read_n == buf.len()
+    }
+
+    /// Read the final rendered camera basis directly from game memory (60 Hz).
+    fn read_memory_cam_fwd(&self) -> Option<(f64, f64)> {
+        if self.proc_handle.is_null() {
+            return None;
+        }
+        let addr = self.game_base.checked_add(FINAL_RENDERED_CAM_BASIS_RVA)?;
+        let mut bytes = [0u8; 8];
+        if !self.read_mem(addr, &mut bytes) {
+            return None;
+        }
+        cam_matrix_row0_to_fwd(&bytes)
+    }
+
+    /// Apply one direct camera sample from game memory. `None` (zero, corrupt,
+    /// or unreadable matrix) drops a previous direct heading and forces the mod
+    /// file to be re-read this poll, so the `cam_yaw` fallback takes over.
+    fn apply_memory_cam_sample(&mut self, sample: Option<(f64, f64)>) -> bool {
+        match sample {
+            Some(fwd) => {
+                self.cam_fwd_direct = true;
+                if self.cam_fwd != Some(fwd) {
+                    self.cam_fwd = Some(fwd);
+                    return true;
+                }
+            }
+            None if self.cam_fwd_direct => {
+                self.cam_fwd_direct = false;
+                self.cam_fwd = None;
+                self.mod_file_mtime = None;
+                return true;
+            }
+            None => {}
+        }
+        false
     }
 
     fn read_u64(&self, addr: usize) -> Option<u64> {
@@ -634,6 +688,18 @@ fn yaw_to_fwd(yaw_deg: f64) -> (f64, f64) {
     (-r.sin(), r.cos())
 }
 
+/// First basis row of the rendered camera frame is `[cos yaw, sin yaw, 0]`
+/// in RAGE radians; convert it to a unit forward vector (East, North).
+fn cam_matrix_row0_to_fwd(bytes: &[u8; 8]) -> Option<(f64, f64)> {
+    let m00 = f32::from_le_bytes(bytes[0..4].try_into().ok()?) as f64;
+    let m01 = f32::from_le_bytes(bytes[4..8].try_into().ok()?) as f64;
+    let len = m00.hypot(m01);
+    if !m00.is_finite() || !m01.is_finite() || !(0.5..=1.5).contains(&len) {
+        return None;
+    }
+    Some((-m01 / len, m00 / len))
+}
+
 /// Inspect the first 4 bytes of `CCollectable::GetNumFound` (`vtable + 0x20`):
 /// - `0F B6 41 20`: `movzx eax, byte ptr [rcx+0x20]; and eax, 1; ret` (Unique collectables)
 /// - `8B 41 28 ..`: `mov eax, [rcx+0x28]; ret` (Infinite/counted collectables)
@@ -680,6 +746,38 @@ enum ReadStatus {
 #[inline]
 fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
+}
+
+/// Windows FILETIME (100 ns ticks since 1601 UTC) to `SystemTime`.
+fn filetime_to_system_time(ft: FILETIME) -> Option<SystemTime> {
+    const WINDOWS_TO_UNIX_100NS: u64 = 116_444_736_000_000_000;
+    let ticks = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+    let unix_ticks = ticks.checked_sub(WINDOWS_TO_UNIX_100NS)?;
+    let nanos = unix_ticks.checked_mul(100)?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(nanos))
+}
+
+fn process_start_time(handle: HANDLE) -> Option<SystemTime> {
+    let (mut creation, mut exit, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    let ok = unsafe {
+        GetProcessTimes(
+            handle,
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        None
+    } else {
+        filetime_to_system_time(creation)
+    }
 }
 
 fn read_f32_le(b: &[u8], off: usize) -> f32 {
@@ -1090,6 +1188,14 @@ fn read_latest_save(larp_root: &Path, title_id: &str) -> Option<SaveInfo> {
 }
 
 #[cfg(test)]
+impl LiveTracker {
+    pub(crate) fn test_set_mod_roots(&mut self, mod_file: Option<PathBuf>, larp_root: Option<PathBuf>) {
+        self.mod_file = mod_file;
+        self.larp_root = larp_root;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1103,6 +1209,20 @@ mod tests {
     }
 
     #[test]
+    fn filetime_converts_unix_epoch_and_rejects_pre_epoch() {
+        let ticks = 116_444_736_000_000_000u64 + 1_700_000_000 * 10_000_000;
+        let ft = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        assert_eq!(
+            filetime_to_system_time(ft),
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        );
+        assert_eq!(filetime_to_system_time(FILETIME::default()), None);
+    }
+
+    #[test]
     fn parse_mod_cam_yaw_reads_yaw_and_maps_rage_heading() {
         let v: serde_json::Value =
             serde_json::from_slice(br#"{"done_json":"[]","cam_yaw":"90.0"}"#).unwrap();
@@ -1110,6 +1230,27 @@ mod tests {
         assert!((x + 1.0).abs() < 1e-9 && y.abs() < 1e-9, "90 deg faces West: ({x}, {y})");
         let v: serde_json::Value = serde_json::from_slice(br#"{"done_json":"[]"}"#).unwrap();
         assert!(parse_mod_cam_yaw_value(&v).is_none());
+    }
+
+    #[test]
+    fn rendered_camera_matrix_row_maps_to_same_heading_as_yaw() {
+        // Live values from game_scarlett_master.exe 1.0.2.1 `.data+0xA02CF40`
+        // while the mod reported cam_yaw -30.7 degrees.
+        let row0 = [0.85952f32.to_le_bytes(), (-0.5111f32).to_le_bytes()].concat();
+        let row0: [u8; 8] = row0.try_into().unwrap();
+        let (fx, fy) = cam_matrix_row0_to_fwd(&row0).expect("valid matrix row");
+        let yaw = (f32::from_le_bytes(row0[4..8].try_into().unwrap()) as f64)
+            .atan2(f32::from_le_bytes(row0[0..4].try_into().unwrap()) as f64)
+            .to_degrees();
+        let (ex, ey) = yaw_to_fwd(yaw);
+        assert!((fx - ex).abs() < 1e-9 && (fy - ey).abs() < 1e-9, "({fx},{fy}) vs ({ex},{ey})");
+        assert!(fx > 0.4 && fy > 0.8);
+        // Unset (zero) or corrupted matrices are rejected so the mod fallback applies.
+        assert!(cam_matrix_row0_to_fwd(&[0u8; 8]).is_none());
+        let huge: [u8; 8] = [100.0f32.to_le_bytes(), 0.0f32.to_le_bytes()].concat().try_into().unwrap();
+        assert!(cam_matrix_row0_to_fwd(&huge).is_none());
+        let nan: [u8; 8] = [f32::NAN.to_le_bytes(), 1.0f32.to_le_bytes()].concat().try_into().unwrap();
+        assert!(cam_matrix_row0_to_fwd(&nan).is_none());
     }
 
     #[test]
@@ -1313,5 +1454,252 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert_eq!(got.slot, "Slot 1");
         assert_eq!(got.completion_pct, 12.5);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tracker_detach_resets_live_state_including_direct_camera_flag() {
+        let mut t = LiveTracker::new();
+        assert!(t.cam_fwd.is_none() && !t.cam_fwd_direct);
+        t.pid = 1234;
+        t.exe_name = "larp.exe";
+        t.game_base = 0x1400_0000;
+        t.player = Some(LivePlayer {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+            fwd_x: 0.0,
+            fwd_y: 1.0,
+            u: 0.5,
+            v: 0.5,
+        });
+        t.cam_fwd = Some((1.0, 0.0));
+        t.cam_fwd_direct = true;
+        t.mod_waypoint = Some(Some((1.0, 2.0)));
+        t.mod_done.insert(7);
+        t.mod_done_dirty = true;
+        t.mod_file_mtime = Some(SystemTime::UNIX_EPOCH);
+        t.session_started_at = Some(SystemTime::UNIX_EPOCH);
+        t.vtable_kind.insert(0x1000, 3);
+        t.collectibles_seeded = true;
+        t.live_found_counts.insert(42, 1);
+        t.pending_pickups.push(LivePickup {
+            hash: 42,
+            meta_30: 1,
+            meta_38: 2,
+            x: 1.0,
+            y: 2.0,
+        });
+        t.live_found_dirty = true;
+        t.game_running = true;
+        t.access_denied = true;
+        t.detach();
+        assert!(t.proc_handle.is_null());
+        assert_eq!(t.pid, 0);
+        assert!(t.exe_name.is_empty());
+        assert_eq!(t.game_base, 0);
+        assert!(t.player.is_none());
+        assert!(t.cam_fwd.is_none() && !t.cam_fwd_direct);
+        assert!(t.mod_waypoint.is_none());
+        assert!(t.mod_done.is_empty());
+        assert!(t.mod_file_mtime.is_none());
+        assert!(t.session_started_at.is_none());
+        assert!(t.vtable_kind.is_empty());
+        assert!(!t.collectibles_seeded);
+        assert!(t.live_found_counts.is_empty());
+        assert!(t.pending_pickups.is_empty());
+        assert!(!t.live_found_dirty);
+        assert!(!t.game_running);
+        assert!(!t.access_denied);
+    }
+
+    #[test]
+    fn waypoint_script_path_falls_back_to_larp_root_layouts() {
+        let root = std::env::temp_dir().join(format!("gtavimap_wp_larp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut t = LiveTracker::new();
+        t.larp_root = Some(root.clone());
+        t.mod_file = None;
+        assert!(t.waypoint_script_path().is_none());
+
+        let scripts = root.join("scripts");
+        let bin_scripts = root.join("bin").join("scripts");
+        fs::create_dir_all(&bin_scripts).unwrap();
+        let bin_script = bin_scripts.join("gtavimap_waypoint.luau");
+        fs::write(&bin_script, b"-- bin").unwrap();
+        assert_eq!(t.waypoint_script_path(), Some(bin_script));
+
+        fs::create_dir_all(&scripts).unwrap();
+        let script = scripts.join("gtavimap_waypoint.luau");
+        fs::write(&script, b"-- scripts").unwrap();
+        assert_eq!(t.waypoint_script_path(), Some(script));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_prefix_utf8_reads_bounded_prefix_and_handles_errors() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_prefix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.txt");
+        fs::write(&path, b"hello world").unwrap();
+        assert_eq!(read_prefix_utf8(&path, 5).unwrap(), "hello");
+        assert_eq!(read_prefix_utf8(&path, 64).unwrap(), "hello world");
+        assert_eq!(read_prefix_utf8(&path, 0).unwrap(), "");
+        fs::write(&path, [0xFF, 0xFE, b'A']).unwrap();
+        assert!(read_prefix_utf8(&path, 8).unwrap().contains('A'));
+        assert!(read_prefix_utf8(&dir.join("missing.txt"), 8).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waypoint_script_path_requires_bridge_beside_mod_storage() {
+        let root = std::env::temp_dir().join(format!("gtavimap_wp_path_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let scripts = root.join("scripts");
+        let data = scripts.join(".data");
+        fs::create_dir_all(&data).unwrap();
+        let mod_file = data.join("gtavimap_sync.json");
+        fs::write(&mod_file, b"{}").unwrap();
+        let mut t = LiveTracker::new();
+        t.larp_root = None;
+        t.mod_file = Some(mod_file.clone());
+        assert!(t.waypoint_script_path().is_none());
+        let script = scripts.join("gtavimap_waypoint.luau");
+        fs::write(&script, b"-- test").unwrap();
+        assert_eq!(t.waypoint_script_path(), Some(script));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn poll_reads_fresh_mod_camera_and_waypoint_and_respects_direct_priority() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_poll_mod_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gtavimap_sync.json");
+        fs::write(
+            &path,
+            br#"{"done_json":"[\"0179139d\"]","cam_yaw":"90.0","waypoint":"12.3,45.6"}"#,
+        )
+        .unwrap();
+        let mut t = LiveTracker::new();
+        t.last_proc_scan = Some(Instant::now());
+        t.last_save_scan = Some(Instant::now());
+        t.mod_file = Some(path.clone());
+        t.session_started_at = Some(SystemTime::UNIX_EPOCH);
+        assert!(t.poll());
+        assert!(!t.cam_fwd_direct);
+        let (fx, fy) = t.cam_fwd.expect("mod cam_yaw parsed");
+        assert!((fx + 1.0).abs() < 1e-9 && fy.abs() < 1e-9, "90 deg -> West ({fx},{fy})");
+        assert_eq!(t.mod_waypoint, Some(Some((12.3, 45.6))));
+        assert!(t.mod_done.contains(&0x0179_139D));
+        assert!(t.mod_done_dirty);
+
+        // Once direct 60 Hz memory is available, mod cam_yaw no longer overrides cam_fwd.
+        t.cam_fwd_direct = true;
+        t.cam_fwd = Some((0.0, 1.0));
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(
+            &path,
+            br#"{"done_json":"[\"9164bfef\"]","cam_yaw":"180.0","waypoint":"99.0,100.0"}"#,
+        )
+        .unwrap();
+        assert!(t.poll());
+        assert!(t.cam_fwd_direct);
+        assert_eq!(t.cam_fwd, Some((0.0, 1.0)));
+        assert_eq!(t.mod_waypoint, Some(Some((99.0, 100.0))));
+        assert_eq!(t.mod_done, HashSet::from([0x9164_BFEF]));
+
+        // Writes older than the game session are rejected as stale for camera/waypoint.
+        t.cam_fwd_direct = false;
+        t.session_started_at = Some(SystemTime::now() + Duration::from_secs(3600));
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&path, br#"{"done_json":"[]","cam_yaw":"45.0","waypoint":"none"}"#).unwrap();
+        assert!(t.poll());
+        assert!(t.cam_fwd.is_none());
+        assert_eq!(t.mod_done, HashSet::new());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_camera_sample_falls_back_when_matrix_becomes_unavailable() {
+        let mut t = LiveTracker::new();
+        let east = (1.0, 0.0);
+        assert!(t.apply_memory_cam_sample(Some(east)));
+        assert!(t.cam_fwd_direct);
+        assert_eq!(t.cam_fwd, Some(east));
+        assert!(!t.apply_memory_cam_sample(Some(east)), "same heading is not a change");
+        // A rejected/unreadable matrix drops the stale direct heading and asks
+        // the mod-file step to re-read `cam_yaw` this poll.
+        t.mod_file_mtime = Some(SystemTime::UNIX_EPOCH);
+        assert!(t.apply_memory_cam_sample(None));
+        assert!(!t.cam_fwd_direct);
+        assert_eq!(t.cam_fwd, None);
+        assert_eq!(t.mod_file_mtime, None);
+        // Not in direct mode: an empty sample must not touch the mod fallback.
+        t.cam_fwd = Some((0.0, -1.0));
+        t.mod_file_mtime = Some(SystemTime::UNIX_EPOCH);
+        assert!(!t.apply_memory_cam_sample(None));
+        assert_eq!(t.cam_fwd, Some((0.0, -1.0)));
+        assert_eq!(t.mod_file_mtime, Some(SystemTime::UNIX_EPOCH));
+        // Direct memory recovering takes priority again.
+        assert!(t.apply_memory_cam_sample(Some((0.6, 0.8))));
+        assert!(t.cam_fwd_direct);
+        assert_eq!(t.cam_fwd, Some((0.6, 0.8)));
+    }
+
+    #[test]
+    fn mod_and_matrix_parsers_reject_invalid_payloads() {
+        assert!(parse_mod_storage_value(&serde_json::json!({"done_json": "not-json"})).is_none());
+        assert!(parse_mod_storage_value(&serde_json::json!({"done_json": 5})).is_none());
+        assert_eq!(
+            parse_mod_storage_value(&serde_json::json!({"done_json": "[\"zzzz\",\"0000000a\"]"})),
+            Some(HashSet::from([10]))
+        );
+        for bad in ["NaN", "inf", "nope", ""] {
+            let v = serde_json::json!({"cam_yaw": bad});
+            assert!(parse_mod_cam_yaw_value(&v).is_none(), "{bad}");
+        }
+        assert!(parse_mod_cam_yaw_value(&serde_json::json!({"cam_yaw": 45.0})).is_none());
+        assert_eq!(parse_mod_waypoint_value(&serde_json::json!({"waypoint": ""})), Some(None));
+        assert_eq!(
+            parse_mod_waypoint_value(&serde_json::json!({"waypoint": " -5.5 , 6.5 "})),
+            Some(Some((-5.5, 6.5)))
+        );
+        assert_eq!(parse_mod_waypoint_value(&serde_json::json!({"waypoint": "NaN,1"})), None);
+        assert_eq!(parse_mod_waypoint_value(&serde_json::json!({"waypoint": "1"})), None);
+        assert!(parse_play_log("build wrong-prefix\nmapped at 0x7ff927a00000").is_none());
+        assert!(parse_play_log("build b99f876b74d4a77f").is_none());
+        assert!(parse_asav_title(b"").is_none());
+        assert!(parse_asav_title(b"ASAV").is_none());
+        assert!(parse_mat34v(&[0u8; 63]).is_none());
+        assert!(parse_mat34v(&[0u8; 64]).is_none());
+        let mut short = vec![0u8; 0x200];
+        short[0..2].copy_from_slice(b"MZ");
+        assert!(!is_gta_vi_1_0_2_1_pe_header(&short));
+        assert!(!ptr_ok(0));
+        assert!(ptr_ok(0x10000));
+        assert!(!ptr_ok(0x10002));
+    }
+
+    #[test]
+    fn ram_metadata_mapping_covers_live_collectible_categories() {
+        assert!(ram_category_matches(0x4CB8_F167, 0, "magazine", true));
+        assert!(ram_category_matches(0, 0xF00D_FD81, "magazine", true));
+        assert!(!ram_category_matches(0x4CB8_F167, 0, "card", true));
+        assert!(ram_category_matches(0x68DF_C7F8, 0x2F6D_591B, "doubloon", true));
+        assert!(!ram_category_matches(0x68DF_C7F8, 0x2F6D_591B, "card", true));
+        for key in ["card", "package", "loot"] {
+            assert!(ram_category_matches(0x68DF_C7F8, 0, key, true));
+        }
+        assert!(!ram_category_matches(0x68DF_C7F8, 0, "magazine", true));
+        assert!(ram_category_matches(0x04AF_1D65, 0, "flamingo", true));
+        assert!(ram_category_matches(0xFFD7_38EE, 0, "watch", true));
+        assert!(ram_category_matches(0, 0x8C65_C9C9, "bookswap", true));
+        for key in ["waink", "mural", "streetart", "magazine"] {
+            assert!(ram_category_matches(0xAA50_CECE, 0, key, true));
+        }
+        assert!(ram_category_matches(0, 0xAEDA_7008, "hoop", true));
+        assert!(ram_category_matches(1, 2, "anything", true));
+        assert!(!ram_category_matches(1, 2, "anything", false));
     }
 }

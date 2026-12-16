@@ -1339,6 +1339,17 @@ impl SaveBridge {
     }
 }
 
+#[cfg(test)]
+impl SaveBridge {
+    pub(crate) fn test_with_mapping(pairs: &[(u32, &str)]) -> Self {
+        let mut hash_to_keys: HashMap<u32, Vec<String>> = HashMap::new();
+        for &(h, key) in pairs {
+            hash_to_keys.entry(h).or_default().push(key.to_string());
+        }
+        Self { hash_to_keys }
+    }
+}
+
 /// Hideout name keyword -> luxury-watch id suffix. The ASAV collectible hash for the
 /// watch hidden at that hideout is `joaat("watch" + suffix)`.
 const HIDEOUT_WATCH_BY_KEYWORD: &[(&str, &str)] = &[
@@ -2166,6 +2177,108 @@ mod tests {
             let expected: [u8; 32] = Sha256::digest(&full).into();
             assert_eq!(sha256_resume(init, &msg), expected, "len={len}");
         }
+    }
+
+    #[test]
+    fn joaat_is_case_insensitive_and_color_normalization_is_stable() {
+        assert_eq!(joaat("CollectibleCardsNarcosHefferSilver"), 0x45C6_14ED);
+        assert_eq!(joaat("A"), joaat("a"));
+        assert_eq!(joaat(""), 0);
+        assert_eq!(normalize_card_color(" Standard "), "");
+        assert_eq!(normalize_card_color(""), "");
+        assert_eq!(normalize_card_color("GOLD"), "gold");
+        assert_eq!(normalize_card_color("Deep Red"), "deepred");
+        assert_eq!(normalize_card_color("maroon"), "deepred");
+        assert_eq!(normalize_card_color("rainbow"), "");
+    }
+
+    #[test]
+    fn sha256_hex_matches_standard_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn pkcs7_unpad_rejects_empty_unaligned_and_inconsistent_blocks() {
+        assert!(pkcs7_unpad(&[]).is_none());
+        assert!(pkcs7_unpad(&[1u8; 15]).is_none());
+        assert!(pkcs7_unpad(&[0u8; 16]).is_none());
+        let mut bad_len = [1u8; 16];
+        bad_len[15] = 17;
+        assert!(pkcs7_unpad(&bad_len).is_none());
+        let mut bad_bytes = [1u8; 16];
+        bad_bytes[14] = 3;
+        bad_bytes[15] = 2;
+        assert!(pkcs7_unpad(&bad_bytes).is_none());
+        assert_eq!(pkcs7_unpad(&[9u8; 16]).unwrap(), &[9u8; 7]);
+    }
+
+    #[test]
+    fn parse_params_rejects_missing_or_malformed_fields() {
+        let key = "00".repeat(32);
+        let counter = "11".repeat(16);
+        let good = format!(
+            "SAVE_KEY = bytes.fromhex(\"{key}\")\n\
+             INITIAL_COUNTER = bytes.fromhex(\"{counter}\")\n\
+             INNER_STATE = (0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8)\n\
+             OUTER_STATE = (0x9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf, 0x10)\n"
+        );
+        assert!(parse_params("").is_err());
+        assert!(parse_params(&good.replace("SAVE_KEY", "OTHER_KEY")).is_err());
+        assert!(parse_params(&good.replace(&key, &"0".repeat(62))).is_err());
+        assert!(parse_params(&good.replace(&key, &format!("0g{}", "0".repeat(62)))).is_err());
+        assert!(parse_params(&good.replace("0x8)", "0x8")).is_err());
+        assert!(parse_params(&good.replace("OUTER_STATE", "OUTER_OTHER")).is_err());
+    }
+
+    #[test]
+    fn downstream_bridge_parsers_skip_invalid_rows() {
+        assert!(parse_weapon_kits(br#"[{"id":"missing-hash"}]"#).is_empty());
+        assert!(parse_weapon_kits(br#"[{"id":"unique-weapon-002","kitHash":"zzzz"}]"#).is_empty());
+        assert!(parse_weapon_kits(br#"{"not":"an array"}"#).is_empty());
+        assert_eq!(
+            parse_weapon_kits(br#"[{"id":"weapon-pickup-001","kitHash":"0000000A"},{"id":"unique-weapon-002","kitHash":"0000000B"}]"#),
+            vec![
+                (10, "weapon-pickup-001".to_string()),
+                (11, "unique-weapon-002".to_string()),
+            ]
+        );
+        assert_eq!(
+            parse_card_map(br#"{"cards":{"0000000a":{"wx":1.0,"wy":2.0},"0000000b":{"wx":null,"wy":2.0},"nothex":{"wx":1.0,"wy":2.0}}}"#),
+            vec![(10, 1.0, 2.0)]
+        );
+        assert!(parse_card_map(br#"{"cards":[]}"#).is_empty());
+    }
+
+    #[test]
+    fn save_collectible_decryption_rejects_short_and_bad_magic_buffers() {
+        let params = test_crypto_params();
+        assert!(read_save_collectibles(&params, &[]).is_err());
+        assert!(read_save_collectibles(&params, b"ASAV").is_err());
+        let mut header = vec![0u8; HDR_LEN];
+        header[..4].copy_from_slice(b"NOPE");
+        assert!(read_save_collectibles(&params, &header).is_err());
+    }
+
+    #[test]
+    fn save_summary_counts_sets_and_matched_pins() {
+        let mut dec = DecodedSaveCollectibles::default();
+        dec.completion_pct = 49.5;
+        dec.discovery_found.extend([1, 2, 3]);
+        dec.gang_cleared.extend([10, 20]);
+        dec.discovered_vehicles.insert(99);
+        let s = dec.summary(123);
+        assert_eq!(s.completion_pct, 49.5);
+        assert_eq!(s.discovery_count, 3);
+        assert_eq!(s.gang_cleared_count, 2);
+        assert_eq!(s.discovered_vehicles_count, 1);
+        assert_eq!(s.matched_pins, 123);
     }
 
     #[test]

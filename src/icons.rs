@@ -152,4 +152,39 @@ mod tests {
         blit(&mut px[..10], 32, 32, 0, 2, 16, 16);
         blit(&mut px, 32, 32, 0, 2, i32::MIN, i32::MIN);
     }
+
+    #[test]
+    fn icon_row_maps_categories_and_aliases_to_valid_atlas_rows() {
+        let cases = [
+            ("flamingo", 1), ("card", 2), ("scoop", 3), ("waink", 4), ("magazine", 5),
+            ("meditation", 6), ("underwater", 7), ("kenton", 8), ("treasure", 8),
+            ("playlist", 9), ("hoop", 10), ("range", 11), ("bret", 11), ("stunt", 12),
+            ("race", 13), ("drone", 14), ("arcade", 15), ("gang", 16), ("bank", 17),
+            ("smash", 18), ("store", 19), ("fence", 20), ("kittylab", 21), ("loot", 22),
+            ("doubloon", 22), ("watch", 23), ("clothing", 24), ("easteregg", 25),
+            ("package", 26), ("meteorite", 27), ("bottle", 28), ("bookswap", 29),
+            ("mural", 30), ("streetart", 31), ("vehicle", 32), ("vehicle-request", 32),
+            ("bridge", 33), ("knife", 34), ("basejump", 35), ("fishing", 36),
+            ("hunting", 37), ("event", 38), ("safe", 39), ("towatm", 40), ("payday", 41),
+            ("weapon", 42), ("safehouse", 43), ("hotel", 43), ("shop", 44), ("food", 45),
+            ("transport", 46), ("civic", 47), ("leisure", 48), ("nature", 49),
+            ("building", 49), ("weapon-unique", 50), ("other-side-mission", 51),
+            ("other-vice-city-portal", 52), ("other-wyman-car", 53), ("other-car-meet", 54),
+            ("other-car-dealership", 55), ("other-armor-spawn", 56),
+            ("other-clothing-souvenir", 57), ("other-clothing-sportswear", 57),
+            ("other-waink-noflusher", 58), ("vehicle-spawn", 59), ("gang-compound", 60),
+            ("weapon-pickup", 61), ("unknown-category", 0), ("", 0),
+        ];
+        for (key, row) in cases {
+            assert_eq!(icon_row(key), row, "{key}");
+            assert!((row + 1) * CELL <= atlas().height, "row {row} within atlas");
+        }
+        // Every size/row combination blits inside a centered 24 px cell without panicking.
+        for row in 0..62 {
+            for size in 0..SIZES.len() {
+                let mut px = vec![0u32; 32 * 32];
+                blit(&mut px, 32, 32, row, size, 16, 16);
+            }
+        }
+    }
 }

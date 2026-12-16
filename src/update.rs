@@ -70,6 +70,12 @@ fn staged_path(exe: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// Never let a leftover staged download survive into exit: a manual install or
+/// a failed update check must not let an older stage overwrite the current exe.
+fn discard_staged(exe: &Path) {
+    let _ = std::fs::remove_file(staged_path(exe));
+}
+
 fn is_allowed_update_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
     !h.is_empty()
@@ -92,12 +98,11 @@ pub fn check_and_stage(current_exe: &Path, current_version: &str) -> Result<Opti
     if updates_disabled() {
         return Ok(None);
     }
+    discard_staged(current_exe);
     let http = HttpClient::new()?;
     let json = http.get_https("api.github.com", &format!("/repos/{REPO}/releases/latest"))?;
     let latest = parse_latest(&json).ok_or("latest release has no GTAVIMap.exe asset")?;
     if !is_newer(&latest.tag, current_version) {
-        // Drop any leftover staged exe so exit never downgrades a manually updated binary.
-        let _ = std::fs::remove_file(staged_path(current_exe));
         return Ok(None);
     }
     if latest.size == 0 || latest.size > MAX_EXE_BYTES {
@@ -223,6 +228,21 @@ mod tests {
     }
 
     #[test]
+    fn discard_staged_removes_only_the_pending_new_exe() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_update_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("GTAVIMap.exe");
+        let staged = dir.join("GTAVIMap.exe.new");
+        std::fs::write(&exe, b"current").unwrap();
+        std::fs::write(&staged, b"stale").unwrap();
+        discard_staged(&exe);
+        assert!(exe.exists());
+        assert!(!staged.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn split_https_enforces_github_hosts_and_staged_path() {
         let (h, p) = split_https("https://github.com/a/b.exe?x=1").unwrap();
         assert_eq!(h, "github.com");
@@ -240,5 +260,56 @@ mod tests {
             strip_verbatim_prefix(Path::new(r"\\?\C:\a&b\GTAVIMap.exe")),
             PathBuf::from(r"C:\a&b\GTAVIMap.exe")
         );
+    }
+
+    #[test]
+    fn parse_latest_rejects_missing_and_malformed_fields() {
+        let sha = "b".repeat(64);
+        assert!(parse_latest(b"not json").is_none());
+        assert!(parse_latest(br#"{"assets":[]}"#).is_none());
+        assert!(parse_latest(br#"{"tag_name":"v1","assets":[]}"#).is_none());
+        let only_other_asset = format!(
+            r#"{{"tag_name":"v1","assets":[{{"name":"gtavimap_sync.luau","size":1,"digest":"sha256:{sha}","browser_download_url":"https://github.com/x/a"}}]}}"#
+        );
+        assert!(parse_latest(only_other_asset.as_bytes()).is_none());
+        let no_digest = br#"{"tag_name":"v1","assets":[{"name":"GTAVIMap.exe","size":1,"browser_download_url":"https://github.com/x/a"}]}"#;
+        assert!(parse_latest(no_digest).is_none());
+        let bad_prefix = format!(
+            r#"{{"tag_name":"v1","assets":[{{"name":"GTAVIMap.exe","size":1,"digest":"sha256:{}","browser_download_url":"https://github.com/x/a"}}]}}"#,
+            "c".repeat(64)
+        );
+        assert!(parse_latest(bad_prefix.as_bytes()).is_some());
+        let non_hex = format!(
+            r#"{{"tag_name":"v1","assets":[{{"name":"GTAVIMap.exe","size":1,"digest":"sha256:{}","browser_download_url":"https://github.com/x/a"}}]}}"#,
+            "z".repeat(64)
+        );
+        assert!(parse_latest(non_hex.as_bytes()).is_none());
+        let no_url = format!(
+            r#"{{"tag_name":"v1","assets":[{{"name":"GTAVIMap.exe","size":1,"digest":"sha256:{sha}"}}]}}"#
+        );
+        assert!(parse_latest(no_url.as_bytes()).is_none());
+        let no_size = format!(
+            r#"{{"tag_name":"v1","assets":[{{"name":"GTAVIMap.exe","digest":"sha256:{sha}","browser_download_url":"https://github.com/x/a"}}]}}"#
+        );
+        assert!(parse_latest(no_size.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn is_newer_edge_cases_and_host_allowlist() {
+        assert!(is_newer("1.0.0.1", "1.0.0"));
+        assert!(!is_newer("1.0.0", "1.0.0.0"));
+        assert!(is_newer("1.02", "1.1"));
+        assert!(!is_newer("", "1.0"));
+        assert!(!is_newer("v", "1.0"));
+        assert!(!is_newer("1.2.3-beta", "1.2.0"));
+        assert!(is_allowed_update_host("GitHub.com"));
+        assert!(is_allowed_update_host("release-assets.githubusercontent.com"));
+        assert!(!is_allowed_update_host("github.com.evil.example"));
+        assert!(!is_allowed_update_host("evilgithub.com"));
+        assert!(!is_allowed_update_host(""));
+        assert!(!is_allowed_update_host("git hub.com"));
+        assert!(split_https("https://github.com/a/b").is_some());
+        assert!(split_https("https://github.com").is_none());
+        assert!(split_https("https://githubusercontent.com/a").is_none());
     }
 }

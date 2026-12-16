@@ -176,6 +176,9 @@ const BTN_PRESETS: u32 = 13;
 const MENU_AIM_CAMERA: usize = 1;
 const MENU_AIM_PLAYER: usize = 2;
 const MENU_COMPASS: usize = 3;
+const COMPASS_SMOOTH_SECS: f64 = 0.14;
+const COMPASS_SMOOTH_EPS: f64 = 1e-5;
+const WAYPOINT_REPORT_GRACE: Duration = Duration::from_secs(3);
 const MENU_PRESET_SAVE: usize = 1;
 const MENU_PRESET_UNDO: usize = 2;
 const MENU_PRESET_LOAD_BASE: usize = 100;
@@ -240,6 +243,76 @@ fn compass_target(
         aim.map_or(0.0, |(fx, fy)| heading_rotation(fx, fy))
     } else {
         current_rotation
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CompassTween {
+    target: f64,
+    velocity: f64,
+    remaining: f64,
+}
+
+#[inline]
+fn wrap_angle(rad: f64) -> f64 {
+    (rad + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
+}
+
+#[inline]
+fn shortest_angle_delta(from: f64, to: f64) -> f64 {
+    wrap_angle(to - from)
+}
+
+/// Advance the compass rotation toward `target`. Each new heading is tweened at
+/// constant angular speed; 0.14 s slightly exceeds the VISE mod's 0.1 s cam_yaw write
+/// interval (including 30 fps tick quantization) so continuous turns keep a steady speed.
+fn step_compass_rotation(
+    current: f64,
+    target: f64,
+    dt: f64,
+    tween: Option<CompassTween>,
+) -> (f64, Option<CompassTween>) {
+    let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+    let mut tween = match tween {
+        Some(t) if shortest_angle_delta(t.target, target).abs() <= COMPASS_SMOOTH_EPS => t,
+        _ => {
+            let delta = shortest_angle_delta(current, target);
+            if delta.abs() <= COMPASS_SMOOTH_EPS {
+                return (target, None);
+            }
+            CompassTween {
+                target,
+                velocity: delta / COMPASS_SMOOTH_SECS,
+                remaining: COMPASS_SMOOTH_SECS,
+            }
+        }
+    };
+    if dt == 0.0 {
+        return (current, Some(tween));
+    }
+    let step_secs = dt.min(tween.remaining);
+    let next = wrap_angle(current + tween.velocity * step_secs);
+    tween.remaining -= step_secs;
+    if tween.remaining <= 1e-9 {
+        (target, None)
+    } else {
+        (next, Some(tween))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingWaypoint {
+    expected: Option<(f64, f64)>,
+    deadline: Instant,
+}
+
+/// Same tolerance the app uses to treat the game's reported destination (rounded
+/// to 0.1 m by the mod) as matching the exact requested coordinates.
+fn waypoint_report_matches(a: Option<(f64, f64)>, b: Option<(f64, f64)>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => (a.0 - b.0).abs() <= 1.0 && (a.1 - b.1).abs() <= 1.0,
+        _ => false,
     }
 }
 
@@ -309,6 +382,7 @@ struct AppState {
     text_scale: f32,
     dpi_scale: f32,
     waypoint: Option<(f64, f64)>,
+    pending_waypoint: Option<PendingWaypoint>,
     font_regular: HFONT,
     font_bold: HFONT,
     font_small: HFONT,
@@ -388,6 +462,8 @@ struct AppState {
     auto_open: bool,
     /// Rotate the map so the live look direction points up while following.
     compass_rotate: bool,
+    compass_tween: Option<CompassTween>,
+    compass_last_tick: Option<Instant>,
     aimed_marker: Option<usize>,
     aim_camera: bool,
 }
@@ -530,7 +606,7 @@ impl AppState {
         )
     }
 
-    /// Direction auto-open aims along and the map arrow points: the camera (from the VISE mod) or the character.
+    /// Direction auto-open aims along and the map arrow points: the camera (direct game memory, mod yaw fallback) or the character.
     fn aim_dir(&self, p: &LivePlayer) -> (f64, f64) {
         match self.live.cam_fwd {
             Some(fwd) if self.aim_camera => fwd,
@@ -540,12 +616,16 @@ impl AppState {
 
     /// Keep the map rotated to the live look direction while Compass is on and Following.
     /// With Compass on but Follow off, freeze at the current heading; Compass off is north-up.
-    fn update_compass_rotation(&mut self) -> bool {
+    /// Direct 60 Hz camera memory snaps tightly to the game camera; the 10 Hz mod yaw
+    /// fallback uses the smooth tween. `dt: None` snaps immediately (toggles/startup).
+    fn update_compass_rotation(&mut self, dt: Option<f64>) -> bool {
         let aim = if self.compass_rotate && self.follow_player {
             self.live.player.as_ref().map(|p| self.aim_dir(p))
         } else {
             None
         };
+        let live_follow = self.compass_rotate && self.follow_player && self.live.player.is_some();
+        let camera_direct = self.aim_camera && self.live.cam_fwd_direct;
         let target = compass_target(
             self.compass_rotate,
             self.follow_player,
@@ -553,13 +633,19 @@ impl AppState {
             self.cam.rotation,
         );
         if !target.is_finite() {
+            self.compass_tween = None;
             return false;
         }
-        let delta = (target - self.cam.rotation + std::f64::consts::PI)
-            .rem_euclid(std::f64::consts::TAU)
-            - std::f64::consts::PI;
-        if delta.abs() > 1e-6 {
-            self.cam.rotation = target;
+        let old = self.cam.rotation;
+        let (next, tween) = match dt {
+            Some(dt) if live_follow && !camera_direct => {
+                step_compass_rotation(old, target, dt, self.compass_tween)
+            }
+            _ => (target, None),
+        };
+        self.compass_tween = tween;
+        if next != old {
+            self.cam.rotation = next;
             true
         } else {
             false
@@ -575,7 +661,7 @@ impl AppState {
             self.cam.rotation = 0.0;
             self.loading_msg = "Compass off: north up".into();
         }
-        self.update_compass_rotation();
+        self.update_compass_rotation(None);
         self.save_progress();
         self.invalidate();
     }
@@ -637,12 +723,17 @@ impl AppState {
     /// script, which hot-reloads and places the in-game waypoint. The app
     /// itself stays read-only; without the mod nothing happens in game.
     fn set_waypoint(&mut self, gx: f64, gy: f64) {
+        self.pending_waypoint = None;
         match self.live.waypoint_script_path() {
             Some(path) => match write_waypoint_request(&path, gx, gy, false) {
                 Ok(()) => {
                     self.waypoint = Some((gx, gy));
-                    // Ignore the last mod report until the mod sees this request.
+                    // Ignore stale mod reports until the mod polls the new request.
                     self.live.mod_waypoint = None;
+                    self.pending_waypoint = Some(PendingWaypoint {
+                        expected: Some((gx, gy)),
+                        deadline: Instant::now() + WAYPOINT_REPORT_GRACE,
+                    });
                     self.save_progress();
                     self.loading_msg =
                         format!("Waypoint requested at ({:.0}, {:.0}) via VISE mod", gx, gy)
@@ -664,9 +755,16 @@ impl AppState {
         }
         self.waypoint = None;
         self.live.mod_waypoint = None;
+        self.pending_waypoint = None;
         match self.live.waypoint_script_path() {
             Some(path) => match write_waypoint_request(&path, 0.0, 0.0, true) {
-                Ok(()) => self.loading_msg = "Waypoint cleared".into(),
+                Ok(()) => {
+                    self.pending_waypoint = Some(PendingWaypoint {
+                        expected: None,
+                        deadline: Instant::now() + WAYPOINT_REPORT_GRACE,
+                    });
+                    self.loading_msg = "Waypoint cleared".into();
+                }
                 Err(e) => self.loading_msg = format!("Waypoint clear failed: {e}"),
             },
             None => {
@@ -741,7 +839,7 @@ impl AppState {
                 self.cam.clamp();
             }
         }
-        self.update_compass_rotation();
+        self.update_compass_rotation(None);
         self.invalidate();
     }
 
@@ -2556,7 +2654,7 @@ unsafe fn run_click_action(hwnd: HWND, cell: &RefCell<AppState>, action: ClickAc
         ClickAction::None => {}
         ClickAction::AimMenu { x, y, aim_camera, compass_rotate } => {
             let mut pt = POINT { x, y };
-            let cam_txt = to_wide("Track camera (needs VISE mod)");
+            let cam_txt = to_wide("Track camera");
             let ped_txt = to_wide("Track player");
             let compass_txt = to_wide("Compass rotation (C)");
             let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
@@ -2576,7 +2674,7 @@ unsafe fn run_click_action(hwnd: HWND, cell: &RefCell<AppState>, action: ClickAc
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     state.aim_camera = picked == MENU_AIM_CAMERA;
                     state.update_aimed();
-                    state.update_compass_rotation();
+                    state.update_compass_rotation(None);
                     state.save_progress();
                     state.invalidate();
                 }
@@ -2734,6 +2832,39 @@ unsafe fn run_click_action(hwnd: HWND, cell: &RefCell<AppState>, action: ClickAc
                 }
             }
         }
+    }
+}
+
+unsafe extern "system" fn child_wheel_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_MOUSEWHEEL {
+        let parent = GetParent(hwnd);
+        if !parent.is_null() {
+            return SendMessageW(parent, msg, wparam, lparam);
+        }
+    }
+    let old = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if old != 0 {
+        let old_proc: WNDPROC = std::mem::transmute(old);
+        CallWindowProcW(old_proc, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// Windows routes WM_MOUSEWHEEL to the focused child; forward it so the wheel
+/// still zooms/scrolls the main map while the search box or slider has focus.
+unsafe fn forward_wheel_to_parent(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, child_wheel_proc as *const () as isize);
+    if old != 0 {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, old);
     }
 }
 
@@ -2956,14 +3087,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 // adopt whatever the mod reports (within a metre of rounding),
                 // including a cleared destination set inside the game.
                 if let Some(reported) = state.live.mod_waypoint {
-                    let matches = match (state.waypoint, reported) {
-                        (None, None) => true,
-                        (Some(a), Some(b)) => {
-                            (a.0 - b.0).abs() <= 1.0 && (a.1 - b.1).abs() <= 1.0
+                    if let Some(pending) = state.pending_waypoint {
+                        if waypoint_report_matches(pending.expected, reported)
+                            || Instant::now() >= pending.deadline
+                        {
+                            state.pending_waypoint = None;
                         }
-                        _ => false,
-                    };
-                    if !matches {
+                    }
+                    // While a fresh local request is pending, ignore stale reports
+                    // written by other mod keys until the mod polls the waypoint.
+                    if state.pending_waypoint.is_none()
+                        && !waypoint_report_matches(state.waypoint, reported)
+                    {
                         state.waypoint = reported;
                         state.save_progress();
                         dirty = true;
@@ -3007,8 +3142,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     state.auto_followed_session = false;
                     dirty |= state.update_aimed();
                 }
-                if state.update_compass_rotation() {
+                let now = Instant::now();
+                let compass_dt = state
+                    .compass_last_tick
+                    .map_or(1.0 / 60.0, |t| (now - t).as_secs_f64().clamp(0.0, 0.1));
+                state.compass_last_tick = Some(now);
+                if state.update_compass_rotation(Some(compass_dt)) {
                     dirty = true;
+                    if !state.dragging && state.hovered_marker.is_some() {
+                        let (mx, my) = (state.mouse_x, state.mouse_y);
+                        state.update_hover(mx, my);
+                    }
                 }
                 if dirty {
                     state.invalidate();
@@ -3079,20 +3223,30 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let x = loword_i16(lparam);
             let y = hiword_i16(lparam);
             if state.dragging {
-                let dx = x - state.drag_last_x;
-                let dy = y - state.drag_last_y;
-                if (x - state.drag_start_x).abs() > 4 || (y - state.drag_start_y).abs() > 4 {
-                    state.drag_moved = true;
-                    state.follow_player = false;
-                    state.hovered_marker = None;
-                    state.hovered_stack = 0;
+                if !state.drag_moved
+                    && (x - state.drag_start_x).abs() <= 4
+                    && (y - state.drag_start_y).abs() <= 4
+                {
+                    // Under the drag threshold: keep drag_last at the press point
+                    // so click jitter neither pans nor carries into the first drag delta.
+                    state.mouse_x = x;
+                    state.mouse_y = y;
+                } else {
+                    if !state.drag_moved {
+                        state.drag_moved = true;
+                        state.follow_player = false;
+                        state.hovered_marker = None;
+                        state.hovered_stack = 0;
+                    }
+                    let dx = x - state.drag_last_x;
+                    let dy = y - state.drag_last_y;
+                    state.cam.pan_by_pixels(dx as f64, dy as f64);
+                    state.drag_last_x = x;
+                    state.drag_last_y = y;
+                    state.mouse_x = x;
+                    state.mouse_y = y;
+                    state.invalidate();
                 }
-                state.cam.pan_by_pixels(dx as f64, dy as f64);
-                state.drag_last_x = x;
-                state.drag_last_y = y;
-                state.mouse_x = x;
-                state.mouse_y = y;
-                state.invalidate();
             } else {
                 let prev_row = state.hovered_row;
                 state.update_hover(x, y);
@@ -3160,7 +3314,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 0x52 => {
                     // R -> Reset camera
                     state.cam = Camera::default();
-                    state.update_compass_rotation();
+                    state.update_compass_rotation(None);
                     state.save_progress();
                     state.invalidate();
                 }
@@ -3326,6 +3480,7 @@ fn main() {
         // Set placeholder banner text (EM_SETCUEBANNER = 0x1501)
         let cue = to_wide("Search categories or collectibles... (F)");
         SendMessageW(h, 0x1501, 1, cue.as_ptr() as LPARAM);
+        forward_wheel_to_parent(h);
         h
     };
 
@@ -3349,6 +3504,7 @@ fn main() {
         SendMessageW(h, TBM_SETRANGE, 1, (((TEXT_SCALE_MAX * 100.0) as isize) << 16) | ((TEXT_SCALE_MIN * 100.0) as isize));
         SendMessageW(h, TBM_SETPAGESIZE, 0, 10);
         SendMessageW(h, TBM_SETPOS, 1, (text_scale * 100.0).round() as isize);
+        forward_wheel_to_parent(h);
         h
     };
 
@@ -3385,6 +3541,7 @@ fn main() {
         text_scale,
         dpi_scale,
         waypoint: progress.waypoint,
+        pending_waypoint: None,
         font_regular,
         font_bold,
         font_small,
@@ -3451,6 +3608,8 @@ fn main() {
         custom_pins: progress.custom_pins.clone(),
         auto_open: progress.auto_open,
         compass_rotate: progress.compass_rotate,
+        compass_tween: None,
+        compass_last_tick: None,
         aimed_marker: None,
         aim_camera: !progress.aim_with_player,
     });
@@ -3471,7 +3630,7 @@ fn main() {
     } else if !state.seen_follow_tip {
         state.show_follow_tip = true;
     }
-    state.update_compass_rotation();
+    state.update_compass_rotation(None);
     state.layout_controls();
     state.start_data_load(false);
     let state_ptr = Box::into_raw(Box::new(RefCell::new(*state)));
@@ -3666,6 +3825,57 @@ mod font_scale_tests {
     }
 
     #[test]
+    fn compass_smoothing_tweens_heading_updates_at_constant_speed() {
+        let target = -std::f64::consts::FRAC_PI_2;
+        // First 35 ms of a 140 ms tween covers a quarter of the turn, not a snap.
+        let (r1, tw1) = step_compass_rotation(0.0, target, 0.035, None);
+        assert!((r1 - target * 0.25).abs() < 1e-12, "r1={r1}");
+        let tw1 = tw1.expect("tween should be active");
+        assert!((tw1.remaining - 0.105).abs() < 1e-12);
+        // Finishing the remaining 105 ms lands exactly on the target and clears the tween.
+        let (r2, tw2) = step_compass_rotation(r1, target, 0.105, Some(tw1));
+        assert_eq!(r2, target);
+        assert!(tw2.is_none());
+        // A retarget mid-tween restarts from the displayed angle over a full interval
+        // at the same speed (1.37 / 0.14 rad/s): current + new_delta * 0.035 / 0.14.
+        let (r, tw) = step_compass_rotation(0.0, 1.37, 0.035, None);
+        let tw = tw.unwrap();
+        assert!((r - 0.25 * 1.37).abs() < 1e-12);
+        let new_target = 1.37 + 0.14 * 0.2;
+        let (r2, tw2) = step_compass_rotation(r, new_target, 0.035, Some(tw));
+        let expected = r + (new_target - r) * 0.25;
+        assert!((r2 - expected).abs() < 1e-12, "r2={r2}");
+        assert!((tw2.unwrap().remaining - 0.105).abs() < 1e-12);
+        // Equal time slices move the same angular distance (constant speed).
+        let (a, twa) = step_compass_rotation(0.0, 1.0, 0.035, None);
+        let (b, twb) = step_compass_rotation(a, 1.0, 0.035, twa);
+        let (c, _) = step_compass_rotation(b, 1.0, 0.035, twb);
+        assert!(((b - a) - (c - b)).abs() < 1e-12);
+        // Turns across the +/-pi seam take the short way around and actually wrap.
+        let (wrapped, _) = step_compass_rotation(3.1, -3.1, 0.105, None);
+        assert!((wrapped + 3.1207963267948966).abs() < 1e-9, "wrapped={wrapped}");
+        // Zero/invalid frame times do not skip ahead; the tween waits for a clock tick.
+        let (held, tw) = step_compass_rotation(0.5, 1.0, 0.0, None);
+        assert_eq!(held, 0.5);
+        let (held, tw) = step_compass_rotation(0.5, 1.0, f64::NAN, tw);
+        assert_eq!(held, 0.5);
+        assert!(tw.is_some());
+        let (done, tw) = step_compass_rotation(held, 1.0, 0.14, tw);
+        assert_eq!(done, 1.0);
+        assert!(tw.is_none());
+    }
+
+    #[test]
+    fn waypoint_reports_match_with_one_metre_rounding_tolerance() {
+        assert!(waypoint_report_matches(None, None));
+        assert!(!waypoint_report_matches(None, Some((0.0, 0.0))));
+        assert!(!waypoint_report_matches(Some((0.0, 0.0)), None));
+        assert!(waypoint_report_matches(Some((10.0, -20.0)), Some((10.8, -20.9))));
+        assert!(!waypoint_report_matches(Some((10.0, -20.0)), Some((11.1, -20.0))));
+        assert!(!waypoint_report_matches(Some((10.0, -20.0)), Some((10.0, -18.9))));
+    }
+
+    #[test]
     fn map_buttons_stay_inline_when_wide_and_wrap_when_narrow() {
         let wide = compute_map_buttons(336, 1280, 1.0, 1.0, true, false, true, true);
         assert_eq!(wide.map(|b| b.id), [
@@ -3691,5 +3901,1566 @@ mod font_scale_tests {
         assert_eq!(narrow[2].y, 8);
         assert_eq!(narrow[3].x, 344);
         assert_eq!(narrow[3].y, 8 + 28 + 8);
+    }
+
+    #[test]
+    fn save_summary_text_formats_percent_and_counts() {
+        let summary = SaveSummary {
+            completion_pct: 49.5,
+            matched_pins: 123,
+            discovery_count: 224,
+            gang_cleared_count: 11,
+            discovered_vehicles_count: 114,
+        };
+        assert_eq!(
+            save_summary_text(&summary),
+            "Save 49.5% \u{00b7} pins 123 \u{00b7} locations 224 \u{00b7} gang cleared 11 \u{00b7} vehicles 114"
+        );
+    }
+
+    #[test]
+    fn loword_hiword_extract_signed_client_coordinates() {
+        let packed = ((1234isize) << 16) | 0xFFFF;
+        assert_eq!(loword_i16(packed), -1);
+        assert_eq!(hiword_i16(packed), 1234);
+        let negative_y = ((-5isize) << 16) | 42;
+        assert_eq!(loword_i16(negative_y), 42);
+        assert_eq!(hiword_i16(negative_y), -5);
+    }
+
+    #[test]
+    fn hit_rect_includes_edges_and_excludes_outside() {
+        let b = BtnRect { id: 1, x: 10, y: 20, w: 30, h: 10, label: "x" };
+        assert!(hit_rect(b, 10, 20));
+        assert!(hit_rect(b, 39, 29));
+        assert!(hit_rect(b, 25, 25));
+        assert!(!hit_rect(b, 9, 20));
+        assert!(!hit_rect(b, 10, 19));
+        assert!(!hit_rect(b, 40, 20));
+        assert!(!hit_rect(b, 10, 30));
+    }
+
+    #[test]
+    fn top_layout_is_ordered_and_monotonic_for_every_text_scale() {
+        let scales = [TEXT_SCALE_MIN, 0.75, 1.0, 1.25, 1.75, 2.0, 2.5, TEXT_SCALE_MAX];
+        let mut prev_list_top = 0;
+        for &scale in &scales {
+            let t = compute_top_layout(scale);
+            assert!(t.title_y >= 0 && t.title_h > 0 && t.edit_h > 0 && t.btn_h > 0);
+            assert!(t.title_y < t.edit_y && t.edit_y < t.btn1_y);
+            assert!(t.btn1_y < t.btn2_y && t.btn2_y < t.slider_y);
+            assert!(t.slider_y < t.progress_y && t.progress_y < t.live_y);
+            assert!(t.live_y < t.list_top);
+            assert!(t.list_top >= prev_list_top);
+            prev_list_top = t.list_top;
+        }
+        let max = compute_top_layout(2.5);
+        assert_eq!(max.list_top, 515);
+        assert_eq!(max.btn_h, 60);
+    }
+
+    #[test]
+    fn map_buttons_labels_scale_and_unique_ids() {
+        let btns = compute_map_buttons(100, 4000, 1.5, 1.0, false, true, false, false);
+        assert_eq!(btns.map(|b| b.label), [
+            ">",
+            "Following",
+            "Trail off",
+            "Nearest (N)",
+            "Auto-open (A)",
+            "Player \u{25BE}",
+        ]);
+        let ids: HashSet<u32> = btns.iter().map(|b| b.id).collect();
+        assert_eq!(ids.len(), btns.len());
+        assert!(btns.iter().all(|b| b.w > 0 && b.h > 0 && b.x >= 0 && b.y >= 0));
+        // scaled_px(8, 1.5, 1.0) = 12; the toggle button is 42 px tall/wide.
+        assert_eq!(btns[0].x, 112);
+        assert_eq!(btns[0].y, 12);
+        assert_eq!((btns[0].w, btns[0].h), (42, 42));
+        assert_eq!(btns[1].x, 112 + 42 + 9);
+        assert_eq!(btns[1].w, 126);
+    }
+
+    #[test]
+    fn compass_target_covers_cardinals_and_freeze_states() {
+        let pi = std::f64::consts::PI;
+        assert_eq!(compass_target(true, true, Some((0.0, 1.0)), 0.5), 0.0);
+        assert!((compass_target(true, true, Some((-1.0, 0.0)), 0.0) - pi / 2.0).abs() < 1e-12);
+        assert!((compass_target(true, true, Some((0.0, -1.0)), 0.0).abs() - pi).abs() < 1e-12);
+        assert!((compass_target(true, true, Some((1.0, 1.0)), 0.0) + pi / 4.0).abs() < 1e-12);
+        assert_eq!(compass_target(false, true, Some((0.0, 1.0)), 1.2), 0.0);
+        assert_eq!(compass_target(false, false, None, 1.2), 0.0);
+        assert_eq!(compass_target(true, false, Some((0.0, 1.0)), -0.7), -0.7);
+        assert_eq!(compass_target(true, true, None, 2.0), 0.0);
+    }
+
+    #[test]
+    fn wrap_angle_and_shortest_delta_stay_in_range() {
+        let pi = std::f64::consts::PI;
+        let tau = std::f64::consts::TAU;
+        for v in [-20.0, -2.0 * pi, -3.2, -pi, 0.0, pi, 3.2, 2.0 * pi, 20.0] {
+            let w = wrap_angle(v);
+            assert!((-pi..pi).contains(&w), "wrap({v})={w}");
+            assert!((((w - v) / tau).round() * tau - (w - v)).abs() < 1e-9);
+        }
+        for a in [-7.0, -1.0, 0.0, 1.0, 7.0] {
+            for b in [-7.0, 0.5, 7.0] {
+                let d = shortest_angle_delta(a, b);
+                assert!(d.abs() <= pi + 1e-12);
+                assert!((wrap_angle(a + d) - wrap_angle(b)).abs() < 1e-12);
+            }
+        }
+        assert!((shortest_angle_delta(3.1, -3.1) - (tau - 6.2)).abs() < 1e-12);
+        assert!((shortest_angle_delta(-3.1, 3.1) + (tau - 6.2)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn main_to_wide_terminates_and_mod_assets_keep_required_contracts() {
+        assert_eq!(to_wide(""), vec![0u16]);
+        let w = to_wide("Aé");
+        assert_eq!(w.last().copied(), Some(0));
+        assert_eq!(&w[..w.len() - 1], "Aé".encode_utf16().collect::<Vec<_>>().as_slice());
+
+        let waypoint = include_str!("../mod/gtavimap_waypoint.luau");
+        assert!(waypoint.contains("local ENABLED = false"));
+        assert!(waypoint.contains("MAP::_CLEAR_ACTIVE_WAYPOINTS"));
+        assert!(waypoint.contains("HUD::_SET_NEW_WAYPOINT_AT_COORD"));
+        let sync = include_str!("../mod/gtavimap_sync.luau");
+        assert!(sync.contains("vise.storage.set(\"done_json\""));
+        assert!(sync.contains("vise.storage.set(\"cam_yaw\""));
+        assert!(sync.contains("vise.storage.set(\"waypoint\""));
+        assert!(sync.contains("CAM_WRITE_INTERVAL = 0.1"));
+        assert!(sync.contains("WP_POLL_INTERVAL = 0.25"));
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+    use crate::data::{Category, Marker};
+    use crate::live::{LivePickup, SaveInfo};
+    use crate::save::CryptoParams;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn test_state(id: &str) -> AppState {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "gtavimap_state_{}_{}_{}",
+            std::process::id(),
+            id,
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let client = Arc::new(HttpClient::new().expect("WinHTTP session"));
+        let tiles = TileManager::test_new_with_tiles(Vec::new());
+        let screenshots = ScreenshotCache::test_new_with_shots(Vec::new());
+        AppState {
+            hwnd: 1 as HWND,
+            search_hwnd: std::ptr::null_mut(),
+            slider_hwnd: std::ptr::null_mut(),
+            text_scale: 1.0,
+            dpi_scale: 1.0,
+            waypoint: None,
+            pending_waypoint: None,
+            font_regular: std::ptr::null_mut(),
+            font_bold: std::ptr::null_mut(),
+            font_small: std::ptr::null_mut(),
+            edit_bg_brush: std::ptr::null_mut(),
+            client,
+            tiles,
+            screenshots,
+            data: MapData::default(),
+            pending_data: Arc::new(Mutex::new(None)),
+            data_force_refresh: false,
+            loading_msg: String::new(),
+            exe_dir: dir.clone(),
+            progress_path: dir.join("progress.json"),
+            collected: HashSet::new(),
+            enabled_cats: HashSet::new(),
+            prev_enabled_cats: None,
+            category_presets: Vec::new(),
+            hide_collected: false,
+            night_mode: false,
+            sidebar_open: true,
+            cam: Camera::default(),
+            canvas: PixelCanvas::new(),
+            win_w: 1280,
+            win_h: 800,
+            cat_found_counts: Vec::new(),
+            collectible_found: 0,
+            collectible_total: 0,
+            search_text: String::new(),
+            list_scroll: 0,
+            list_rows: Vec::new(),
+            dragging: false,
+            drag_moved: false,
+            drag_start_x: 0,
+            drag_start_y: 0,
+            drag_last_x: 0,
+            drag_last_y: 0,
+            mouse_x: 0,
+            mouse_y: 0,
+            hovered_marker: None,
+            hovered_stack: 0,
+            selected_marker: None,
+            hovered_row: None,
+            live: LiveTracker::new(),
+            follow_player: false,
+            auto_followed_session: false,
+            show_follow_tip: false,
+            seen_follow_tip: false,
+            save_bridge: Arc::new(Mutex::new(None)),
+            save_crypto: Arc::new(Mutex::new(None)),
+            pending_save_sync: Arc::new(Mutex::new(None)),
+            last_synced_save: None,
+            save_sync_in_flight: false,
+            save_sync_retry_at: None,
+            save_summary: None,
+            save_blocked: false,
+            load_warning: None,
+            enabled_cats_unset: false,
+            categories_migrated: false,
+            last_click_toggle: None,
+            trail: PlayerTrail::default(),
+            show_trail: true,
+            custom_pins: Vec::new(),
+            auto_open: false,
+            compass_rotate: false,
+            compass_tween: None,
+            compass_last_tick: None,
+            aimed_marker: None,
+            aim_camera: false,
+        }
+    }
+
+    fn category(key: &str, group: &str, collectible: bool, marker_indices: Vec<usize>) -> Category {
+        Category {
+            key: key.into(),
+            name: key.into(),
+            group: group.into(),
+            collectible,
+            pays_money: false,
+            reward: "",
+            unlock_note: "",
+            color_rgb: 0,
+            marker_indices,
+        }
+    }
+
+    fn marker(key: &str, cat_idx: usize, u: f64, v: f64) -> Marker {
+        Marker {
+            key: key.into(),
+            cat_idx,
+            name: key.into(),
+            area: String::new(),
+            desc: String::new(),
+            screenshot: String::new(),
+            rng_warning: false,
+            pays_money: false,
+            game_x: 0.0,
+            game_y: 0.0,
+            u,
+            v,
+        }
+    }
+
+    #[test]
+    fn compass_rotation_snaps_direct_camera_and_tweens_mod_fallback() {
+        let mut st = test_state("compass");
+        let pi = std::f64::consts::PI;
+        st.compass_rotate = true;
+        st.follow_player = true;
+        st.aim_camera = true;
+        st.live.player = Some(LivePlayer {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            fwd_x: 1.0,
+            fwd_y: 0.0,
+            u: 0.5,
+            v: 0.5,
+        });
+        // Mod cam_yaw fallback (10 Hz): tween at constant speed, not a snap.
+        st.live.cam_fwd = Some((1.0, 0.0));
+        st.live.cam_fwd_direct = false;
+        st.cam.rotation = 0.0;
+        assert!(st.update_compass_rotation(Some(0.035)));
+        assert!((st.cam.rotation + pi / 8.0).abs() < 1e-12, "{}", st.cam.rotation);
+        assert!(st.compass_tween.is_some());
+        // dt = None (toggle/startup) snaps straight to the target.
+        st.cam.rotation = 0.0;
+        st.compass_tween = None;
+        assert!(st.update_compass_rotation(None));
+        assert!((st.cam.rotation + pi / 2.0).abs() < 1e-12);
+        assert!(st.compass_tween.is_none());
+        // Direct 60 Hz camera memory snaps even when a frame dt is supplied.
+        st.cam.rotation = 0.0;
+        st.live.cam_fwd_direct = true;
+        st.live.cam_fwd = Some((0.0, -1.0));
+        let expected = compass_target(true, true, Some((0.0, -1.0)), 0.0);
+        assert!(st.update_compass_rotation(Some(0.016)));
+        assert_eq!(st.cam.rotation, expected);
+        assert!(st.compass_tween.is_none());
+        // Player-aim mode ignores the direct camera flag and tweens player heading.
+        st.aim_camera = false;
+        st.cam.rotation = 0.0;
+        let east = heading_rotation(1.0, 0.0);
+        assert!(st.update_compass_rotation(Some(0.035)));
+        assert!((st.cam.rotation - east * 0.25).abs() < 1e-12);
+        assert!(st.compass_tween.is_some());
+        // Compass off resets north-up immediately.
+        st.compass_rotate = false;
+        assert!(st.update_compass_rotation(Some(0.016)));
+        assert_eq!(st.cam.rotation, 0.0);
+        assert!(st.compass_tween.is_none());
+        // Compass on with Follow off freezes at the current heading.
+        st.compass_rotate = true;
+        st.follow_player = false;
+        st.cam.rotation = 0.7;
+        st.compass_tween = None;
+        assert!(!st.update_compass_rotation(Some(0.016)));
+        assert_eq!(st.cam.rotation, 0.7);
+        assert!(st.compass_tween.is_none());
+        // Compass on + Following without a live player falls back north-up.
+        st.follow_player = true;
+        st.live.player = None;
+        st.live.cam_fwd_direct = true;
+        assert!(st.update_compass_rotation(Some(0.016)));
+        assert_eq!(st.cam.rotation, 0.0);
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn app_state_marker_filters_routes_layout_and_hit_testing() {
+        let mut st = test_state("features");
+        st.cam.center_u = 0.5;
+        st.cam.center_v = 0.5;
+        st.cam.zoom = 10.0;
+        st.cam.rotation = 0.0;
+        st.data = MapData {
+            categories: vec![
+                category("card", "Collectibles", true, vec![0, 1]),
+                category("shop", "Places", false, vec![2]),
+            ],
+            markers: vec![
+                marker("m0", 0, 0.5, 0.5),
+                marker("m1", 0, 0.5, 0.5),
+                marker("m2", 1, 0.5, 0.5),
+            ],
+            ..MapData::default()
+        };
+        st.enabled_cats = ["card", "shop"].into_iter().map(String::from).collect();
+        st.collected = ["m0", "m2"].into_iter().map(String::from).collect();
+
+        // Hide Found hides collected collectibles, keeps permanent places, and
+        // leaves the selected pin visible. Category filter gates everything.
+        st.hide_collected = true;
+        assert!(!st.marker_visible(0));
+        assert!(st.marker_visible(1));
+        assert!(st.marker_visible(2));
+        assert!(!st.marker_visible(3));
+        assert!(!st.marker_visible(usize::MAX));
+        st.selected_marker = Some(0);
+        assert!(st.marker_visible(0));
+        st.selected_marker = None;
+        st.enabled_cats.remove("card");
+        assert!(!st.marker_visible(1));
+        assert!(st.marker_visible(2));
+        st.enabled_cats.insert("card".into());
+
+        st.recompute_found_counts();
+        assert_eq!(st.collectible_counts(), (1, 2));
+        assert_eq!(st.cat_found_counts, vec![1, 1]);
+
+        // Default layout at 1280x800, text scale 1.0, DPI 1.0.
+        st.hide_collected = false;
+        assert_eq!(st.sidebar_w(), 336);
+        assert_eq!(st.map_rect(), (336, 0, 944, 774));
+        assert_eq!(st.row_height(), 26);
+        assert_eq!(st.status_height(), 26);
+        assert_eq!(st.slider_rect(), (78, 122, 250, 24));
+        let btns = st.sidebar_buttons();
+        assert_eq!(
+            btns.map(|b| b.label),
+            [
+                "Collectibles",
+                "All",
+                "None",
+                "Presets \u{25BE}",
+                "Hide Found",
+                "Night Map",
+                "Refresh"
+            ]
+        );
+        assert!(btns.iter().all(|b| b.x >= 0 && b.y >= 0 && b.w > 0 && b.h > 0 && b.x + b.w <= 336));
+        st.hide_collected = true;
+        st.night_mode = true;
+        let toggled = st.sidebar_buttons();
+        assert_eq!(toggled[4].label, "Show Found");
+        assert_eq!(toggled[5].label, "Day Map");
+
+        // Narrow windows keep at least 200 px of map and a 40 px slider floor.
+        st.win_w = 400;
+        assert_eq!(st.sidebar_w(), 200);
+        assert_eq!(st.map_rect(), (200, 0, 200, 774));
+        assert_eq!(st.slider_rect(), (78, 122, 114, 24));
+        st.win_w = 100;
+        assert_eq!(st.sidebar_w(), 0);
+        assert_eq!(st.slider_rect().2, 40);
+        st.win_w = 1280;
+        st.sidebar_open = false;
+        assert_eq!(st.sidebar_w(), 0);
+        assert_eq!(st.map_rect(), (0, 0, 1280, 774));
+        st.sidebar_open = true;
+
+        // Aim direction: camera when aim_camera and camera vector exist, else player.
+        let p = LivePlayer {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            fwd_x: 0.3,
+            fwd_y: 0.4,
+            u: 0.5,
+            v: 0.5,
+        };
+        st.live.cam_fwd = Some((0.0, 1.0));
+        st.aim_camera = true;
+        assert_eq!(st.aim_dir(&p), (0.0, 1.0));
+        st.live.cam_fwd = None;
+        assert_eq!(st.aim_dir(&p), (0.3, 0.4));
+        st.live.cam_fwd = Some((1.0, 0.0));
+        st.aim_camera = false;
+        assert_eq!(st.aim_dir(&p), (0.3, 0.4));
+
+        // Custom pin route text only appears at 2+ pins.
+        st.custom_pins = vec![CustomPin { u: 0.0, v: 0.0, label: "Pin 1".into() }];
+        assert_eq!(st.route_points(), vec![(0.0, 0.0)]);
+        assert_eq!(st.route_text(), "");
+        st.custom_pins.push(CustomPin { u: 0.1, v: 0.0, label: "Pin 2".into() });
+        let dist = route_distance_m(&st.route_points());
+        assert_eq!(st.route_text(), format!("{} across 2 pins", format_distance(dist)));
+
+        // Hit testing: overlapping markers ordered by distance then index,
+        // filtered by visibility, and out-of-map/sidebar clicks return nothing.
+        st.hide_collected = false;
+        let (mx, my, mw, mh) = st.map_rect();
+        let (sx, sy) = st.cam.uv_to_viewport(0.5, 0.5, mw as f64, mh as f64);
+        let hx = mx + sx.round() as i32;
+        let hy = my + sy.round() as i32;
+        assert_eq!(st.markers_at(hx, hy), vec![0, 1, 2]);
+        assert!(st.markers_at(mx - 1, hy).is_empty());
+        assert!(st.markers_at(hx, st.win_h).is_empty());
+        st.enabled_cats.remove("shop");
+        assert_eq!(st.markers_at(hx, hy), vec![0, 1]);
+        st.enabled_cats.insert("shop".into());
+        st.hide_collected = true;
+        assert_eq!(st.markers_at(hx, hy), vec![1, 2]);
+        st.selected_marker = Some(0);
+        assert_eq!(st.markers_at(hx, hy), vec![0, 1, 2]);
+
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    fn center_btn(b: BtnRect) -> (i32, i32) {
+        (b.x + b.w / 2, b.y + b.h / 2)
+    }
+
+    fn row_tags(rows: &[ListRow]) -> Vec<(bool, usize)> {
+        rows.iter()
+            .map(|r| match r {
+                ListRow::Category(i) => (true, *i),
+                ListRow::Marker(i) => (false, *i),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn update_aimed_tracks_auto_open_heading_and_filters() {
+        let mut st = test_state("aimed");
+        st.follow_player = true;
+        st.auto_open = true;
+        st.aim_camera = false;
+        st.enabled_cats = ["card"].into_iter().map(String::from).collect();
+        let mut m0 = marker("ahead", 0, 0.5, 0.5);
+        m0.game_x = 10.0;
+        m0.game_y = 100.0;
+        m0.name = "Ahead Pin".into();
+        let mut m1 = marker("behind", 0, 0.51, 0.5);
+        m1.game_x = 0.0;
+        m1.game_y = -100.0;
+        let mut m2 = marker("disabled", 1, 0.52, 0.5);
+        m2.game_x = 0.0;
+        m2.game_y = 50.0;
+        st.data = MapData {
+            categories: vec![
+                category("card", "Collectibles", true, vec![0, 1]),
+                category("off", "Collectibles", true, vec![2]),
+            ],
+            markers: vec![m0, m1, m2],
+            ..MapData::default()
+        };
+        let p = LivePlayer {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            fwd_x: 0.0,
+            fwd_y: 1.0,
+            u: 0.5,
+            v: 0.5,
+        };
+        st.live.player = Some(p.clone());
+        assert!(st.update_aimed());
+        assert_eq!(st.aimed_marker, Some(0));
+        assert!(!st.update_aimed(), "unchanged aimed marker returns false");
+
+        // Hiding the found aimed pin clears it; un-hiding restores it.
+        st.hide_collected = true;
+        st.collected.insert("ahead".into());
+        assert!(st.update_aimed());
+        assert_eq!(st.aimed_marker, None);
+        st.hide_collected = false;
+        st.collected.clear();
+        assert!(st.update_aimed());
+        assert_eq!(st.aimed_marker, Some(0));
+
+        // Camera aim direction overrides player facing; missing camera falls back.
+        st.aim_camera = true;
+        st.live.cam_fwd = Some((0.0, -1.0));
+        assert!(st.update_aimed());
+        assert_eq!(st.aimed_marker, Some(1));
+        st.live.cam_fwd = None;
+        assert!(st.update_aimed());
+        assert_eq!(st.aimed_marker, Some(0));
+
+        // Aiming only runs while auto-open + following with a live player.
+        st.auto_open = false;
+        assert!(st.update_aimed());
+        assert_eq!(st.aimed_marker, None);
+        st.auto_open = true;
+        st.follow_player = false;
+        assert!(!st.update_aimed());
+        assert_eq!(st.aimed_marker, None);
+        st.follow_player = true;
+        assert!(st.update_aimed());
+        assert_eq!(st.aimed_marker, Some(0));
+        st.live.player = None;
+        assert!(st.update_aimed());
+        assert_eq!(st.aimed_marker, None);
+
+        // toggle_auto_open flips the flag, recomputes aim, and persists progress.
+        st.live.player = Some(p);
+        st.auto_open = false;
+        st.aimed_marker = None;
+        st.toggle_auto_open();
+        assert!(st.auto_open);
+        assert_eq!(st.aimed_marker, Some(0));
+        st.toggle_auto_open();
+        assert!(!st.auto_open);
+        assert_eq!(st.aimed_marker, None);
+        let (prog, warn) = UserProgress::load(&st.progress_path);
+        assert!(warn.is_none());
+        assert!(!prog.auto_open);
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn list_search_rows_scroll_and_row_click_paths() {
+        let mut st = test_state("list");
+        let mut c0 = category("card", "Collectibles", true, vec![0, 1]);
+        c0.name = "Collectible cards".into();
+        c0.pays_money = true;
+        c0.reward = "$ Cash \u{2014} sell cards";
+        let mut c1 = category("shop", "Places", false, vec![2]);
+        c1.name = "Shops".into();
+        let mut c2 = category("bank", "Crime", false, vec![]);
+        c2.name = "Heist vaults".into();
+        c2.pays_money = true;
+        let mut m0 = marker("needle-card", 0, 0.5, 0.5);
+        m0.name = "Needle Card".into();
+        m0.area = "Vice Beach".into();
+        m0.desc = "hidden under pier".into();
+        let mut m1 = marker("plain-card", 0, 0.51, 0.5);
+        m1.name = "Plain Card".into();
+        m1.area = "Downtown".into();
+        m1.desc = "roof".into();
+        let mut m2 = marker("corner-shop", 1, 0.52, 0.5);
+        m2.name = "Corner Shop".into();
+        m2.area = "Little Haiti".into();
+        m2.desc = "open 24h".into();
+        let base_data = || MapData {
+            categories: vec![c0.clone(), c1.clone(), c2.clone()],
+            markers: vec![m0.clone(), m1.clone(), m2.clone()],
+            ..MapData::default()
+        };
+        st.data = base_data();
+        st.enabled_cats = ["card", "shop"].into_iter().map(String::from).collect();
+
+        st.search_text.clear();
+        st.rebuild_list_rows();
+        assert_eq!(row_tags(&st.list_rows), vec![(true, 0), (true, 1), (true, 2)]);
+
+        st.search_text = "  MONEY ".into();
+        st.rebuild_list_rows();
+        assert_eq!(row_tags(&st.list_rows), vec![(true, 0), (true, 2)]);
+        st.search_text = "NEEDLE".into();
+        st.rebuild_list_rows();
+        assert_eq!(row_tags(&st.list_rows), vec![(false, 0)]);
+        st.search_text = "little haiti".into();
+        st.rebuild_list_rows();
+        assert_eq!(row_tags(&st.list_rows), vec![(false, 2)]);
+        st.search_text = "places".into();
+        st.rebuild_list_rows();
+        assert_eq!(row_tags(&st.list_rows), vec![(true, 1)]);
+        st.search_text = "vault".into();
+        st.rebuild_list_rows();
+        assert_eq!(row_tags(&st.list_rows), vec![(true, 2)]);
+        st.search_text = "nothing-matches".into();
+        st.rebuild_list_rows();
+        assert!(st.list_rows.is_empty());
+
+        // Marker results cap at 120 and scroll clamps to the new content height.
+        st.data.markers = (0..130)
+            .map(|i| {
+                let mut m = marker(&format!("cap-{i}"), 0, 0.5, 0.5);
+                m.name = format!("Cap Match {i}");
+                m
+            })
+            .collect();
+        st.data.categories = vec![category("bulk", "Other", false, vec![])];
+        st.search_text = "cap match".into();
+        st.rebuild_list_rows();
+        assert_eq!(st.list_rows.len(), 120);
+        assert!(matches!(st.list_rows.first(), Some(ListRow::Marker(0))));
+        assert!(matches!(st.list_rows.last(), Some(ListRow::Marker(119))));
+        let max_scroll = st.max_list_scroll();
+        assert!(max_scroll > 0);
+        st.list_scroll = 1_000_000;
+        st.rebuild_list_rows();
+        assert_eq!(st.list_scroll, max_scroll);
+
+        // Row click toggles a category and saves; right-click solos, second right-click resets.
+        st.data = base_data();
+        st.enabled_cats = ["card", "shop"].into_iter().map(String::from).collect();
+        st.search_text.clear();
+        st.list_scroll = 0;
+        st.rebuild_list_rows();
+        let top = st.list_top();
+        let rh = st.row_height();
+        assert!(matches!(st.handle_click(10, top + 5, false), ClickAction::None));
+        assert!(!st.enabled_cats.contains("card"));
+        assert!(st.enabled_cats.contains("shop"));
+        st.handle_click(10, top + 5, false);
+        assert!(st.enabled_cats.contains("card"));
+        st.handle_click(10, top + rh + 5, true);
+        assert_eq!(st.enabled_cats, HashSet::from(["shop".to_string()]));
+        assert_eq!(
+            st.prev_enabled_cats,
+            Some(HashSet::from(["card".to_string(), "shop".to_string()]))
+        );
+        st.handle_click(10, top + rh + 5, true);
+        assert_eq!(st.enabled_cats, HashSet::from(["card".to_string()]));
+
+        // Marker search row jumps to the marker, enables its category, and stops following.
+        st.search_text = "needle".into();
+        st.rebuild_list_rows();
+        assert!(matches!(st.list_rows.first(), Some(ListRow::Marker(0))));
+        st.follow_player = true;
+        st.handle_click(10, top + 5, false);
+        assert!(!st.follow_player);
+        assert_eq!(st.selected_marker, Some(0));
+        assert!(st.enabled_cats.contains("card"));
+        assert_eq!((st.cam.center_u, st.cam.center_v), (0.5, 0.5));
+        assert!(st.cam.zoom >= 14.0);
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn handle_click_buttons_presets_map_toggle_and_stack_menu() {
+        let mut st = test_state("clicks");
+        let mut c0 = category("card", "Collectibles", true, vec![0, 1]);
+        c0.name = "Cards".into();
+        let c1 = category("shop", "Places", false, vec![2]);
+        let mut m0 = marker("m0", 0, 0.5, 0.5);
+        m0.name = "A&B Pin".into();
+        let mut m1 = marker("m1", 0, 0.5, 0.5);
+        m1.name = "Other Pin".into();
+        let mut m2 = marker("m2", 1, 0.5, 0.5);
+        m2.name = "Shop Pin".into();
+        st.data = MapData {
+            categories: vec![c0, c1],
+            markers: vec![m0, m1, m2],
+            ..MapData::default()
+        };
+        st.enabled_cats = ["card", "shop"].into_iter().map(String::from).collect();
+        st.cam.center_u = 0.5;
+        st.cam.center_v = 0.5;
+        st.cam.zoom = 10.0;
+        st.cam.rotation = 0.0;
+        st.category_presets = vec![CategoryPreset {
+            name: "Cards".into(),
+            categories: vec!["card".into()],
+        }];
+        st.search_text.clear();
+        st.rebuild_list_rows();
+
+        let side_btn = |st: &AppState, id: u32| {
+            st.sidebar_buttons().into_iter().find(|b| b.id == id).expect("sidebar button")
+        };
+        let (x, y) = center_btn(side_btn(&st, BTN_NONE));
+        st.handle_click(x, y, false);
+        assert!(st.enabled_cats.is_empty());
+        assert!(st.prev_enabled_cats.is_some());
+        let (x, y) = center_btn(side_btn(&st, BTN_ALL));
+        st.handle_click(x, y, false);
+        assert_eq!(
+            st.enabled_cats,
+            HashSet::from(["card".to_string(), "shop".to_string()])
+        );
+        let (x, y) = center_btn(side_btn(&st, BTN_COLLECTIBLES));
+        st.handle_click(x, y, false);
+        assert_eq!(st.enabled_cats, HashSet::from(["card".to_string()]));
+
+        let pb = side_btn(&st, BTN_PRESETS);
+        match st.handle_click(pb.x + 1, pb.y + 1, false) {
+            ClickAction::PresetsMenu { x, y, presets, has_prev, default_name, .. } => {
+                assert_eq!((x, y), (pb.x, pb.y + pb.h));
+                assert_eq!(presets, vec![("Cards".to_string(), 1, true)]);
+                assert!(has_prev);
+                assert_eq!(default_name, "Preset 1");
+            }
+            _ => panic!("expected preset menu"),
+        }
+
+        let hb = side_btn(&st, BTN_HIDE_FOUND);
+        let (x, y) = center_btn(hb);
+        st.handle_click(x, y, false);
+        assert!(st.hide_collected);
+        st.handle_click(x, y, false);
+        assert!(!st.hide_collected);
+        let db = side_btn(&st, BTN_DAY_NIGHT);
+        let (x, y) = center_btn(db);
+        st.handle_click(x, y, false);
+        assert!(st.night_mode);
+        st.handle_click(x, y, false);
+        assert!(!st.night_mode);
+
+        // Map toolbar: sidebar toggle changes map rect; reopen using recomputed button.
+        let toggle = |st: &AppState| {
+            *st.map_buttons()
+                .iter()
+                .find(|b| b.id == BTN_TOGGLE_SIDEBAR)
+                .expect("toggle button")
+        };
+        let b = toggle(&st);
+        let (x, y) = center_btn(b);
+        st.handle_click(x, y, false);
+        assert!(!st.sidebar_open);
+        assert_eq!(st.map_rect(), (0, 0, 1280, 774));
+        let b = toggle(&st);
+        let (x, y) = center_btn(b);
+        st.handle_click(x, y, false);
+        assert!(st.sidebar_open);
+        assert_eq!(st.map_rect(), (336, 0, 944, 774));
+
+        let tb = *st
+            .map_buttons()
+            .iter()
+            .find(|b| b.id == BTN_TRAIL)
+            .expect("trail button");
+        let (x, y) = center_btn(tb);
+        st.handle_click(x, y, false);
+        assert!(!st.show_trail);
+        st.handle_click(x, y, false);
+        assert!(st.show_trail);
+
+        st.live.player = Some(LivePlayer {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            fwd_x: 0.0,
+            fwd_y: 1.0,
+            u: 0.7,
+            v: 0.3,
+        });
+        let fb = *st
+            .map_buttons()
+            .iter()
+            .find(|b| b.id == BTN_FOLLOW)
+            .expect("follow button");
+        let (x, y) = center_btn(fb);
+        st.handle_click(x, y, false);
+        assert!(st.follow_player);
+        assert_eq!((st.cam.center_u, st.cam.center_v), (0.7, 0.3));
+        assert!(st.cam.zoom >= 13.5);
+        st.handle_click(x, y, false);
+        assert!(!st.follow_player);
+
+        let ab = *st
+            .map_buttons()
+            .iter()
+            .find(|b| b.id == BTN_AUTO_OPEN)
+            .expect("auto-open button");
+        let (x, y) = center_btn(ab);
+        st.handle_click(x, y, false);
+        assert!(st.auto_open);
+
+        st.compass_rotate = true;
+        st.aim_camera = false;
+        let am = *st
+            .map_buttons()
+            .iter()
+            .find(|b| b.id == BTN_AIM_MODE)
+            .expect("aim menu button");
+        let (x, y) = center_btn(am);
+        match st.handle_click(x, y, false) {
+            ClickAction::AimMenu { x, y, aim_camera, compass_rotate } => {
+                assert_eq!((x, y), (am.x, am.y + am.h));
+                assert!(!aim_camera);
+                assert!(compass_rotate);
+            }
+            _ => panic!("expected aim menu"),
+        }
+        st.compass_rotate = false;
+        st.auto_open = false;
+
+        // Map click toggles found at the hovered pin; right-click opens a stack menu.
+        st.enabled_cats = ["card", "shop"].into_iter().map(String::from).collect();
+        st.cam.rotation = 0.0;
+        st.cam.center_u = 0.5;
+        st.cam.center_v = 0.5;
+        st.cam.zoom = 10.0;
+        let (mx, my, mw, mh) = st.map_rect();
+        let (sx, sy) = st.cam.uv_to_viewport(0.5, 0.5, mw as f64, mh as f64);
+        let (hx, hy) = (mx + sx.round() as i32, my + sy.round() as i32);
+        st.hide_collected = false;
+        st.handle_click(hx, hy, false);
+        assert!(st.collected.contains("m0"));
+        assert_eq!(st.selected_marker, Some(0));
+        assert_eq!(st.last_click_toggle.as_deref(), Some("m0"));
+
+        match st.handle_click(hx, hy, true) {
+            ClickAction::StackMenu { items, total, .. } => {
+                assert_eq!(total, 3);
+                let keys: Vec<&str> = items.iter().map(|(k, _)| k.as_str()).collect();
+                assert_eq!(keys, vec!["m1", "m2", "m0"]);
+                assert_eq!(items[0].1, "[ ] Other Pin (Cards)");
+                assert_eq!(items[1].1, "[ ] Shop Pin (shop)");
+                assert_eq!(items[2].1, "[x] A&&B Pin (Cards)");
+            }
+            _ => panic!("expected stack menu"),
+        }
+        // A single visible hit returns no stack menu.
+        st.enabled_cats = HashSet::from(["shop".to_string()]);
+        match st.handle_click(hx, hy, true) {
+            ClickAction::None => {}
+            _ => panic!("single hit should not open a stack menu"),
+        }
+        st.enabled_cats = ["card", "shop"].into_iter().map(String::from).collect();
+
+        // Clicking the pin again un-marks it; clicking empty map clears selection.
+        st.handle_click(hx, hy, false);
+        assert!(!st.collected.contains("m0"));
+        assert_eq!(st.selected_marker, Some(0));
+        st.handle_click(mx + 5, my + 5, false);
+        assert_eq!(st.selected_marker, None);
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn stack_menu_sorts_unfound_first_and_caps_at_twelve() {
+        let mut st = test_state("stack");
+        let mut c = category("card", "Collectibles", true, (0..15).collect());
+        c.name = "Cards".into();
+        let markers = (0..15)
+            .map(|i| {
+                let mut m = marker(&format!("k{i}"), 0, 0.5, 0.5);
+                m.name = format!("Pin{i}");
+                m
+            })
+            .collect();
+        st.data = MapData {
+            categories: vec![c],
+            markers,
+            ..MapData::default()
+        };
+        st.enabled_cats = HashSet::from(["card".to_string()]);
+        st.cam.center_u = 0.5;
+        st.cam.center_v = 0.5;
+        st.cam.zoom = 10.0;
+        st.cam.rotation = 0.0;
+        let (mx, _, mw, mh) = st.map_rect();
+        let (sx, sy) = st.cam.uv_to_viewport(0.5, 0.5, mw as f64, mh as f64);
+        let (hx, hy) = (mx + sx.round() as i32, sy.round() as i32);
+        st.collected.insert("k2".into());
+        match st.prepare_marker_stack_menu(hx, hy) {
+            ClickAction::StackMenu { items, total, .. } => {
+                assert_eq!(total, 15);
+                assert_eq!(items.len(), 12);
+                let keys: Vec<&str> = items.iter().map(|(k, _)| k.as_str()).collect();
+                assert_eq!(
+                    keys,
+                    vec!["k0", "k1", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10", "k11", "k12"]
+                );
+                assert_eq!(items[0].1, "[ ] Pin0 (Cards)");
+            }
+            _ => panic!("expected stack menu"),
+        }
+        match st.prepare_marker_stack_menu(mx - 1, hy) {
+            ClickAction::None => {}
+            _ => panic!("outside map should return no stack menu"),
+        }
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn custom_pins_waypoints_compass_and_progress_persistence() {
+        let mut st = test_state("persist");
+
+        st.add_custom_pin_at(0.2, 0.4);
+        assert_eq!(
+            st.custom_pins,
+            vec![CustomPin { u: 0.2, v: 0.4, label: "Pin 1".into() }]
+        );
+        st.add_custom_pin_at(0.3, 0.6);
+        assert_eq!(st.custom_pins[1].label, "Pin 2");
+        assert!(
+            st.loading_msg.starts_with("Pin 2 dropped") && st.loading_msg.contains("across 2 pins"),
+            "{}",
+            st.loading_msg
+        );
+        for i in st.custom_pins.len()..MAX_CUSTOM_PINS {
+            st.custom_pins.push(CustomPin {
+                u: 0.0,
+                v: 0.0,
+                label: format!("Pin {}", i + 1),
+            });
+        }
+        st.add_custom_pin_at(0.9, 0.9);
+        assert_eq!(st.custom_pins.len(), MAX_CUSTOM_PINS);
+        assert!(st.loading_msg.contains("Pin limit reached (64)"), "{}", st.loading_msg);
+        st.clear_custom_pins();
+        assert!(st.custom_pins.is_empty());
+        assert_eq!(st.loading_msg, "Custom pins cleared");
+
+        // Waypoint bridge: writes coords/clear request beside the sync mod storage.
+        let scripts = st.exe_dir.join("scripts");
+        std::fs::create_dir_all(scripts.join(".data")).unwrap();
+        let sync = scripts.join(".data").join("gtavimap_sync.json");
+        std::fs::write(&sync, b"{}").unwrap();
+        let script = scripts.join("gtavimap_waypoint.luau");
+        std::fs::write(&script, b"-- test").unwrap();
+        st.live.test_set_mod_roots(Some(sync), None);
+        st.live.mod_waypoint = Some(Some((1.0, 2.0)));
+        st.set_waypoint(123.4, -567.8);
+        assert_eq!(st.waypoint, Some((123.4, -567.8)));
+        let pending = st.pending_waypoint.expect("pending waypoint request");
+        assert_eq!(pending.expected, Some((123.4, -567.8)));
+        assert!(pending.deadline > Instant::now());
+        assert!(st.live.mod_waypoint.is_none());
+        assert!(
+            st.loading_msg.contains("Waypoint requested at (123, -568) via VISE mod"),
+            "{}",
+            st.loading_msg
+        );
+        let content = std::fs::read_to_string(&script).unwrap();
+        assert!(content.contains("local ENABLED = true"));
+        assert!(content.contains("local WAYPOINT_X = 123.4"));
+        assert!(content.contains("local WAYPOINT_Y = -567.8"));
+        let (prog, warn) = UserProgress::load(&st.progress_path);
+        assert!(warn.is_none());
+        assert_eq!(prog.waypoint, Some((123.4, -567.8)));
+
+        st.clear_waypoint();
+        assert_eq!(st.waypoint, None);
+        assert_eq!(st.pending_waypoint.as_ref().unwrap().expected, None);
+        assert_eq!(st.loading_msg, "Waypoint cleared");
+        let content = std::fs::read_to_string(&script).unwrap();
+        assert!(content.contains("local CLEAR_WAYPOINT = true"));
+        let (prog, _) = UserProgress::load(&st.progress_path);
+        assert_eq!(prog.waypoint, None);
+
+        std::fs::remove_file(&script).unwrap();
+        st.set_waypoint(1.0, 2.0);
+        assert_eq!(st.waypoint, None);
+        assert!(st.pending_waypoint.is_none());
+        assert!(st.loading_msg.contains("needs the GTAVIMap VISE mod"), "{}", st.loading_msg);
+        st.waypoint = Some((5.0, 6.0));
+        st.clear_waypoint();
+        assert_eq!(st.waypoint, None);
+        assert!(st.loading_msg.contains("needs the GTAVIMap VISE mod"));
+
+        // Compass toggle snaps to the direct camera while following and saves state.
+        st.follow_player = true;
+        st.compass_rotate = false;
+        st.cam.rotation = 0.0;
+        st.live.player = Some(LivePlayer {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            fwd_x: 1.0,
+            fwd_y: 0.0,
+            u: 0.5,
+            v: 0.5,
+        });
+        st.live.cam_fwd = Some((1.0, 0.0));
+        st.live.cam_fwd_direct = true;
+        st.aim_camera = true;
+        st.toggle_compass();
+        assert!(st.compass_rotate);
+        assert!((st.cam.rotation - heading_rotation(1.0, 0.0)).abs() < 1e-12);
+        assert!(st.loading_msg.contains("Compass on"));
+        let (prog, _) = UserProgress::load(&st.progress_path);
+        assert!(prog.compass_rotate);
+        st.toggle_compass();
+        assert!(!st.compass_rotate);
+        assert_eq!(st.cam.rotation, 0.0);
+        assert_eq!(st.loading_msg, "Compass off: north up");
+        let (prog, _) = UserProgress::load(&st.progress_path);
+        assert!(!prog.compass_rotate);
+
+        // Full progress round-trip through save_progress.
+        st.collected = ["a", "b"].into_iter().map(String::from).collect();
+        st.enabled_cats = HashSet::from(["card".to_string()]);
+        st.hide_collected = true;
+        st.night_mode = true;
+        st.cam.center_u = 0.4;
+        st.cam.center_v = 0.6;
+        st.cam.zoom = 12.5;
+        st.seen_follow_tip = true;
+        st.show_follow_tip = true;
+        st.custom_pins = vec![CustomPin { u: 0.1, v: 0.2, label: "Pin 1".into() }];
+        st.auto_open = true;
+        st.aim_camera = false;
+        st.compass_rotate = true;
+        st.text_scale = 1.5;
+        st.waypoint = Some((10.0, 20.0));
+        st.category_presets = vec![CategoryPreset {
+            name: "P".into(),
+            categories: vec!["card".into()],
+        }];
+        st.categories_migrated = true;
+        st.save_progress();
+        let (p, warn) = UserProgress::load(&st.progress_path);
+        assert!(warn.is_none());
+        assert_eq!(p.collected, st.collected);
+        assert_eq!(p.enabled_categories, Some(st.enabled_cats.clone()));
+        assert!(p.hide_collected && p.night_mode && p.seen_follow_tip && p.auto_open);
+        assert!(p.aim_with_player && p.compass_rotate && p.categories_migrated);
+        assert_eq!((p.center_u, p.center_v, p.zoom), (Some(0.4), Some(0.6), Some(12.5)));
+        assert_eq!(p.custom_pins, st.custom_pins);
+        assert_eq!(p.text_scale, 1.5);
+        assert_eq!(p.waypoint, Some((10.0, 20.0)));
+        assert_eq!(p.category_presets, st.category_presets);
+
+        // save_blocked suppresses writes until cleared.
+        st.save_blocked = true;
+        st.collected.insert("blocked".into());
+        st.save_progress();
+        let (p, _) = UserProgress::load(&st.progress_path);
+        assert!(!p.collected.contains("blocked"));
+        st.save_blocked = false;
+        st.save_progress();
+        let (p, _) = UserProgress::load(&st.progress_path);
+        assert!(p.collected.contains("blocked"));
+
+        st.show_follow_tip = true;
+        st.seen_follow_tip = false;
+        st.save_progress();
+        st.dismiss_follow_tip();
+        assert!(!st.show_follow_tip && st.seen_follow_tip);
+        let (p, _) = UserProgress::load(&st.progress_path);
+        assert!(p.seen_follow_tip);
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+
+        // A blocked fresh state never creates progress.json.
+        let mut blocked = test_state("blocked");
+        blocked.save_blocked = true;
+        blocked.save_progress();
+        assert!(!blocked.progress_path.exists());
+        blocked.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&blocked.exe_dir);
+
+        // enable_collectibles_only keeps collectible categories, with a first-5 fallback.
+        let mut coll = test_state("collectibles");
+        coll.data = MapData {
+            categories: vec![
+                category("card", "Collectibles", true, vec![]),
+                category("shop", "Places", false, vec![]),
+                category("watch", "Collectibles", true, vec![]),
+            ],
+            ..MapData::default()
+        };
+        coll.enabled_cats = HashSet::from(["shop".to_string()]);
+        coll.enable_collectibles_only();
+        assert_eq!(
+            coll.enabled_cats,
+            HashSet::from(["card".to_string(), "watch".to_string()])
+        );
+        coll.data.categories = (0..7)
+            .map(|i| category(&format!("cat{i}"), "Other", false, vec![]))
+            .collect();
+        coll.enabled_cats = HashSet::from(["stale".to_string()]);
+        coll.enable_collectibles_only();
+        let expected: HashSet<String> = (0..5).map(|i| format!("cat{i}")).collect();
+        assert_eq!(coll.enabled_cats, expected);
+        coll.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&coll.exe_dir);
+    }
+
+    #[test]
+    fn live_pickups_mod_done_and_save_sync_apply() {
+        let mut st = test_state("sync");
+        let make_marker = |key: &str, gx: f64, gy: f64, name: &str| {
+            let mut m = marker(key, 0, 0.5, 0.5);
+            m.game_x = gx;
+            m.game_y = gy;
+            m.name = name.into();
+            m
+        };
+        st.data = MapData {
+            categories: vec![category("card", "Collectibles", true, vec![0, 1, 2, 3])],
+            markers: vec![
+                make_marker("near", 100.0, 100.0, "Near Pin"),
+                make_marker("second", 200.0, 200.0, "Second Pin"),
+                make_marker("third", 300.0, 300.0, "Third Pin"),
+                make_marker("fourth", 400.0, 400.0, "Fourth Pin"),
+            ],
+            ..MapData::default()
+        };
+
+        // Live proximity pickups snap to the nearest matching marker within 30 m.
+        st.live.pending_pickups = vec![
+            LivePickup { hash: 0, meta_30: 1, meta_38: 2, x: 105.0, y: 100.0 },
+            LivePickup { hash: 0, meta_30: 1, meta_38: 2, x: 500.0, y: 500.0 },
+        ];
+        st.sync_live_collectibles();
+        assert_eq!(st.collected, HashSet::from(["near".to_string()]));
+        assert_eq!(st.loading_msg, "Live pickup synced: Near Pin");
+        assert!(st.live.pending_pickups.is_empty());
+        let (prog, _) = UserProgress::load(&st.progress_path);
+        assert!(prog.collected.contains("near"));
+
+        st.live.pending_pickups = vec![
+            LivePickup { hash: 0, meta_30: 1, meta_38: 2, x: 201.0, y: 200.0 },
+            LivePickup { hash: 0, meta_30: 1, meta_38: 2, x: 300.0, y: 301.0 },
+            // Magazine metadata does not match a card marker, so this pickup is skipped.
+            LivePickup { hash: 0, meta_30: 1, meta_38: 0x4CB8_F167, x: 400.0, y: 400.0 },
+        ];
+        st.sync_live_collectibles();
+        assert_eq!(st.collected.len(), 3);
+        assert!(!st.collected.contains("fourth"));
+        assert_eq!(st.loading_msg, "Live synced +2 found item(s) from game RAM");
+
+        // Mod done hashes mark mapped pins once per dirty flag; unknown hashes add nothing.
+        st.collected.clear();
+        let bridge =
+            Arc::new(SaveBridge::test_with_mapping(&[(0x1234, "near"), (0x5678, "second")]));
+        st.save_bridge = Arc::new(Mutex::new(Some(Arc::clone(&bridge))));
+        st.live.mod_done = HashSet::from([0x1234, 0x5678, 0x9999]);
+        st.live.mod_done_dirty = true;
+        st.sync_mod_done();
+        assert_eq!(
+            st.collected,
+            HashSet::from(["near".to_string(), "second".to_string()])
+        );
+        assert!(!st.live.mod_done_dirty);
+        assert_eq!(st.loading_msg, "Mod synced +2 robbery/stunt/gang/weapon item(s)");
+        st.collected.clear();
+        st.sync_mod_done();
+        assert!(st.collected.is_empty());
+        st.loading_msg = "unchanged".into();
+        st.live.mod_done = HashSet::from([0x9999]);
+        st.live.mod_done_dirty = true;
+        st.sync_mod_done();
+        assert!(!st.live.mod_done_dirty);
+        assert_eq!(st.loading_msg, "unchanged");
+
+        // RAM found hashes use the bridge; a pending pickup with the same exact hash is skipped.
+        st.collected.clear();
+        st.live.live_found_counts = HashMap::from([(0x1234, 2)]);
+        st.live.live_found_dirty = true;
+        st.live.pending_pickups = vec![
+            LivePickup { hash: 0x1234, meta_30: 1, meta_38: 2, x: 300.0, y: 300.0 },
+        ];
+        st.sync_live_collectibles();
+        assert_eq!(st.collected, HashSet::from(["near".to_string()]));
+        assert!(!st.live.live_found_dirty);
+        assert!(st.live.pending_pickups.is_empty());
+        assert_eq!(st.loading_msg, "Live synced +1 found item(s) from game RAM");
+
+        // apply_save_sync adds matched pins, stores summary/stamp, and persists progress.
+        st.collected.clear();
+        let save_path = st.exe_dir.join("ASAVE");
+        let stamp1 = (save_path.clone(), SystemTime::UNIX_EPOCH + Duration::from_secs(100));
+        let summary = SaveSummary {
+            completion_pct: 50.0,
+            discovery_count: 20,
+            gang_cleared_count: 1,
+            discovered_vehicles_count: 3,
+            matched_pins: 2,
+        };
+        *st.pending_save_sync.lock().unwrap() = Some(PendingSaveSync {
+            matched: ["near", "second"].into_iter().map(String::from).collect(),
+            summary: Some(summary),
+            synced: Some(stamp1.clone()),
+        });
+        st.save_sync_in_flight = true;
+        st.apply_save_sync();
+        assert!(!st.save_sync_in_flight);
+        assert_eq!(
+            st.collected,
+            HashSet::from(["near".to_string(), "second".to_string()])
+        );
+        let got = st.save_summary.expect("summary stored");
+        assert_eq!(
+            (got.completion_pct, got.discovered_vehicles_count, got.matched_pins),
+            (50.0, 3, 2)
+        );
+        assert_eq!(st.last_synced_save, Some(stamp1));
+        assert!(st.save_sync_retry_at.is_none());
+        assert!(st.loading_msg.contains("Auto-synced +2 found item(s) from save"));
+        assert!(st.loading_msg.contains("Save 50.0%"));
+        let (prog, _) = UserProgress::load(&st.progress_path);
+        assert!(prog.collected.contains("near") && prog.collected.contains("second"));
+
+        // No pending outcome is a no-op besides clearing the in-flight flag.
+        st.save_sync_in_flight = true;
+        st.apply_save_sync();
+        assert!(!st.save_sync_in_flight);
+
+        // Failed outcome schedules a retry and keeps the previous stamp/summary/message.
+        let stamp_before = st.last_synced_save.clone();
+        st.loading_msg = "before failure".into();
+        *st.pending_save_sync.lock().unwrap() = Some(PendingSaveSync {
+            matched: HashSet::new(),
+            summary: None,
+            synced: None,
+        });
+        st.save_sync_in_flight = true;
+        st.apply_save_sync();
+        assert!(!st.save_sync_in_flight);
+        assert_eq!(st.last_synced_save, stamp_before);
+        assert!(st.save_sync_retry_at.is_some_and(|t| t > Instant::now()));
+        assert_eq!(st.save_summary.unwrap().completion_pct, 50.0);
+        assert_eq!(st.loading_msg, "before failure");
+
+        // Successful sync with no newly added pins refreshes summary and message.
+        let stamp2 = (save_path.clone(), SystemTime::UNIX_EPOCH + Duration::from_secs(200));
+        let summary2 = SaveSummary {
+            completion_pct: 62.5,
+            discovery_count: 30,
+            gang_cleared_count: 2,
+            discovered_vehicles_count: 4,
+            matched_pins: 5,
+        };
+        *st.pending_save_sync.lock().unwrap() = Some(PendingSaveSync {
+            matched: HashSet::from(["near".to_string()]),
+            summary: Some(summary2),
+            synced: Some(stamp2.clone()),
+        });
+        st.apply_save_sync();
+        assert_eq!(st.last_synced_save, Some(stamp2));
+        assert!(st.save_sync_retry_at.is_none());
+        assert!(st.loading_msg.contains("Save synced"));
+        assert!(st.loading_msg.contains("62.5%"));
+        assert_eq!(st.save_summary.unwrap().completion_pct, 62.5);
+
+        // maybe_start_save_sync guard branches never spawn a worker.
+        st.live.save = Some(SaveInfo {
+            mission: String::new(),
+            slot: String::new(),
+            chapter_hint: None,
+            completion_pct: 50.0,
+            path: save_path.clone(),
+            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(200),
+        });
+        st.save_bridge = Arc::new(Mutex::new(None));
+        st.save_crypto = Arc::new(Mutex::new(None));
+        st.last_synced_save = None;
+        st.save_sync_retry_at = None;
+        st.save_sync_in_flight = false;
+        st.maybe_start_save_sync();
+        assert!(!st.save_sync_in_flight);
+        st.save_bridge = Arc::new(Mutex::new(Some(Arc::clone(&bridge))));
+        st.maybe_start_save_sync();
+        assert!(!st.save_sync_in_flight, "missing crypto params must not start sync");
+        st.save_crypto = Arc::new(Mutex::new(Some(CryptoParams {
+            key: [0; 32],
+            counter: [0; 16],
+            inner_state: [0; 8],
+            outer_state: [0; 8],
+        })));
+        st.last_synced_save = Some((save_path.clone(), SystemTime::UNIX_EPOCH + Duration::from_secs(200)));
+        st.maybe_start_save_sync();
+        assert!(!st.save_sync_in_flight, "already synced stamp must not resync");
+        st.last_synced_save = None;
+        st.save_sync_retry_at = Some(Instant::now() + Duration::from_secs(60));
+        st.maybe_start_save_sync();
+        assert!(!st.save_sync_in_flight, "retry cooldown must defer sync");
+        st.save_sync_retry_at = None;
+        st.save_sync_in_flight = true;
+        st.maybe_start_save_sync();
+        assert!(st.save_sync_in_flight, "in-flight guard leaves flag untouched");
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn jumps_hover_follow_and_nearest_paths() {
+        let mut st = test_state("hover");
+        st.cam.center_u = 0.5;
+        st.cam.center_v = 0.5;
+        st.cam.zoom = 10.0;
+        st.cam.rotation = 0.0;
+        let mut c0 = category("card", "Collectibles", true, vec![0, 1]);
+        c0.name = "Cards".into();
+        let c1 = category("shop", "Places", false, vec![2]);
+        let mut m0 = marker("m0", 0, 0.5, 0.5);
+        m0.name = "Center Pin".into();
+        let mut m1 = marker("m1", 0, 0.42, 0.58);
+        m1.name = "Near Pin".into();
+        m1.game_x = 120.0;
+        m1.game_y = -80.0;
+        let mut m2 = marker("m2", 1, 0.5, 0.5);
+        m2.name = "Shop Pin".into();
+        st.data = MapData {
+            categories: vec![c0, c1],
+            markers: vec![m0, m1, m2],
+            ..MapData::default()
+        };
+        st.enabled_cats = ["card", "shop"].into_iter().map(String::from).collect();
+
+        let (mx, my, mw, mh) = st.map_rect();
+        let (sx, sy) = st.cam.uv_to_viewport(0.5, 0.5, mw as f64, mh as f64);
+        let (hx, hy) = (mx + sx.round() as i32, my + sy.round() as i32);
+        st.update_hover(hx, hy);
+        assert_eq!(st.hovered_marker, Some(0));
+        assert_eq!(st.hovered_stack, 2);
+
+        st.search_text.clear();
+        st.rebuild_list_rows();
+        st.update_hover(10, st.list_top() + 5);
+        assert_eq!(st.hovered_marker, None);
+        assert_eq!(st.hovered_stack, 0);
+        assert_eq!(st.hovered_row, Some(0));
+        st.update_hover(10, 5);
+        assert_eq!(st.hovered_row, None);
+        st.update_hover(mx + 3, my + 3);
+        assert_eq!(st.hovered_marker, None);
+        assert_eq!(st.hovered_stack, 0);
+        st.update_hover(mx + mw + 5, hy);
+        assert_eq!(st.hovered_marker, None);
+
+        // Hiding a found collectible exposes the next visible marker under the cursor.
+        st.hide_collected = true;
+        st.collected.insert("m0".into());
+        st.update_hover(hx, hy);
+        assert_eq!(st.hovered_marker, Some(2));
+        assert_eq!(st.hovered_stack, 1);
+        st.hide_collected = false;
+        st.collected.clear();
+
+        // Nearest uncollected jump messages for no-player, success, and none-left.
+        st.live.player = None;
+        st.loading_msg = "x".into();
+        st.jump_to_nearest_uncollected();
+        assert_eq!(st.loading_msg, "Nearest: live player not active");
+        st.live.player = Some(LivePlayer {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            fwd_x: 0.0,
+            fwd_y: 1.0,
+            u: 0.5,
+            v: 0.5,
+        });
+        st.enabled_cats = HashSet::from(["card".to_string()]);
+        st.collected.insert("m0".into());
+        st.jump_to_nearest_uncollected();
+        assert_eq!(st.selected_marker, Some(1));
+        let expected = format!(
+            "Nearest uncollected: Near Pin ({})",
+            format_distance(distance_m((0.0, 0.0), (120.0, -80.0)))
+        );
+        assert_eq!(st.loading_msg, expected);
+        assert_eq!((st.cam.center_u, st.cam.center_v), (0.42, 0.58));
+        assert!(st.cam.zoom >= 14.0);
+        st.collected.insert("m1".into());
+        st.loading_msg = "x".into();
+        st.jump_to_nearest_uncollected();
+        assert_eq!(st.loading_msg, "Nearest: no uncollected marker in enabled categories");
+
+        // Toolbar Nearest button jumps to the closest uncollected pin (m0 at 0,0).
+        st.cam.center_u = 0.5;
+        st.cam.center_v = 0.5;
+        st.cam.zoom = 10.0;
+        st.collected.clear();
+        let nb = *st
+            .map_buttons()
+            .iter()
+            .find(|b| b.id == BTN_NEAREST)
+            .expect("nearest button");
+        let (x, y) = center_btn(nb);
+        st.handle_click(x, y, false);
+        assert_eq!(st.selected_marker, Some(0));
+
+        // jump_first_result picks the first Marker row and enables its category.
+        st.selected_marker = None;
+        st.enabled_cats.clear();
+        st.list_rows = vec![ListRow::Category(0), ListRow::Marker(2), ListRow::Marker(1)];
+        st.jump_first_result();
+        assert_eq!(st.selected_marker, Some(2));
+        assert!(st.enabled_cats.contains("shop"));
+        st.list_rows = vec![ListRow::Category(0)];
+        st.jump_first_result();
+        assert_eq!(st.selected_marker, Some(2));
+
+        // Follow toggle without a player still flips flags; with one it centers/clamps zoom.
+        st.live.player = None;
+        st.follow_player = false;
+        st.toggle_follow_player();
+        assert!(st.follow_player);
+        st.toggle_follow_player();
+        assert!(!st.follow_player);
+        st.live.player = Some(LivePlayer {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            fwd_x: 0.0,
+            fwd_y: 1.0,
+            u: 0.8,
+            v: 0.2,
+        });
+        st.cam.zoom = 9.0;
+        st.toggle_follow_player();
+        assert!(st.follow_player);
+        assert_eq!((st.cam.center_u, st.cam.center_v), (0.8, 0.2));
+        assert!(st.cam.zoom >= 13.5);
+
+        // Out-of-range jump is a no-op; programmatic toggle clears undo tracking.
+        st.selected_marker = None;
+        st.jump_to_marker(999);
+        assert_eq!(st.selected_marker, None);
+        st.collected.insert("m0".into());
+        st.last_click_toggle = Some("m0".into());
+        st.toggle_marker_found(0, false);
+        assert!(!st.collected.contains("m0"));
+        assert_eq!(st.last_click_toggle, None);
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn apply_loaded_data_handles_missing_and_failed_results() {
+        let mut st = test_state("load");
+        st.loading_msg = "starting".into();
+        st.apply_loaded_data();
+        assert_eq!(st.loading_msg, "starting");
+        *st.pending_data.lock().unwrap() = Some(Err("network offline".into()));
+        st.apply_loaded_data();
+        assert_eq!(st.loading_msg, "Data load failed: network offline");
+        assert!(st.pending_data.lock().unwrap().is_none());
+        assert!(st.data.markers.is_empty());
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn paint_smoke_covers_map_sidebar_tooltips_status_and_route_overlay() {
+        let mut st = test_state("paint");
+        st.font_regular = unsafe { make_font(15, false) };
+        st.font_bold = unsafe { make_font(15, true) };
+        st.font_small = unsafe { make_font(13, false) };
+        assert!(!st.font_regular.is_null() && !st.font_bold.is_null() && !st.font_small.is_null());
+
+        let mut c0 = category("card", "Collectibles", true, vec![0, 1]);
+        c0.name = "Collectible cards".into();
+        c0.pays_money = true;
+        c0.reward = "$ Cash";
+        let c1 = category("shop", "Places", false, vec![2]);
+        let mut m0 = marker("m0", 0, 0.5, 0.5);
+        m0.name = "A&B Marker".into();
+        m0.area = "Vice Beach".into();
+        m0.desc = "A long description that wraps across lines in the tooltip card.".into();
+        let mut m1 = marker("m1", 0, 0.45, 0.45);
+        m1.name = "Second Marker".into();
+        m1.desc = "Another tooltip body".into();
+        let m2 = marker("m2", 1, 0.5, 0.5);
+        st.data = MapData {
+            categories: vec![c0, c1],
+            markers: vec![m0, m1, m2],
+            ..MapData::default()
+        };
+        st.enabled_cats = ["card", "shop"].into_iter().map(String::from).collect();
+        st.collected.insert("m2".into());
+        st.cam.center_u = 0.5;
+        st.cam.center_v = 0.5;
+        st.cam.zoom = 10.0;
+        st.cam.rotation = 0.0;
+        st.search_text.clear();
+        st.rebuild_list_rows();
+        st.recompute_found_counts();
+        st.hovered_marker = Some(0);
+        st.aimed_marker = Some(1);
+        st.selected_marker = Some(0);
+        st.show_follow_tip = true;
+        st.custom_pins = vec![
+            CustomPin { u: 0.4, v: 0.4, label: "Pin 1".into() },
+            CustomPin { u: 0.6, v: 0.6, label: "Pin 2".into() },
+        ];
+        st.waypoint = Some((0.0, 0.0));
+        st.live.player = Some(LivePlayer {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            fwd_x: 0.0,
+            fwd_y: 1.0,
+            u: 0.5,
+            v: 0.5,
+        });
+        st.trail.record(0.49, 0.50);
+        st.trail.record(0.50, 0.50);
+
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            assert!(!screen.is_null(), "screen DC for smoke paint");
+            let mem = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, 1280, 800);
+            let old = SelectObject(mem, bmp);
+            st.paint(mem);
+            let map_px = GetPixel(mem, 900, 600);
+            let sidebar_px = GetPixel(mem, 5, 300);
+            let status_px = GetPixel(mem, 5, 790);
+            assert_eq!(map_px, rgb_to_colorref(render::DAY_BG), "empty map shows day background");
+            assert_ne!(sidebar_px, u32::MAX, "sidebar painted");
+            assert_ne!(status_px, u32::MAX, "status bar painted");
+
+            // Text-scale slider path recreates fonts, clamps the scale, and repaints.
+            st.apply_text_scale(1.5, false);
+            assert_eq!(st.text_scale, 1.5);
+            assert!(!st.font_regular.is_null() && !st.font_bold.is_null() && !st.font_small.is_null());
+            st.apply_text_scale(1.5, false);
+            st.apply_text_scale(9.0, false);
+            assert_eq!(st.text_scale, TEXT_SCALE_MAX);
+            st.paint(mem);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            DeleteObject(st.font_regular);
+            DeleteObject(st.font_bold);
+            DeleteObject(st.font_small);
+        }
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
     }
 }

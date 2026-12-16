@@ -203,6 +203,31 @@ impl TileManager {
     }
 }
 
+#[cfg(test)]
+impl TileManager {
+    pub(crate) fn test_new_with_tiles(tiles: Vec<(TileKey, Arc<DecodedTile>)>) -> Self {
+        let mut cache = HashMap::new();
+        for (i, (key, tile)) in tiles.into_iter().enumerate() {
+            cache.insert(key, ((i + 1) as u64, tile));
+        }
+        let lru_clock = cache.len() as u64;
+        Self {
+            state: Arc::new((
+                Mutex::new(SharedState {
+                    cache,
+                    lru_clock,
+                    tile_budget: MAX_MEM_TILES,
+                    in_flight: HashSet::new(),
+                    failed: HashMap::new(),
+                    queue: VecDeque::new(),
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+}
+
 // shortcut: pruning runs at startup only, so one very long session can still
 // exceed the budget; upgrade to periodic pruning if disk use is ever reported.
 fn prune_tile_cache(cache_dir: &PathBuf) {
@@ -508,6 +533,27 @@ impl ScreenshotCache {
         let mut st = lock.lock().unwrap();
         st.shutdown = true;
         cvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl ScreenshotCache {
+    pub(crate) fn test_new_with_shots(shots: Vec<(String, Arc<DecodedTile>)>) -> Self {
+        let mut st = ShotState {
+            cache: HashMap::new(),
+            lru_clock: 0,
+            cache_bytes: 0,
+            in_flight: HashSet::new(),
+            failed: HashMap::new(),
+            queue: VecDeque::new(),
+            shutdown: false,
+        };
+        for (rel, img) in shots {
+            cache_shot(&mut st, rel, img);
+        }
+        Self {
+            state: Arc::new((Mutex::new(st), Condvar::new())),
+        }
     }
 }
 
@@ -841,5 +887,262 @@ mod tests {
             screenshot_disk_path(dir, "a/001.webp"),
             screenshot_disk_path(dir, "b/001.webp")
         );
+    }
+
+    #[test]
+    fn tile_budget_exact_clamps_and_trim_noops() {
+        assert_eq!(tile_budget_for_visible(0), MIN_MEM_TILES);
+        assert_eq!(tile_budget_for_visible(1), MIN_MEM_TILES);
+        assert_eq!(tile_budget_for_visible(30), 38);
+        assert_eq!(tile_budget_for_visible(320), MAX_MEM_TILES);
+        assert_eq!(tile_budget_for_visible(10_000), MAX_MEM_TILES);
+        let key = |i: i32| TileKey { night: true, z: 8, x: i, y: 0 };
+        let tile = || Arc::new(DecodedTile { width: 1, height: 1, pixels: vec![0] });
+        let mut cache: HashMap<TileKey, (u64, Arc<DecodedTile>)> =
+            (0..3).map(|i| (key(i), (i as u64, tile()))).collect();
+        trim_tiles(&mut cache, 10);
+        assert_eq!(cache.len(), 3, "over-budget trim must not evict when under budget");
+        trim_tiles(&mut cache, 0);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn prune_tile_cache_removes_temp_files_and_keeps_small_cache() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_tile_prune_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let day = dir.join("day").join("8");
+        let night = dir.join("night").join("9");
+        fs::create_dir_all(&day).unwrap();
+        fs::create_dir_all(&night).unwrap();
+        fs::write(day.join("15.jpg"), vec![1u8; 32]).unwrap();
+        fs::write(day.join("leftover.tmp"), vec![2u8; 16]).unwrap();
+        fs::write(night.join("15.jpg"), vec![3u8; 32]).unwrap();
+        prune_tile_cache(&dir);
+        assert!(day.join("15.jpg").exists());
+        assert!(night.join("15.jpg").exists());
+        assert!(!day.join("leftover.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_image_bytes_are_rejected_without_panicking() {
+        for bad in [&b""[..], b"not an image", b"\xFF\xD8truncated", b"RIFF\0\0\0\0WEBP"] {
+            assert!(decode_jpeg_bgra(bad, MAX_SHOT_DIM).is_none());
+            assert!(decode_screenshot(bad).is_none());
+            assert!(decode_webp_bgra(bad).is_none());
+        }
+        let webp = include_bytes!("../assets/icons.webp");
+        let decoded = decode_webp_bgra(webp).expect("bundled icons.webp decodes");
+        assert_eq!(decoded.pixels.len(), decoded.width as usize * decoded.height as usize);
+    }
+
+    #[test]
+    fn downscale_shot_resizes_wide_images_and_leaves_small_ones_untouched() {
+        let src: Vec<u32> = (0..720 * 3).map(|i| (i as u32) * 13).collect();
+        let small = downscale_shot(DecodedTile { width: 720, height: 3, pixels: src.clone() });
+        assert_eq!((small.width, small.height), (MAX_SHOT_PREVIEW_W, 1));
+        assert_eq!(small.pixels.len(), 360);
+        assert_eq!(small.pixels[0], src[0]);
+        assert_eq!(small.pixels[1], src[2]);
+        assert_eq!(small.pixels[359], src[718]);
+
+        let mut pixels = vec![7u32; 100 * 50];
+        pixels[0] = 42;
+        let unchanged = downscale_shot(DecodedTile { width: 100, height: 50, pixels: pixels.clone() });
+        assert_eq!((unchanged.width, unchanged.height), (100, 50));
+        assert_eq!(unchanged.pixels, pixels);
+    }
+
+    #[test]
+    fn tile_manager_get_cached_bumps_lru_and_view_budget_evicts_oldest() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_tile_mgr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let client = Arc::new(HttpClient::new().unwrap());
+        let mgr = TileManager::new(client, dir.join("tiles"), 0, 0);
+        let key = |i: i32| TileKey { night: false, z: 8, x: i, y: 0 };
+        {
+            let (lock, _) = &*mgr.state;
+            let mut st = lock.lock().unwrap();
+            for i in 0..40 {
+                let img = Arc::new(DecodedTile { width: 1, height: 1, pixels: vec![i as u32] });
+                st.cache.insert(key(i), ((i + 1) as u64, img));
+            }
+            st.lru_clock = 40;
+        }
+        assert!(mgr.get_cached(key(99)).is_none());
+        let hit = mgr.get_cached(key(0)).expect("cached tile returned");
+        assert_eq!(hit.pixels, vec![0]);
+        // get_cached marked key(0) as most recently used (clock 41).
+        mgr.set_view_budget(1);
+        assert!(mgr.get_cached(key(0)).is_some());
+        assert!(mgr.get_cached(key(39)).is_some());
+        assert!(mgr.get_cached(key(25)).is_some());
+        assert!(mgr.get_cached(key(24)).is_none());
+        assert!(mgr.get_cached(key(1)).is_none());
+        {
+            let (lock, _) = &*mgr.state;
+            let st = lock.lock().unwrap();
+            assert_eq!(st.cache.len(), MIN_MEM_TILES);
+            assert_eq!(st.tile_budget, MIN_MEM_TILES);
+        }
+        // Raising the budget never fabricates entries for evicted keys.
+        mgr.set_view_budget(10_000);
+        {
+            let (lock, _) = &*mgr.state;
+            let st = lock.lock().unwrap();
+            assert_eq!(st.tile_budget, MAX_MEM_TILES);
+            assert_eq!(st.cache.len(), MIN_MEM_TILES);
+        }
+        mgr.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tile_manager_get_or_request_hits_cache_requeues_and_honors_retry_cooldown() {
+        let key = |x: i32| TileKey { night: false, z: 8, x, y: 0 };
+        let (k_cached, k1, k2, k3) = (key(1), key(2), key(3), key(4));
+        let tile = Arc::new(DecodedTile { width: 1, height: 1, pixels: vec![7] });
+        let mgr = TileManager::test_new_with_tiles(vec![(k_cached, tile)]);
+        assert_eq!(mgr.get_or_request(k_cached).unwrap().pixels, vec![7]);
+        assert!(mgr.get_or_request(k1).is_none());
+        assert!(mgr.get_or_request(k2).is_none());
+        {
+            let (lock, _) = &*mgr.state;
+            let st = lock.lock().unwrap();
+            assert_eq!(st.queue.iter().copied().collect::<Vec<_>>(), vec![k2, k1]);
+            assert!(st.in_flight.contains(&k1) && st.in_flight.contains(&k2));
+            assert_eq!(st.queue.len(), 2, "re-request must not duplicate queue entries");
+        }
+        // Re-requesting a queued tile bumps it to the front.
+        assert!(mgr.get_or_request(k1).is_none());
+        {
+            let (lock, _) = &*mgr.state;
+            let st = lock.lock().unwrap();
+            assert_eq!(st.queue.iter().copied().collect::<Vec<_>>(), vec![k1, k2]);
+        }
+        // Recent failure returns None without queueing.
+        {
+            let (lock, _) = &*mgr.state;
+            let mut st = lock.lock().unwrap();
+            st.failed.insert(k3, Instant::now());
+        }
+        assert!(mgr.get_or_request(k3).is_none());
+        {
+            let (lock, _) = &*mgr.state;
+            let st = lock.lock().unwrap();
+            assert!(!st.queue.contains(&k3) && !st.in_flight.contains(&k3));
+        }
+        // Once the cooldown expires, the failure is cleared and the tile requeued.
+        {
+            let (lock, _) = &*mgr.state;
+            let mut st = lock.lock().unwrap();
+            st.failed.insert(
+                k3,
+                Instant::now().checked_sub(Duration::from_secs(3600)).expect("old instant"),
+            );
+        }
+        assert!(mgr.get_or_request(k3).is_none());
+        {
+            let (lock, _) = &*mgr.state;
+            let st = lock.lock().unwrap();
+            assert_eq!(st.queue.front().copied(), Some(k3));
+            assert!(st.in_flight.contains(&k3) && !st.failed.contains_key(&k3));
+        }
+
+        // Queue cap drops the oldest request and releases it from in_flight.
+        let mgr = TileManager::test_new_with_tiles(Vec::new());
+        for x in 0..=(TILE_QUEUE_MAX as i32) {
+            assert!(mgr.get_or_request(key(x)).is_none());
+        }
+        let (lock, _) = &*mgr.state;
+        let st = lock.lock().unwrap();
+        assert_eq!(st.queue.len(), TILE_QUEUE_MAX);
+        assert_eq!(st.in_flight.len(), TILE_QUEUE_MAX);
+        assert_eq!(st.queue.front().copied(), Some(key(TILE_QUEUE_MAX as i32)));
+        assert!(!st.queue.contains(&key(0)) && !st.in_flight.contains(&key(0)));
+    }
+
+    #[test]
+    fn screenshot_cache_get_or_request_prefetch_and_failure_cooldown() {
+        let cached = Arc::new(DecodedTile { width: 1, height: 1, pixels: vec![5] });
+        let sc = ScreenshotCache::test_new_with_shots(vec![("cached.webp".into(), cached)]);
+        let queue = |sc: &ScreenshotCache| -> Vec<String> {
+            let (lock, _) = &*sc.state;
+            lock.lock().unwrap().queue.iter().cloned().collect()
+        };
+
+        assert!(sc.get_or_request("").is_none());
+        assert!(queue(&sc).is_empty());
+        assert_eq!(sc.get_or_request("cached.webp").unwrap().pixels, vec![5]);
+        assert!(queue(&sc).is_empty());
+
+        assert!(sc.get_or_request("a.webp").is_none());
+        assert!(sc.get_or_request("b.webp").is_none());
+        assert_eq!(queue(&sc), vec!["b.webp", "a.webp"]);
+        // Re-requesting an already queued shot bumps it to the front, no dupes.
+        assert!(sc.get_or_request("a.webp").is_none());
+        assert_eq!(queue(&sc), vec!["a.webp", "b.webp"]);
+
+        // Low-priority prefetch appends once and skips cached/empty/duplicate paths.
+        sc.prefetch("c.webp");
+        sc.prefetch("d.webp");
+        sc.prefetch("a.webp");
+        sc.prefetch("cached.webp");
+        sc.prefetch("");
+        assert_eq!(queue(&sc), vec!["a.webp", "b.webp", "c.webp", "d.webp"]);
+
+        // Recent failure blocks both normal requests and prefetch, and reports is_failed.
+        {
+            let (lock, _) = &*sc.state;
+            lock.lock().unwrap().failed.insert("bad.webp".into(), Instant::now());
+        }
+        assert!(sc.is_failed("bad.webp"));
+        assert!(!sc.is_failed("a.webp"));
+        assert!(sc.get_or_request("bad.webp").is_none());
+        sc.prefetch("bad.webp");
+        assert_eq!(queue(&sc).len(), 4);
+        // Expired cooldown: request retries and clears the failed entry.
+        {
+            let (lock, _) = &*sc.state;
+            lock.lock().unwrap().failed.insert(
+                "bad.webp".into(),
+                Instant::now().checked_sub(Duration::from_secs(3600)).expect("old instant"),
+            );
+        }
+        assert!(!sc.is_failed("bad.webp"));
+        assert!(sc.get_or_request("bad.webp").is_none());
+        assert_eq!(queue(&sc).first().map(String::as_str), Some("bad.webp"));
+        {
+            let (lock, _) = &*sc.state;
+            let st = lock.lock().unwrap();
+            assert!(!st.failed.contains_key("bad.webp") && st.in_flight.contains("bad.webp"));
+        }
+
+        // prefetch caps its low-priority queue at 12 entries.
+        let sc = ScreenshotCache::test_new_with_shots(Vec::new());
+        for i in 0..15 {
+            sc.prefetch(&format!("p{i}.webp"));
+        }
+        assert_eq!(queue(&sc), (0..12).map(|i| format!("p{i}.webp")).collect::<Vec<_>>());
+        {
+            let (lock, _) = &*sc.state;
+            let st = lock.lock().unwrap();
+            assert_eq!(st.in_flight.len(), 12);
+            assert!(!st.in_flight.contains("p12.webp"));
+        }
+
+        // Normal requests cap the queue at 16 and drop the oldest key from in_flight.
+        let sc = ScreenshotCache::test_new_with_shots(Vec::new());
+        for i in 0..17 {
+            assert!(sc.get_or_request(&format!("g{i}.webp")).is_none());
+        }
+        let q = queue(&sc);
+        assert_eq!(q.len(), 16);
+        assert_eq!(q.first().map(String::as_str), Some("g16.webp"));
+        assert_eq!(q.last().map(String::as_str), Some("g1.webp"));
+        let (lock, _) = &*sc.state;
+        let st = lock.lock().unwrap();
+        assert_eq!(st.in_flight.len(), 16);
+        assert!(!st.in_flight.contains("g0.webp"));
     }
 }

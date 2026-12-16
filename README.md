@@ -35,7 +35,7 @@
 - Permanent places (safehouses, shops, ATMs, hospitals, ...) stay visible with Hide Found on.
 - Syncs your latest `ASAV` save offline: collectibles, hideout luxury watches, completion %, discovered locations, cleared gang operations, and discovered vehicles.
 - With the VISE sync mod, robberies, stunts, gang operations, and owned unique weapons update live from game stats instead of at the next save.
-- Live player position and heading come from read-only game memory (60 Hz poll, so Follow pans smoothly), and `Follow (G)` turns on by itself once per session.
+- Live player position, heading, and the rendered camera orientation come from read-only game memory (60 Hz poll, so Follow and Compass track smoothly); camera yaw falls back to the VISE sync mod when the camera matrix is unavailable. `Follow (G)` turns on by itself once per session.
 
 ### Map
 
@@ -43,8 +43,8 @@
 - Collectible pins snap 1-to-1 to exact RPF native coordinates where available. Duplicate same-card pins within 30 m merge, and RNG yellow-box card pins move into Yellow loot boxes.
 - Hover a pin for its wrapped description, screenshot (`.webp` or `.jpg`, decoded on the CPU), and distance. `$` marks cash/drug pins, and `!` marks chapter/tool locks.
 - `T` toggles a 250-point breadcrumb trail (`Shift+T` clears it), `N` jumps to the nearest uncollected pin, and `Shift` + right-click drops a custom pin with a route-distance line (`X` clears custom pins).
-- While Following, `A` (auto-open) shows the nearest marker near where you aim in a bottom-right card and rings it on the map. The `Camera ▾` menu chooses whether auto-open and Compass use the camera (needs the VISE mod) or your character, and also holds the Compass toggle.
-- `Compass (C)` rotates the map so your look direction points up while following. Toggle it from the `Camera ▾` menu or with `C`; it is off (north-up) by default, freezes when you stop following or drag the map, and turns back to north-up when toggled off.
+- While Following, `A` (auto-open) shows the nearest marker near where you aim in a bottom-right card and rings it on the map. The `Camera ▾` menu chooses whether auto-open and Compass use the camera (game memory first, VISE mod fallback) or your character, and also holds the Compass toggle.
+- `Compass (C)` rotates the map so your look direction points up while following. Toggle it from the `Camera ▾` menu or with `C`; it is off (north-up) by default, freezes when you stop following or drag the map, and turns back to north-up when toggled off. Compass rotation follows the 60 Hz rendered camera matrix directly from game memory; if only the mod's 10 Hz yaw is available it eases toward each new heading at constant speed (0.14 s tween) instead of snapping.
 
 ### Waypoint
 
@@ -58,7 +58,7 @@
 
 ### Mods, in short
 
-- `gtavimap_sync.luau` reads game stats, inventory, the camera angle, and the active waypoint. It writes done ids, camera yaw, and waypoint state to `scripts\.data\gtavimap_sync.json`.
+- `gtavimap_sync.luau` reads game stats, inventory, the camera angle, and the active waypoint. It writes done ids, camera yaw (fallback when direct memory is unavailable), and waypoint state to `scripts\.data\gtavimap_sync.json`.
 - `gtavimap_waypoint.luau` is the one write exception: double-clicking rewrites it with the clicked coordinates, VISE hot-reloads it, and it places the in-game waypoint.
 - Unique weapon ids and pins come from [LootGoblinTracker](https://github.com/Matotoru/LootGoblinTracker) `unique_weapons.json`, fetched at runtime.
 - Weapon, vehicle, gang, and `Other` pins split by subtype. Category toggles from older versions carry over.
