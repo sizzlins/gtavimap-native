@@ -11,8 +11,8 @@ mod tiles;
 mod update;
 
 use coords::{
-    aimed_point, distance_m, format_distance, hit_test, nearest_point, route_distance_m, uv_to_game,
-    Camera, PlayerTrail,
+    aimed_point, distance_m, format_distance, heading_rotation, hit_test, nearest_point,
+    route_distance_m, uv_to_game, Camera, PlayerTrail,
 };
 use data::{
     is_permanent_category, load_map_data, migrate_enabled_categories, next_default_preset_name,
@@ -175,6 +175,7 @@ const BTN_AIM_MODE: u32 = 12;
 const BTN_PRESETS: u32 = 13;
 const MENU_AIM_CAMERA: usize = 1;
 const MENU_AIM_PLAYER: usize = 2;
+const MENU_COMPASS: usize = 3;
 const MENU_PRESET_SAVE: usize = 1;
 const MENU_PRESET_UNDO: usize = 2;
 const MENU_PRESET_LOAD_BASE: usize = 100;
@@ -208,6 +209,7 @@ enum ClickAction {
         x: i32,
         y: i32,
         aim_camera: bool,
+        compass_rotate: bool,
     },
     StackMenu {
         x: i32,
@@ -224,6 +226,21 @@ enum ClickAction {
         font: HFONT,
         scale: f32,
     },
+}
+
+fn compass_target(
+    compass_rotate: bool,
+    follow_player: bool,
+    aim: Option<(f64, f64)>,
+    current_rotation: f64,
+) -> f64 {
+    if !compass_rotate {
+        0.0
+    } else if follow_player {
+        aim.map_or(0.0, |(fx, fy)| heading_rotation(fx, fy))
+    } else {
+        current_rotation
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -369,6 +386,8 @@ struct AppState {
     custom_pins: Vec<CustomPin>,
     /// While following, show the marker the player is heading towards without alt-tabbing.
     auto_open: bool,
+    /// Rotate the map so the live look direction points up while following.
+    compass_rotate: bool,
     aimed_marker: Option<usize>,
     aim_camera: bool,
 }
@@ -517,6 +536,48 @@ impl AppState {
             Some(fwd) if self.aim_camera => fwd,
             _ => (p.fwd_x, p.fwd_y),
         }
+    }
+
+    /// Keep the map rotated to the live look direction while Compass is on and Following.
+    /// With Compass on but Follow off, freeze at the current heading; Compass off is north-up.
+    fn update_compass_rotation(&mut self) -> bool {
+        let aim = if self.compass_rotate && self.follow_player {
+            self.live.player.as_ref().map(|p| self.aim_dir(p))
+        } else {
+            None
+        };
+        let target = compass_target(
+            self.compass_rotate,
+            self.follow_player,
+            aim,
+            self.cam.rotation,
+        );
+        if !target.is_finite() {
+            return false;
+        }
+        let delta = (target - self.cam.rotation + std::f64::consts::PI)
+            .rem_euclid(std::f64::consts::TAU)
+            - std::f64::consts::PI;
+        if delta.abs() > 1e-6 {
+            self.cam.rotation = target;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn toggle_compass(&mut self) {
+        self.compass_rotate = !self.compass_rotate;
+        if self.compass_rotate {
+            self.loading_msg =
+                "Compass on: map turns with your look direction while following".into();
+        } else {
+            self.cam.rotation = 0.0;
+            self.loading_msg = "Compass off: north up".into();
+        }
+        self.update_compass_rotation();
+        self.save_progress();
+        self.invalidate();
     }
 
     fn toggle_auto_open(&mut self) {
@@ -680,6 +741,7 @@ impl AppState {
                 self.cam.clamp();
             }
         }
+        self.update_compass_rotation();
         self.invalidate();
     }
 
@@ -699,6 +761,7 @@ impl AppState {
             custom_pins: self.custom_pins.clone(),
             auto_open: self.auto_open,
             aim_with_player: !self.aim_camera,
+            compass_rotate: self.compass_rotate,
             text_scale: self.text_scale,
             waypoint: self.waypoint,
             categories_migrated: self.categories_migrated,
@@ -1344,6 +1407,7 @@ impl AppState {
                                 x: b.x,
                                 y: b.y + b.h,
                                 aim_camera: self.aim_camera,
+                                compass_rotate: self.compass_rotate,
                             };
                         }
                         _ => {}
@@ -1544,7 +1608,8 @@ impl AppState {
             for b in map_btns {
                 let active = (b.id == BTN_FOLLOW && self.follow_player)
                     || (b.id == BTN_TRAIL && self.show_trail)
-                    || (b.id == BTN_AUTO_OPEN && self.auto_open);
+                    || (b.id == BTN_AUTO_OPEN && self.auto_open)
+                    || (b.id == BTN_AIM_MODE && self.compass_rotate);
                 let font = if b.id == BTN_TOGGLE_SIDEBAR { self.font_bold } else { self.font_small };
                 draw_button(mem_dc, b, active, font);
             }
@@ -2489,21 +2554,29 @@ unsafe fn prompt_preset_name(
 unsafe fn run_click_action(hwnd: HWND, cell: &RefCell<AppState>, action: ClickAction) {
     match action {
         ClickAction::None => {}
-        ClickAction::AimMenu { x, y, aim_camera } => {
+        ClickAction::AimMenu { x, y, aim_camera, compass_rotate } => {
             let mut pt = POINT { x, y };
             let cam_txt = to_wide("Track camera (needs VISE mod)");
             let ped_txt = to_wide("Track player");
+            let compass_txt = to_wide("Compass rotation (C)");
             let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
             ClientToScreen(hwnd, &mut pt);
             let menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING | check(aim_camera), MENU_AIM_CAMERA, cam_txt.as_ptr());
             AppendMenuW(menu, MF_STRING | check(!aim_camera), MENU_AIM_PLAYER, ped_txt.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+            AppendMenuW(menu, MF_STRING | check(compass_rotate), MENU_COMPASS, compass_txt.as_ptr());
             let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, ptr::null()) as usize;
             DestroyMenu(menu);
-            if picked == MENU_AIM_CAMERA || picked == MENU_AIM_PLAYER {
+            if picked == MENU_COMPASS {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.toggle_compass();
+                }
+            } else if picked == MENU_AIM_CAMERA || picked == MENU_AIM_PLAYER {
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     state.aim_camera = picked == MENU_AIM_CAMERA;
                     state.update_aimed();
+                    state.update_compass_rotation();
                     state.save_progress();
                     state.invalidate();
                 }
@@ -2934,6 +3007,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     state.auto_followed_session = false;
                     dirty |= state.update_aimed();
                 }
+                if state.update_compass_rotation() {
+                    dirty = true;
+                }
                 if dirty {
                     state.invalidate();
                 }
@@ -3011,10 +3087,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     state.hovered_marker = None;
                     state.hovered_stack = 0;
                 }
-                let wp = state.cam.world_pixels();
-                state.cam.center_u -= dx as f64 / wp;
-                state.cam.center_v -= dy as f64 / wp;
-                state.cam.clamp();
+                state.cam.pan_by_pixels(dx as f64, dy as f64);
                 state.drag_last_x = x;
                 state.drag_last_y = y;
                 state.mouse_x = x;
@@ -3087,6 +3160,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 0x52 => {
                     // R -> Reset camera
                     state.cam = Camera::default();
+                    state.update_compass_rotation();
                     state.save_progress();
                     state.invalidate();
                 }
@@ -3124,6 +3198,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 0x41 => {
                     // A -> Toggle auto-open of the marker ahead while following
                     state.toggle_auto_open();
+                }
+                0x43 => {
+                    // C -> Toggle compass rotation (look direction up while following)
+                    state.toggle_compass();
                 }
                 0x58 => {
                     // X -> Clear custom pins / route
@@ -3372,6 +3450,7 @@ fn main() {
         show_trail: true,
         custom_pins: progress.custom_pins.clone(),
         auto_open: progress.auto_open,
+        compass_rotate: progress.compass_rotate,
         aimed_marker: None,
         aim_camera: !progress.aim_with_player,
     });
@@ -3392,6 +3471,7 @@ fn main() {
     } else if !state.seen_follow_tip {
         state.show_follow_tip = true;
     }
+    state.update_compass_rotation();
     state.layout_controls();
     state.start_data_load(false);
     let state_ptr = Box::into_raw(Box::new(RefCell::new(*state)));
@@ -3480,10 +3560,16 @@ mod font_scale_tests {
             serde_json::from_str(r#"{"collected":[],"enabled_categories":null}"#).unwrap();
         assert_eq!(p.text_scale, 1.0);
         assert_eq!(p.waypoint, None);
+        assert!(!p.compass_rotate);
         let p: UserProgress =
             serde_json::from_str(r#"{"collected":[],"enabled_categories":null,"text_scale":1.75}"#)
                 .unwrap();
         assert_eq!(p.text_scale, 1.75);
+        let p: UserProgress = serde_json::from_str(
+            r#"{"collected":[],"enabled_categories":null,"compass_rotate":true}"#,
+        )
+        .unwrap();
+        assert!(p.compass_rotate);
     }
 
     #[test]
@@ -3565,6 +3651,18 @@ mod font_scale_tests {
         assert!(write_waypoint_request(&path, f64::NAN, 0.0, false).is_err());
         assert!(write_waypoint_request(&path, f64::INFINITY, 0.0, false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compass_target_follows_only_when_enabled_and_following() {
+        let east = Some((1.0, 0.0));
+        assert_eq!(compass_target(false, true, east, 0.7), 0.0);
+        assert_eq!(compass_target(true, false, east, 0.7), 0.7);
+        assert_eq!(
+            compass_target(true, true, east, 0.0),
+            -std::f64::consts::FRAC_PI_2
+        );
+        assert_eq!(compass_target(true, true, None, 0.7), 0.0);
     }
 
     #[test]

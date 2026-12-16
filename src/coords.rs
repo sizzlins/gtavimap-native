@@ -25,6 +25,8 @@ pub struct Camera {
     pub center_v: f64,
     /// Continuous zoom level in [8.0, 17.0].
     pub zoom: f64,
+    /// Clockwise screen rotation in radians (0 = north-up).
+    pub rotation: f64,
 }
 
 impl Default for Camera {
@@ -33,6 +35,7 @@ impl Default for Camera {
             center_u: DEFAULT_CENTER_U,
             center_v: DEFAULT_CENTER_V,
             zoom: DEFAULT_ZOOM,
+            rotation: 0.0,
         }
     }
 }
@@ -48,24 +51,49 @@ impl Camera {
         self.zoom = self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         self.center_u = self.center_u.clamp(0.0, 1.0);
         self.center_v = self.center_v.clamp(0.0, 1.0);
+        if !self.rotation.is_finite() {
+            self.rotation = 0.0;
+        }
+    }
+
+    /// Rotate an east/south map delta (e.g. pixels) into screen axes.
+    #[inline]
+    pub fn map_delta_to_screen(&self, dx: f64, dy: f64) -> (f64, f64) {
+        let (sin, cos) = self.rotation.sin_cos();
+        (dx * cos - dy * sin, dx * sin + dy * cos)
+    }
+
+    /// Inverse of [`Self::map_delta_to_screen`].
+    #[inline]
+    pub fn screen_delta_to_map(&self, sx: f64, sy: f64) -> (f64, f64) {
+        let (sin, cos) = self.rotation.sin_cos();
+        (sx * cos + sy * sin, -sx * sin + sy * cos)
     }
 
     /// Convert normalized (u, v) to map-viewport local pixel coordinates (0..width, 0..height).
     #[inline]
     pub fn uv_to_viewport(&self, u: f64, v: f64, vp_w: f64, vp_h: f64) -> (f64, f64) {
         let wp = self.world_pixels();
-        let sx = (u - self.center_u) * wp + vp_w * 0.5;
-        let sy = (v - self.center_v) * wp + vp_h * 0.5;
-        (sx, sy)
+        let (sx, sy) =
+            self.map_delta_to_screen((u - self.center_u) * wp, (v - self.center_v) * wp);
+        (sx + vp_w * 0.5, sy + vp_h * 0.5)
     }
 
     /// Convert map-viewport local pixel coordinates back to normalized (u, v).
     #[inline]
     pub fn viewport_to_uv(&self, sx: f64, sy: f64, vp_w: f64, vp_h: f64) -> (f64, f64) {
         let wp = self.world_pixels();
-        let u = self.center_u + (sx - vp_w * 0.5) / wp;
-        let v = self.center_v + (sy - vp_h * 0.5) / wp;
-        (u, v)
+        let (dx, dy) = self.screen_delta_to_map(sx - vp_w * 0.5, sy - vp_h * 0.5);
+        (self.center_u + dx / wp, self.center_v + dy / wp)
+    }
+
+    /// Drag the map by a screen-pixel delta, respecting the current rotation.
+    pub fn pan_by_pixels(&mut self, dx: f64, dy: f64) {
+        let wp = self.world_pixels();
+        let (mx, my) = self.screen_delta_to_map(dx, dy);
+        self.center_u -= mx / wp;
+        self.center_v -= my / wp;
+        self.clamp();
     }
 
     /// Zoom around a viewport-local cursor point so the world spot under the cursor stays fixed.
@@ -73,10 +101,21 @@ impl Camera {
         let (u_before, v_before) = self.viewport_to_uv(cursor_x, cursor_y, vp_w, vp_h);
         self.zoom = (self.zoom + delta_zoom).clamp(MIN_ZOOM, MAX_ZOOM);
         let wp = self.world_pixels();
-        self.center_u = u_before - (cursor_x - vp_w * 0.5) / wp;
-        self.center_v = v_before - (cursor_y - vp_h * 0.5) / wp;
+        let (dx, dy) =
+            self.screen_delta_to_map(cursor_x - vp_w * 0.5, cursor_y - vp_h * 0.5);
+        self.center_u = u_before - dx / wp;
+        self.center_v = v_before - dy / wp;
         self.clamp();
     }
+}
+
+/// Camera rotation that puts a game-facing vector (`fwd_x` east, `fwd_y` north) up on screen.
+#[inline]
+pub fn heading_rotation(fwd_x: f64, fwd_y: f64) -> f64 {
+    if !fwd_x.is_finite() || !fwd_y.is_finite() || fwd_x.hypot(fwd_y) < 1e-9 {
+        return 0.0;
+    }
+    -fwd_x.atan2(fwd_y)
 }
 
 /// Convert GTA VI game-world (x, y) to normalized (u, v) in [0, 1].
@@ -290,6 +329,37 @@ mod tests {
         let (u1, v1) = cam.viewport_to_uv(cx, cy, vp_w, vp_h);
         assert!((u0 - u1).abs() < 1e-9);
         assert!((v0 - v1).abs() < 1e-9);
+
+        cam.rotation = 0.73;
+        let (u0, v0) = cam.viewport_to_uv(cx, cy, vp_w, vp_h);
+        cam.zoom_at(-0.8, cx, cy, vp_w, vp_h);
+        let (u1, v1) = cam.viewport_to_uv(cx, cy, vp_w, vp_h);
+        assert!((u0 - u1).abs() < 1e-9);
+        assert!((v0 - v1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rotation_round_trips_and_puts_look_heading_up() {
+        let mut cam = Camera { rotation: 0.9, ..Camera::default() };
+        let (vp_w, vp_h) = (1200.0, 800.0);
+        let (sx, sy) = cam.uv_to_viewport(0.61, 0.37, vp_w, vp_h);
+        let (u, v) = cam.viewport_to_uv(sx, sy, vp_w, vp_h);
+        assert!((u - 0.61).abs() < 1e-12 && (v - 0.37).abs() < 1e-12);
+
+        // Heading east (1, 0) must appear straight up on screen.
+        cam.rotation = heading_rotation(1.0, 0.0);
+        let (sx, sy) = cam.map_delta_to_screen(0.25, 0.0);
+        assert!(sx.abs() < 1e-12 && sy < -0.24, "east={sx},{sy}");
+        // Panning by screen pixels moves the map in the same rotated direction.
+        let mut panned = cam;
+        let (u0, v0) = cam.viewport_to_uv(500.0, 400.0, vp_w, vp_h);
+        panned.pan_by_pixels(100.0, 0.0);
+        let (u1, v1) = panned.viewport_to_uv(500.0, 400.0, vp_w, vp_h);
+        let (du, dv) = panned.viewport_to_uv(600.0, 400.0, vp_w, vp_h);
+        assert!((du - u0).abs() < 1e-12 && (dv - v0).abs() < 1e-12);
+        assert!((u1 - u0).abs() > 1e-6 || (v1 - v0).abs() > 1e-6);
+        assert_eq!(heading_rotation(f64::NAN, 0.0), 0.0);
+        assert_eq!(heading_rotation(0.0, 0.0), 0.0);
     }
 
     #[test]

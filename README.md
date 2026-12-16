@@ -43,7 +43,8 @@
 - Collectible pins snap 1-to-1 to exact RPF native coordinates where available. Duplicate same-card pins within 30 m merge, and RNG yellow-box card pins move into Yellow loot boxes.
 - Hover a pin for its wrapped description, screenshot (`.webp` or `.jpg`, decoded on the CPU), and distance. `$` marks cash/drug pins, and `!` marks chapter/tool locks.
 - `T` toggles a 250-point breadcrumb trail (`Shift+T` clears it), `N` jumps to the nearest uncollected pin, and `Shift` + right-click drops a custom pin with a route-distance line (`X` clears custom pins).
-- While Following, `A` (auto-open) shows the nearest marker near where you aim in a bottom-right card and rings it on the map. The menu beside the button aims with the camera (needs the VISE mod) or with your character.
+- While Following, `A` (auto-open) shows the nearest marker near where you aim in a bottom-right card and rings it on the map. The `Camera ▾` menu chooses whether auto-open and Compass use the camera (needs the VISE mod) or your character, and also holds the Compass toggle.
+- `Compass (C)` rotates the map so your look direction points up while following. Toggle it from the `Camera ▾` menu or with `C`; it is off (north-up) by default, freezes when you stop following or drag the map, and turns back to north-up when toggled off.
 
 ### Waypoint
 
@@ -77,6 +78,7 @@
 | `Shift+T` | Clear trail |
 | `N` | Nearest uncollected |
 | `A` | Auto-open |
+| `C` | Compass rotation on/off |
 | `Delete` | Clear waypoint |
 | `Shift` + right-click | Drop custom pin |
 | `X` | Clear custom pins |

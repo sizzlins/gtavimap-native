@@ -193,6 +193,9 @@ pub struct UserProgress {
     /// Auto-open aims with the character instead of the camera.
     #[serde(default)]
     pub aim_with_player: bool,
+    /// Compass mode: while following, rotate the map so the look direction points up.
+    #[serde(default)]
+    pub compass_rotate: bool,
     /// UI text scale from the font size slider; missing in older files.
     #[serde(default = "default_text_scale")]
     pub text_scale: f32,
@@ -226,6 +229,7 @@ impl Default for UserProgress {
             custom_pins: Vec::new(),
             auto_open: false,
             aim_with_player: false,
+            compass_rotate: false,
             text_scale: 1.0,
             waypoint: None,
             categories_migrated: false,

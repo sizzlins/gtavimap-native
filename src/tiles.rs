@@ -23,7 +23,7 @@ const SCREENSHOT_HOST: &str = "fbritoferreira.github.io";
 /// on every repaint. The live budget is sized from the current view (see
 /// `tile_budget_for_visible`), so this ceiling is only reached when a
 /// maximized view really holds that many tiles.
-const MAX_MEM_TILES: usize = 320;
+pub(crate) const MAX_MEM_TILES: usize = 320;
 /// Floor for the live tile budget, so a mostly off-world or tiny view still
 /// keeps a small working set warm. At full zoom-out the whole map is one
 /// tile; sixteen tiles (about 4 MB) still covers the parent chain a zoom
@@ -732,7 +732,7 @@ mod tests {
         let mut worst = 0usize;
         for zoom_tenths in 80..=170 {
             let zoom = zoom_tenths as f64 / 10.0;
-            let cam = Camera { center_u: 0.529_68, center_v: 0.703_80, zoom };
+            let cam = Camera { center_u: 0.529_68, center_v: 0.703_80, zoom, rotation: 0.0 };
             for &(w, h) in &[(3840.0, 2160.0), (3504.0, 2134.0), (2560.0, 1440.0)] {
                 worst = worst.max(visible_tiles(w, h, &cam));
             }

@@ -40,6 +40,8 @@ pub struct PixelCanvas {
     pub pixels: Vec<u32>,
     sx_lut: Vec<usize>,
     unfound_buf: Vec<(i32, i32, usize, bool)>,
+    /// North-up oversized tile buffer used only while compass rotation is on.
+    rot_canvas: Option<Box<PixelCanvas>>,
 }
 
 impl PixelCanvas {
@@ -50,6 +52,7 @@ impl PixelCanvas {
             pixels: Vec::new(),
             sx_lut: Vec::new(),
             unfound_buf: Vec::new(),
+            rot_canvas: None,
         }
     }
 
@@ -76,6 +79,46 @@ impl PixelCanvas {
         if w == 0 || h == 0 {
             return;
         }
+        if !cam.rotation.is_finite() || cam.rotation.abs() < 1e-9 {
+            // Release the oversized scratch buffer as soon as rotation is turned off.
+            self.rot_canvas = None;
+            self.draw_tiles_north_up(cam, tiles, night, None);
+            return;
+        }
+        let bg = if night { NIGHT_BG } else { DAY_BG };
+        self.fill(bg);
+        // The rotated viewport's corners sit on a circle of radius hypot(w, h) / 2.
+        // Render that bounding square north-up, then bilinearly resample it.
+        let side = ((w as f64).hypot(h as f64)).ceil() as usize + 2;
+        let north = Camera { rotation: 0.0, ..*cam };
+        let clip = RotatedViewClip::new(w as f64, h as f64, cam.rotation);
+        let mut scratch = self
+            .rot_canvas
+            .take()
+            .unwrap_or_else(|| Box::new(PixelCanvas::new()));
+        scratch.resize(side, side);
+        scratch.draw_tiles_north_up(&north, tiles, night, Some(clip));
+        resample_rotated(
+            &mut self.pixels,
+            w,
+            h,
+            &scratch.pixels,
+            side,
+            cam.rotation,
+            bg,
+        );
+        self.rot_canvas = Some(scratch);
+    }
+
+    fn draw_tiles_north_up(
+        &mut self,
+        cam: &Camera,
+        tiles: &TileManager,
+        night: bool,
+        rotated_clip: Option<RotatedViewClip>,
+    ) {
+        let w = self.width;
+        let h = self.height;
         self.fill(if night { NIGHT_BG } else { DAY_BG });
 
         let tz = (cam.zoom.round() as u32).clamp(BASE_ZOOM, 17);
@@ -103,6 +146,20 @@ impl PixelCanvas {
 
         for ly in ly_min..=ly_max {
             for lx in lx_min..=lx_max {
+                if let Some(clip) = rotated_clip {
+                    // Skip tiles in the north-up square's corners that the rotated view never samples.
+                    if !clip.tile_hits(
+                        lx,
+                        ly,
+                        tiles_per_side,
+                        tile_screen_px,
+                        wp,
+                        cam.center_u,
+                        cam.center_v,
+                    ) {
+                        continue;
+                    }
+                }
                 let (tx, ty) = local_to_tile(tz, lx, ly);
                 let key = TileKey {
                     night,
@@ -266,8 +323,15 @@ impl PixelCanvas {
         // Pass 1: iterate only enabled categories and cull to the viewport
         // before hashing collected keys; draw found pins now and buffer
         // unfound pins so they always paint on top of found ones.
-        let (u_min, v_min) = cam.viewport_to_uv(-15.0, -15.0, w, h);
-        let (u_max, v_max) = cam.viewport_to_uv(w + 15.0, h + 15.0, w, h);
+        let (mut u_min, mut v_min) = (f64::INFINITY, f64::INFINITY);
+        let (mut u_max, mut v_max) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for (x, y) in [(-15.0, -15.0), (w + 15.0, -15.0), (-15.0, h + 15.0), (w + 15.0, h + 15.0)] {
+            let (u, v) = cam.viewport_to_uv(x, y, w, h);
+            u_min = u_min.min(u);
+            v_min = v_min.min(v);
+            u_max = u_max.max(u);
+            v_max = v_max.max(v);
+        }
         let mut unfound = std::mem::take(&mut self.unfound_buf);
         unfound.clear();
         for cat in &data.categories {
@@ -561,9 +625,8 @@ impl PixelCanvas {
             }
         }
 
-        // Directional nose triangle (screen Y goes down, game Y goes north)
-        let dir_x = p.fwd_x;
-        let dir_y = -p.fwd_y;
+        // Directional nose triangle (game heading rotated into screen axes)
+        let (dir_x, dir_y) = cam.map_delta_to_screen(p.fwd_x, -p.fwd_y);
         let perp_x = -dir_y;
         let perp_y = dir_x;
         let tip = (sx + dir_x * 16.0, sy + dir_y * 16.0);
@@ -653,6 +716,118 @@ impl PixelCanvas {
     }
 }
 
+/// Region of the north-up scratch buffer the rotated viewport can sample.
+#[derive(Clone, Copy)]
+struct RotatedViewClip {
+    half_w: f64,
+    half_h: f64,
+    sin: f64,
+    cos: f64,
+}
+
+impl RotatedViewClip {
+    fn new(view_w: f64, view_h: f64, rotation: f64) -> Self {
+        let (sin, cos) = rotation.sin_cos();
+        // 2 px margin so bilinear taps at the viewport edge still land on a tile.
+        Self {
+            half_w: view_w * 0.5 + 2.0,
+            half_h: view_h * 0.5 + 2.0,
+            sin,
+            cos,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tile_hits(
+        &self,
+        lx: i32,
+        ly: i32,
+        tiles_per_side: i32,
+        tile_px: f64,
+        wp: f64,
+        center_u: f64,
+        center_v: f64,
+    ) -> bool {
+        let cx = ((lx as f64 + 0.5) / tiles_per_side as f64 - center_u) * wp;
+        let cy = ((ly as f64 + 0.5) / tiles_per_side as f64 - center_v) * wp;
+        let (s, c) = (self.sin.abs(), self.cos.abs());
+        let half = tile_px * 0.5;
+        // Tile AABB vs the viewport's north-up AABB, then vs the viewport's own axes.
+        if cx.abs() > self.half_w * c + self.half_h * s + half
+            || cy.abs() > self.half_w * s + self.half_h * c + half
+        {
+            return false;
+        }
+        let r = half * (c + s);
+        (cx * self.cos - cy * self.sin).abs() <= self.half_w + r
+            && (cx * self.sin + cy * self.cos).abs() <= self.half_h + r
+    }
+}
+
+#[inline]
+fn lerp_rgb(a: u32, b: u32, t: u32) -> u32 {
+    let inv = 256 - t;
+    let r = (((a >> 16) & 0xFF) * inv + ((b >> 16) & 0xFF) * t) >> 8;
+    let g = (((a >> 8) & 0xFF) * inv + ((b >> 8) & 0xFF) * t) >> 8;
+    let bl = ((a & 0xFF) * inv + (b & 0xFF) * t) >> 8;
+    (r << 16) | (g << 8) | bl
+}
+
+/// Bilinearly sample a north-up square buffer into a viewport rotated clockwise by `rotation`.
+/// Scratch coordinates are pixel-index space (pixel centres at index + 0.5).
+fn resample_rotated(
+    dst: &mut [u32],
+    w: usize,
+    h: usize,
+    src: &[u32],
+    side: usize,
+    rotation: f64,
+    bg: u32,
+) {
+    if w == 0 || h == 0 || side == 0 || src.len() < side.saturating_mul(side) || dst.len() < w * h {
+        return;
+    }
+    let (sin, cos) = rotation.sin_cos();
+    let dx0 = 0.5 - w as f64 * 0.5;
+    let dy0 = 0.5 - h as f64 * 0.5;
+    let (wx0, wy0) = (dx0 * cos + dy0 * sin, -dx0 * sin + dy0 * cos);
+    let base = side as f64 * 0.5 - 0.5;
+    let max = (side - 1) as f64;
+    let snap = |v: f64| {
+        let r = v.round();
+        if (v - r).abs() < 1e-6 { r } else { v }
+    };
+    for y in 0..h {
+        let yf = y as f64;
+        let mut wx = wx0 + yf * sin;
+        let mut wy = wy0 + yf * cos;
+        let row = &mut dst[y * w..(y + 1) * w];
+        for out in row {
+            let sx = snap(base + wx);
+            let sy = snap(base + wy);
+            if sx < 0.0 || sy < 0.0 || sx > max || sy > max {
+                *out = bg;
+            } else {
+                let x0f = sx.floor();
+                let y0f = sy.floor();
+                let x0 = x0f as usize;
+                let y0 = y0f as usize;
+                let x1 = (x0 + 1).min(side - 1);
+                let y1 = (y0 + 1).min(side - 1);
+                let tx = (((sx - x0f) * 256.0) as u32).min(256);
+                let ty = (((sy - y0f) * 256.0) as u32).min(256);
+                let r0 = y0 * side;
+                let r1 = y1 * side;
+                let top = lerp_rgb(src[r0 + x0], src[r0 + x1], tx);
+                let bot = lerp_rgb(src[r1 + x0], src[r1 + x1], tx);
+                *out = lerp_rgb(top, bot, ty);
+            }
+            wx += cos;
+            wy -= sin;
+        }
+    }
+}
+
 /// Convert 0x00RRGGBB to Win32 COLORREF (0x00BBGGRR).
 #[inline]
 pub const fn rgb_to_colorref(rgb: u32) -> u32 {
@@ -672,7 +847,7 @@ mod tests {
         // tile rects must share edges exactly: right edge of lx == left edge of
         // lx+1, and likewise vertically, for every tile row/column.
         for zoom in [8.5, 11.0, 11.6, 12.8, 14.6, 16.5, 17.0] {
-            let cam = Camera { center_u: 0.529_68, center_v: 0.703_80, zoom };
+            let cam = Camera { center_u: 0.529_68, center_v: 0.703_80, zoom, rotation: 0.0 };
             let tz = (zoom.round() as u32).clamp(BASE_ZOOM, 17);
             let ts = 1_i32 << (tz - BASE_ZOOM);
             let wp = cam.world_pixels();
@@ -741,7 +916,7 @@ mod tests {
 
     #[test]
     fn hide_found_keeps_permanent_markers_visible_but_hides_collectibles() {
-        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0 };
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0, rotation: 0.0 };
         let collected: HashSet<String> = HashSet::from(["m1".into()]);
         let enabled = |k: &str| HashSet::from([k.to_string()]);
 
@@ -762,7 +937,7 @@ mod tests {
 
     #[test]
     fn trail_and_custom_pins_draw_on_canvas() {
-        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0 };
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0, rotation: 0.0 };
         let mut c = PixelCanvas::new();
         c.resize(64, 64);
         let mut trail = PlayerTrail::default();
@@ -782,7 +957,7 @@ mod tests {
     fn draw_player_renders_cyan_core_at_player_position() {
         let mut c = PixelCanvas::new();
         c.resize(64, 64);
-        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0 };
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0, rotation: 0.0 };
         let p = LivePlayer {
             x: -1937.0,
             y: -5433.0,
@@ -800,7 +975,7 @@ mod tests {
     fn draw_waypoint_renders_teal_pin_at_game_coords() {
         let mut c = PixelCanvas::new();
         c.resize(64, 64);
-        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0 };
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0, rotation: 0.0 };
         let (gx, gy) = crate::coords::uv_to_game(0.5, 0.5);
         c.draw_waypoint(&cam, gx, gy, 9);
         assert_eq!(c.pixels[32 * 64 + 32], 0x00FF_FFFF); // white center
@@ -833,7 +1008,7 @@ mod tests {
 
     #[test]
     fn draw_markers_handles_zero_canvas_and_culls_disabled_or_offscreen() {
-        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0 };
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0, rotation: 0.0 };
         let empty = HashSet::new();
         let data = one_marker_data("card", "Collectibles");
 
@@ -857,9 +1032,137 @@ mod tests {
     }
 
     #[test]
+    fn rotated_tile_clip_keeps_worst_case_within_cache_budget() {
+        let (w, h) = (3840.0_f64, 2160.0_f64);
+        for zoom_tenths in 80..=170 {
+            let zoom = zoom_tenths as f64 / 10.0;
+            let tz = (zoom.round() as u32).clamp(BASE_ZOOM, 17);
+            let tiles_per_side = 1_i32 << (tz - BASE_ZOOM);
+            let wp = TILE_SIZE * 2.0_f64.powf(zoom - BASE_ZOOM as f64);
+            let tile_px = wp / tiles_per_side as f64;
+            let (cu, cv) = (0.5, 0.5);
+            for deg in (0..=90).step_by(3) {
+                let clip = RotatedViewClip::new(w, h, (deg as f64).to_radians());
+                let (s, c) = (clip.sin.abs(), clip.cos.abs());
+                let ax = clip.half_w * c + clip.half_h * s;
+                let ay = clip.half_w * s + clip.half_h * c;
+                let lx0 = (((cu * wp - ax) / tile_px).floor() as i32).max(0);
+                let lx1 = (((cu * wp + ax) / tile_px).floor() as i32).min(tiles_per_side - 1);
+                let ly0 = (((cv * wp - ay) / tile_px).floor() as i32).max(0);
+                let ly1 = (((cv * wp + ay) / tile_px).floor() as i32).min(tiles_per_side - 1);
+                let mut visible = 0usize;
+                for ly in ly0..=ly1 {
+                    for lx in lx0..=lx1 {
+                        if clip.tile_hits(lx, ly, tiles_per_side, tile_px, wp, cu, cv) {
+                            visible += 1;
+                        }
+                    }
+                }
+                assert!(
+                    visible <= crate::tiles::MAX_MEM_TILES,
+                    "rotated 4K view needs {visible} tiles (zoom {zoom}, {deg} deg) > {}",
+                    crate::tiles::MAX_MEM_TILES
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rotated_resample_turns_source_pixels_and_keeps_center() {
+        let src: Vec<u32> = (0..16)
+            .map(|i| {
+                let x = i % 4;
+                let y = i / 4;
+                (0x00FF_0000 & ((x as u32) << 16))
+                    | (0x0000_FF00 & ((y as u32) << 8))
+                    | 0x0000_0077
+            })
+            .collect();
+        let mut dst = vec![0u32; 16];
+        resample_rotated(&mut dst, 4, 4, &src, 4, 0.0, DAY_BG);
+        assert_eq!(dst, src);
+        resample_rotated(&mut dst, 4, 4, &src, 4, std::f64::consts::PI, DAY_BG);
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(dst[y * 4 + x], src[(3 - y) * 4 + (3 - x)]);
+            }
+        }
+        resample_rotated(&mut dst, 4, 4, &src, 4, std::f64::consts::FRAC_PI_2, DAY_BG);
+        assert_eq!(dst[0], src[3 * 4]); // top-left comes from bottom-left (clockwise quarter turn)
+        assert_eq!(dst[3], src[0]); // top-right comes from top-left
+        assert_eq!(dst[12], src[15]); // bottom-left comes from bottom-right
+        assert_eq!(dst[15], src[3]); // bottom-right comes from top-right
+    }
+
+    #[test]
+    fn draw_player_rotates_heading_east_to_screen_up() {
+        let mut c = PixelCanvas::new();
+        c.resize(64, 64);
+        let cam = Camera {
+            center_u: 0.5,
+            center_v: 0.5,
+            zoom: 12.0,
+            rotation: crate::coords::heading_rotation(1.0, 0.0),
+        };
+        let p = LivePlayer {
+            x: -1937.0,
+            y: -5433.0,
+            z: 3.0,
+            fwd_x: 1.0,
+            fwd_y: 0.0,
+            u: 0.5,
+            v: 0.5,
+        };
+        c.draw_player(&cam, &p);
+        assert_eq!(c.pixels[20 * 64 + 32], 0x00FF_FFFF, "nose triangle should point up");
+        assert_eq!(c.pixels[32 * 64 + 32], 0x000E_A5E9, "cyan core stays at player");
+    }
+
+    #[test]
+    fn rotated_resample_aligns_with_camera_projection() {
+        let (w, h) = (96usize, 64usize);
+        let cam = Camera {
+            center_u: 0.47,
+            center_v: 0.52,
+            zoom: 11.3,
+            rotation: 1.1,
+        };
+        let side = ((w as f64).hypot(h as f64)).ceil() as usize + 2;
+        let wp = cam.world_pixels();
+        let (mdx, mdy) = cam.screen_delta_to_map(-12.0, 8.0);
+        let (u, v) = (cam.center_u + mdx / wp, cam.center_v + mdy / wp);
+        let wx = side as f64 * 0.5 - 0.5 + (u - cam.center_u) * wp;
+        let wy = side as f64 * 0.5 - 0.5 + (v - cam.center_v) * wp;
+        let (ix, iy) = (wx.round() as i32, wy.round() as i32);
+        let mut src = vec![0u32; side * side];
+        for y in iy - 2..=iy + 2 {
+            for x in ix - 2..=ix + 2 {
+                if x >= 0 && y >= 0 && (x as usize) < side && (y as usize) < side {
+                    src[y as usize * side + x as usize] = 0x00FF_FFFF;
+                }
+            }
+        }
+        let mut dst = vec![0u32; w * h];
+        resample_rotated(&mut dst, w, h, &src, side, cam.rotation, 0);
+        let (mut sw, mut sx_sum, mut sy_sum) = (0.0, 0.0, 0.0);
+        for (i, &p) in dst.iter().enumerate() {
+            let weight = ((p & 0xFF) + ((p >> 8) & 0xFF) + ((p >> 16) & 0xFF)) as f64 / 765.0;
+            if weight > 0.25 {
+                sw += weight;
+                sx_sum += weight * (i % w) as f64;
+                sy_sum += weight * (i / w) as f64;
+            }
+        }
+        assert!(sw > 1.0, "rotated blob should be visible");
+        let (sx, sy) = cam.uv_to_viewport(u, v, w as f64, h as f64);
+        let (cx, cy) = (sx_sum / sw + 0.5, sy_sum / sw + 0.5);
+        assert!((cx - sx).abs() <= 1.0 && (cy - sy).abs() <= 1.0, "blob {cx},{cy} vs projection {sx},{sy}");
+    }
+
+    #[test]
     fn draw_markers_paints_unfound_pin_above_found_marker() {
         use crate::data::{Category, Marker};
-        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 13.0 };
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 13.0, rotation: 0.0 };
         let mk = |key: &str| Marker {
             key: key.into(),
             cat_idx: 0,
