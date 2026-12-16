@@ -4083,7 +4083,9 @@ fn main() {
                 if msg.message == WM_QUIT {
                     break 'messages;
                 }
-                if msg.message == WM_PAINT {
+                // Coalesce only the main window's WM_PAINT; child controls (search
+                // box, font slider) must repaint through DispatchMessageW below.
+                if msg.message == WM_PAINT && msg.hwnd == hwnd {
                     ValidateRect(hwnd, ptr::null());
                     paint_pending = true;
                     continue;
