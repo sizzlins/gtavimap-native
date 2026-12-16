@@ -2313,6 +2313,8 @@ impl AppState {
             let cdc = self.rows_cache.as_ref().map_or(ptr::null_mut(), |c| c.dc);
             if !cdc.is_null() {
                 fill_rect_rgb(cdc, 0, 0, sw, rows_h, COL_PANEL);
+                // Transparent glyph backgrounds, matching the backbuffer DC's text mode.
+                SetBkMode(cdc, TRANSPARENT as i32);
                 let first_row = (self.list_scroll / row_h).max(0) as usize;
                 let visible_rows = (rows_h / row_h + 2).max(1) as usize;
                 let last_row = (first_row + visible_rows).min(self.list_rows.len());
@@ -6086,6 +6088,12 @@ mod state_tests {
             assert_eq!(map_px, rgb_to_colorref(render::DAY_BG), "empty map shows day background");
             assert_ne!(sidebar_px, u32::MAX, "sidebar painted");
             assert_ne!(status_px, u32::MAX, "status bar painted");
+            // Cached sidebar rows must use transparent glyph backgrounds, like the backbuffer.
+            assert_eq!(
+                GetBkMode(st.rows_cache.as_ref().expect("sidebar rows cache").dc),
+                TRANSPARENT as i32,
+                "cached sidebar rows draw text with opaque white boxes without this"
+            );
 
             // Text-scale slider path recreates fonts, clamps the scale, and repaints.
             st.apply_text_scale(1.5, false);
