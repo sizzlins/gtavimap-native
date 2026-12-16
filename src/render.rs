@@ -559,12 +559,6 @@ impl PixelCanvas {
         }
     }
 
-    /// Draw a polyline through normalized (u, v) points on the CPU pixel buffer.
-    #[allow(dead_code)]
-    pub fn draw_polyline_uv(&mut self, cam: &Camera, pts: &[(f64, f64)], color: u32) {
-        self.draw_polyline_uv_iter(cam, pts.iter().copied(), color);
-    }
-
     /// Draw the 250-point player breadcrumb trail (cyan line).
     pub fn draw_trail(&mut self, cam: &Camera, trail: &PlayerTrail) {
         if trail.len() < 2 {

@@ -1,12 +1,9 @@
 //! Minimal HTTPS GET client built directly on Windows WinHTTP (zero external TLS/HTTP crates).
 
+use crate::to_wide;
 use std::ptr;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::*;
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
 
 /// Reusable WinHTTP session (thread-safe per Microsoft WinHTTP docs).
 pub struct HttpClient {

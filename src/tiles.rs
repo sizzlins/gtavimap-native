@@ -119,7 +119,7 @@ impl TileManager {
         ));
 
         let prune_dir = cache_dir.clone();
-        std::thread::spawn(move || prune_tile_cache(&prune_dir));
+        std::thread::spawn(move || prune_cache_dir(&prune_dir, TILE_DISK_BUDGET_BYTES));
 
         for _ in 0..WORKER_THREADS {
             let st = Arc::clone(&state);
@@ -230,32 +230,42 @@ impl TileManager {
 
 // shortcut: pruning runs at startup only, so one very long session can still
 // exceed the budget; upgrade to periodic pruning if disk use is ever reported.
-fn prune_tile_cache(cache_dir: &PathBuf) {
-    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
-    let mut total: u64 = 0;
-    for style in ["day", "night"] {
-        let Ok(z_dirs) = fs::read_dir(cache_dir.join(style)) else { continue };
-        for z in z_dirs.flatten() {
-            let Ok(entries) = fs::read_dir(z.path()) else { continue };
-            for f in entries.flatten() {
-                let path = f.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
-                    let _ = fs::remove_file(&path);
-                    continue;
-                }
-                let Ok(meta) = f.metadata() else { continue };
-                let Ok(mtime) = meta.modified() else { continue };
-                total += meta.len();
-                files.push((mtime, meta.len(), path));
-            }
+fn collect_cache_files(
+    dir: &Path,
+    files: &mut Vec<(std::time::SystemTime, u64, PathBuf)>,
+    total: &mut u64,
+) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for f in entries.flatten() {
+        let path = f.path();
+        if path.is_dir() {
+            collect_cache_files(&path, files, total);
+            continue;
         }
+        if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let Ok(meta) = f.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(mtime) = meta.modified() else { continue };
+        *total += meta.len();
+        files.push((mtime, meta.len(), path));
     }
-    if total <= TILE_DISK_BUDGET_BYTES {
+}
+
+fn prune_cache_dir(cache_dir: &Path, budget_bytes: u64) {
+    let mut files = Vec::new();
+    let mut total = 0u64;
+    collect_cache_files(cache_dir, &mut files, &mut total);
+    if total <= budget_bytes {
         return;
     }
     files.sort_by_key(|(t, _, _)| *t);
     for (_, size, path) in files {
-        if total <= TILE_DISK_BUDGET_BYTES {
+        if total <= budget_bytes {
             break;
         }
         if fs::remove_file(&path).is_ok() {
@@ -442,7 +452,7 @@ impl ScreenshotCache {
             Condvar::new(),
         ));
         let prune_dir = cache_dir.clone();
-        std::thread::spawn(move || prune_screenshot_cache(&prune_dir, SHOT_DISK_BUDGET_BYTES));
+        std::thread::spawn(move || prune_cache_dir(&prune_dir, SHOT_DISK_BUDGET_BYTES));
         for _ in 0..SHOT_WORKERS {
             let st = Arc::clone(&state);
             let cl = Arc::clone(&client);
@@ -633,38 +643,6 @@ fn screenshot_disk_path(cache_dir: &Path, rel: &str) -> PathBuf {
     cache_dir.join(format!("{digest:x}.img"))
 }
 
-fn prune_screenshot_cache(cache_dir: &PathBuf, budget_bytes: u64) {
-    let Ok(entries) = fs::read_dir(cache_dir) else { return };
-    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
-    let mut total: u64 = 0;
-    for f in entries.flatten() {
-        let path = f.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
-            let _ = fs::remove_file(&path);
-            continue;
-        }
-        let Ok(meta) = f.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        let Ok(mtime) = meta.modified() else { continue };
-        total += meta.len();
-        files.push((mtime, meta.len(), path));
-    }
-    if total <= budget_bytes {
-        return;
-    }
-    files.sort_by_key(|(t, _, _)| *t);
-    for (_, size, path) in files {
-        if total <= budget_bytes {
-            break;
-        }
-        if fs::remove_file(&path).is_ok() {
-            total = total.saturating_sub(size);
-        }
-    }
-}
-
 /// Screenshots arrive as WebP or JPEG depending on the dataset entry. Sniff
 /// the magic bytes instead of assuming WebP, and downscale JPEGs to the same
 /// preview width the WebP path uses.
@@ -844,7 +822,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         fs::write(dir.join("new.img"), vec![2u8; 100]).unwrap();
 
-        prune_screenshot_cache(&dir, 120);
+        prune_cache_dir(&dir, 120);
         assert!(!dir.join("stale.tmp").exists());
         assert!(!dir.join("old.img").exists());
         assert!(dir.join("new.img").exists());
@@ -917,7 +895,7 @@ mod tests {
         fs::write(day.join("15.jpg"), vec![1u8; 32]).unwrap();
         fs::write(day.join("leftover.tmp"), vec![2u8; 16]).unwrap();
         fs::write(night.join("15.jpg"), vec![3u8; 32]).unwrap();
-        prune_tile_cache(&dir);
+        prune_cache_dir(&dir, TILE_DISK_BUDGET_BYTES);
         assert!(day.join("15.jpg").exists());
         assert!(night.join("15.jpg").exists());
         assert!(!day.join("leftover.tmp").exists());

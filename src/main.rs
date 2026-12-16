@@ -48,6 +48,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const WM_TILE_READY: u32 = WM_APP + 1;
 const WM_DATA_READY: u32 = WM_APP + 2;
 const WM_SAVE_SYNC: u32 = WM_APP + 3;
+const WM_BRIDGE_READY: u32 = WM_APP + 4;
 const IDT_LIVE_POLL: usize = 1;
 
 const IDC_SEARCH_EDIT: isize = 101;
@@ -396,6 +397,7 @@ struct AppState {
     /// Whether the in-flight data load was a Refresh; the save bridge rebuild
     /// that follows it re-fetches its cached datasets too.
     data_force_refresh: bool,
+    data_load_in_flight: bool,
     loading_msg: String,
 
     exe_dir: PathBuf,
@@ -447,6 +449,8 @@ struct AppState {
     pending_save_sync: Arc<Mutex<Option<PendingSaveSync>>>,
     last_synced_save: Option<(PathBuf, SystemTime)>,
     save_sync_in_flight: bool,
+    bridge_init_in_flight: bool,
+    bridge_init_recheck: bool,
     save_sync_retry_at: Option<Instant>,
     save_summary: Option<SaveSummary>,
     save_blocked: bool,
@@ -776,6 +780,22 @@ impl AppState {
         self.invalidate();
     }
 
+    /// Adopt the mod's reported destination unless a fresh local request is
+    /// still waiting for the mod to poll it. Returns true when the pin changed.
+    fn apply_mod_waypoint_report(&mut self, reported: Option<(f64, f64)>, now: Instant) -> bool {
+        if let Some(pending) = self.pending_waypoint {
+            if waypoint_report_matches(pending.expected, reported) || now >= pending.deadline {
+                self.pending_waypoint = None;
+            }
+        }
+        if self.pending_waypoint.is_none() && !waypoint_report_matches(self.waypoint, reported) {
+            self.waypoint = reported;
+            self.save_progress();
+            return true;
+        }
+        false
+    }
+
     fn add_custom_pin_at(&mut self, u: f64, v: f64) {
         if self.custom_pins.len() >= MAX_CUSTOM_PINS {
             self.loading_msg = format!("Pin limit reached ({MAX_CUSTOM_PINS}); press X to clear");
@@ -940,6 +960,11 @@ impl AppState {
     }
 
     fn start_data_load(&mut self, force_refresh: bool) {
+        if self.data_load_in_flight {
+            self.loading_msg = "Data load already in progress...".into();
+            return;
+        }
+        self.data_load_in_flight = true;
         self.data_force_refresh = force_refresh;
         self.loading_msg = if force_refresh {
             "Refreshing GTAVIMap datasets...".into()
@@ -962,6 +987,7 @@ impl AppState {
     fn apply_loaded_data(&mut self) {
         let taken = self.pending_data.lock().unwrap().take();
         let Some(res) = taken else { return };
+        self.data_load_in_flight = false;
         match res {
             Ok(map_data) => {
                 let total_markers = map_data.markers.len();
@@ -1012,47 +1038,46 @@ impl AppState {
     }
 
     fn start_save_bridge_init(&mut self) {
+        if self.bridge_init_in_flight {
+            self.bridge_init_recheck = true;
+            return;
+        }
+        self.bridge_init_in_flight = true;
+        self.bridge_init_recheck = false;
         let client = Arc::clone(&self.client);
         let cache_dir = self.exe_dir.join("cache");
         let markers = self.data.markers.clone();
         let categories = self.data.categories.clone();
         let bridge_slot = Arc::clone(&self.save_bridge);
         let crypto_slot = Arc::clone(&self.save_crypto);
-        let save_path = self.live.save.as_ref().map(|s| (s.path.clone(), s.modified));
-        let pending_slot = Arc::clone(&self.pending_save_sync);
         let force_refresh = self.data_force_refresh;
         let hwnd_val = self.hwnd as isize;
-        self.save_sync_in_flight = save_path.is_some();
         std::thread::spawn(move || {
             let bridge = Arc::new(SaveBridge::build(&client, &cache_dir, &markers, &categories, force_refresh));
-            *bridge_slot.lock().unwrap() = Some(Arc::clone(&bridge));
-            let mut outcome = PendingSaveSync { matched: HashSet::new(), summary: None, synced: None };
+            *bridge_slot.lock().unwrap() = Some(bridge);
             if let Ok(params) = load_crypto_params(&client, &cache_dir) {
-                *crypto_slot.lock().unwrap() = Some(params.clone());
-                if let Some((path, modified)) = save_path {
-                    if let Ok(raw) = std::fs::read(&path) {
-                        if let Ok(dec) = read_save_collectibles(&params, &raw) {
-                            let matched = bridge.match_save(&dec);
-                            let summary = dec.summary(matched.len());
-                            outcome = PendingSaveSync {
-                                matched,
-                                summary: Some(summary),
-                                synced: Some((path, modified)),
-                            };
-                        }
-                    }
-                }
+                *crypto_slot.lock().unwrap() = Some(params);
             }
-            // Post even with no save/crypto so the in-flight flag clears.
-            *pending_slot.lock().unwrap() = Some(outcome);
             unsafe {
-                PostMessageW(hwnd_val as HWND, WM_SAVE_SYNC, 0, 0);
+                PostMessageW(hwnd_val as HWND, WM_BRIDGE_READY, 0, 0);
             }
         });
     }
 
+    /// Bridge/crypto are ready: start the save sync now, or rebuild the bridge
+    /// first if another data load landed while this init was running.
+    fn apply_bridge_ready(&mut self) {
+        self.bridge_init_in_flight = false;
+        if self.bridge_init_recheck {
+            self.bridge_init_recheck = false;
+            self.start_save_bridge_init();
+            return;
+        }
+        self.maybe_start_save_sync();
+    }
+
     fn maybe_start_save_sync(&mut self) {
-        if self.save_sync_in_flight {
+        if self.save_sync_in_flight || self.bridge_init_in_flight {
             return;
         }
         let Some(ref s) = self.live.save else {
@@ -1272,6 +1297,10 @@ impl AppState {
         let vy = (y - my) as f64;
         let vp_w = mw as f64;
         let vp_h = mh as f64;
+        // Hoist zoom and rotation out of the per-marker loop.
+        let wp = self.cam.world_pixels();
+        let (sin, cos) = self.cam.rotation.sin_cos();
+        let (cu, cv) = (self.cam.center_u, self.cam.center_v);
         let mut near_shots: Vec<(f64, usize)> = Vec::new();
         let mut hits: Vec<(usize, f64, f64)> = Vec::new();
         let prefetch_r2 = 140.0 * 140.0;
@@ -1282,7 +1311,10 @@ impl AppState {
             }
             for &i in &cat.marker_indices {
                 let m = &self.data.markers[i];
-                let (sx, sy) = self.cam.uv_to_viewport(m.u, m.v, vp_w, vp_h);
+                let ex = (m.u - cu) * wp;
+                let ey = (m.v - cv) * wp;
+                let sx = ex * cos - ey * sin + vp_w * 0.5;
+                let sy = ex * sin + ey * cos + vp_h * 0.5;
                 if sx < -12.0 || sy < -12.0 || sx > vp_w + 12.0 || sy > vp_h + 12.0 {
                     continue;
                 }
@@ -1357,6 +1389,10 @@ impl AppState {
         let vy = (y - my) as f64;
         let vp_w = mw as f64;
         let vp_h = mh as f64;
+        // Hoist zoom and rotation out of the per-marker loop.
+        let wp = self.cam.world_pixels();
+        let (sin, cos) = self.cam.rotation.sin_cos();
+        let (cu, cv) = (self.cam.center_u, self.cam.center_v);
         let mut hits: Vec<(f64, usize)> = Vec::new();
         for cat in &self.data.categories {
             if !self.enabled_cats.contains(&cat.key) {
@@ -1364,7 +1400,10 @@ impl AppState {
             }
             for &i in &cat.marker_indices {
                 let m = &self.data.markers[i];
-                let (sx, sy) = self.cam.uv_to_viewport(m.u, m.v, vp_w, vp_h);
+                let ex = (m.u - cu) * wp;
+                let ey = (m.v - cv) * wp;
+                let sx = ex * cos - ey * sin + vp_w * 0.5;
+                let sy = ex * sin + ey * cos + vp_h * 0.5;
                 let dx = sx - vx;
                 let dy = sy - vy;
                 let d2 = dx * dx + dy * dy;
@@ -3080,6 +3119,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             state.apply_save_sync();
             0
         }
+        WM_BRIDGE_READY => {
+            state.apply_bridge_ready();
+            0
+        }
         WM_TIMER => {
             if wparam == IDT_LIVE_POLL {
                 let mut dirty = state.live.poll();
@@ -3087,22 +3130,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 // adopt whatever the mod reports (within a metre of rounding),
                 // including a cleared destination set inside the game.
                 if let Some(reported) = state.live.mod_waypoint {
-                    if let Some(pending) = state.pending_waypoint {
-                        if waypoint_report_matches(pending.expected, reported)
-                            || Instant::now() >= pending.deadline
-                        {
-                            state.pending_waypoint = None;
-                        }
-                    }
-                    // While a fresh local request is pending, ignore stale reports
-                    // written by other mod keys until the mod polls the waypoint.
-                    if state.pending_waypoint.is_none()
-                        && !waypoint_report_matches(state.waypoint, reported)
-                    {
-                        state.waypoint = reported;
-                        state.save_progress();
-                        dirty = true;
-                    }
+                    dirty |= state.apply_mod_waypoint_report(reported, Instant::now());
                 }
                 state.sync_live_collectibles();
                 state.maybe_start_save_sync();
@@ -3552,6 +3580,7 @@ fn main() {
         data: MapData::default(),
         pending_data: Arc::new(Mutex::new(None)),
         data_force_refresh: false,
+        data_load_in_flight: false,
         loading_msg: load_warning
             .clone()
             .unwrap_or_else(|| "Starting...".into()),
@@ -3597,6 +3626,8 @@ fn main() {
         pending_save_sync: Arc::new(Mutex::new(None)),
         last_synced_save: None,
         save_sync_in_flight: false,
+        bridge_init_in_flight: false,
+        bridge_init_recheck: false,
         save_sync_retry_at: None,
         save_summary: None,
         save_blocked: load_warning.is_some(),
@@ -4074,6 +4105,7 @@ mod state_tests {
             data: MapData::default(),
             pending_data: Arc::new(Mutex::new(None)),
             data_force_refresh: false,
+            data_load_in_flight: false,
             loading_msg: String::new(),
             exe_dir: dir.clone(),
             progress_path: dir.join("progress.json"),
@@ -4116,6 +4148,8 @@ mod state_tests {
             pending_save_sync: Arc::new(Mutex::new(None)),
             last_synced_save: None,
             save_sync_in_flight: false,
+            bridge_init_in_flight: false,
+            bridge_init_recheck: false,
             save_sync_retry_at: None,
             save_summary: None,
             save_blocked: false,
@@ -5014,6 +5048,85 @@ mod state_tests {
         assert_eq!(coll.enabled_cats, expected);
         coll.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&coll.exe_dir);
+    }
+
+    #[test]
+    fn mod_waypoint_report_grace_ignores_stale_reports_then_adopts() {
+        let mut st = test_state("wpgrace");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let before_deadline = deadline - Duration::from_millis(1);
+        // Local request for (20, 20) with the mod report still pending.
+        st.waypoint = Some((20.0, 20.0));
+        st.pending_waypoint = Some(PendingWaypoint { expected: Some((20.0, 20.0)), deadline });
+        // Stale report from the previous destination is ignored while pending.
+        assert!(!st.apply_mod_waypoint_report(Some((10.0, 10.0)), before_deadline));
+        assert_eq!(st.waypoint, Some((20.0, 20.0)));
+        assert!(st.pending_waypoint.is_some());
+        // Matching report (within 1 m rounding) clears the pending request.
+        assert!(!st.apply_mod_waypoint_report(Some((20.4, 19.8)), before_deadline));
+        assert!(st.pending_waypoint.is_none());
+        assert_eq!(st.waypoint, Some((20.0, 20.0)));
+        // A fresh request is adopted once the deadline passes (now == deadline).
+        st.pending_waypoint = Some(PendingWaypoint { expected: Some((30.0, 30.0)), deadline });
+        assert!(st.apply_mod_waypoint_report(Some((40.0, 40.0)), deadline));
+        assert!(st.pending_waypoint.is_none());
+        assert_eq!(st.waypoint, Some((40.0, 40.0)));
+        // Clearing locally: stale active report ignored until the game reports none.
+        st.waypoint = None;
+        st.pending_waypoint = Some(PendingWaypoint { expected: None, deadline });
+        assert!(!st.apply_mod_waypoint_report(Some((40.0, 40.0)), before_deadline));
+        assert!(st.pending_waypoint.is_some());
+        assert!(!st.apply_mod_waypoint_report(None, before_deadline));
+        assert!(st.pending_waypoint.is_none());
+        // Without a pending request a changed report is adopted and reported dirty.
+        assert!(st.apply_mod_waypoint_report(Some((7.0, 8.0)), deadline));
+        assert_eq!(st.waypoint, Some((7.0, 8.0)));
+        assert!(!st.apply_mod_waypoint_report(Some((7.0, 8.0)), deadline));
+        let (prog, warn) = UserProgress::load(&st.progress_path);
+        assert!(warn.is_none());
+        assert_eq!(prog.waypoint, Some((7.0, 8.0)));
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn overlapping_data_and_bridge_init_are_skipped() {
+        let mut st = test_state("inflight");
+        // Refresh during an in-flight data load is ignored instead of spawning another.
+        st.data_load_in_flight = true;
+        st.loading_msg = "Loading GTAVIMap datasets...".into();
+        st.start_data_load(true);
+        assert_eq!(st.loading_msg, "Data load already in progress...");
+        assert!(st.data_load_in_flight);
+        // Save sync waits while the bridge/crypto init is still running.
+        st.data_load_in_flight = false;
+        let save_path = st.exe_dir.join("ASAVE");
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
+        st.live.save = Some(SaveInfo {
+            mission: String::new(),
+            slot: String::new(),
+            chapter_hint: None,
+            completion_pct: 50.0,
+            path: save_path.clone(),
+            modified,
+        });
+        st.save_bridge = Arc::new(Mutex::new(Some(Arc::new(SaveBridge::test_with_mapping(&[])))));
+        st.save_crypto = Arc::new(Mutex::new(Some(CryptoParams {
+            key: [0; 32],
+            counter: [0; 16],
+            inner_state: [0; 8],
+            outer_state: [0; 8],
+        })));
+        st.bridge_init_in_flight = true;
+        st.maybe_start_save_sync();
+        assert!(!st.save_sync_in_flight, "sync must wait for bridge init");
+        // Once the bridge is ready and the stamp is current, no sync thread starts.
+        st.last_synced_save = Some((save_path, modified));
+        st.apply_bridge_ready();
+        assert!(!st.bridge_init_in_flight);
+        assert!(!st.save_sync_in_flight);
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
     }
 
     #[test]
