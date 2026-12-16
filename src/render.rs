@@ -140,9 +140,20 @@ impl PixelCanvas {
 
         // Keep the whole visible set resident (that is what stopped the
         // flicker), but let the cache shrink back down with the view
-        // instead of holding the largest working set ever needed.
-        let visible = ((lx_max - lx_min + 1).max(0) as usize)
-            * ((ly_max - ly_min + 1).max(0) as usize);
+        // instead of holding the largest working set ever needed. Rotated views
+        // skip tiles outside the rotated viewport, so only count those.
+        let visible = visible_tile_count(
+            lx_min,
+            lx_max,
+            ly_min,
+            ly_max,
+            rotated_clip,
+            tiles_per_side,
+            tile_screen_px,
+            wp,
+            cam.center_u,
+            cam.center_v,
+        );
         tiles.set_view_budget(visible);
 
         for ly in ly_min..=ly_max {
@@ -978,6 +989,38 @@ fn resample_rotated(
     pool.run(&job);
 }
 
+/// Tiles in the viewport span that will actually be drawn: rotated views skip
+/// tiles outside the rotated viewport, so the tile cache budget must not count them.
+#[allow(clippy::too_many_arguments)]
+fn visible_tile_count(
+    lx_min: i32,
+    lx_max: i32,
+    ly_min: i32,
+    ly_max: i32,
+    clip: Option<RotatedViewClip>,
+    tiles_per_side: i32,
+    tile_px: f64,
+    wp: f64,
+    center_u: f64,
+    center_v: f64,
+) -> usize {
+    let span = |lo: i32, hi: i32| (hi - lo + 1).max(0) as usize;
+    match clip {
+        Some(clip) => {
+            let mut n = 0usize;
+            for ly in ly_min..=ly_max {
+                for lx in lx_min..=lx_max {
+                    if clip.tile_hits(lx, ly, tiles_per_side, tile_px, wp, center_u, center_v) {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        }
+        None => span(lx_min, lx_max) * span(ly_min, ly_max),
+    }
+}
+
 /// Convert 0x00RRGGBB to Win32 COLORREF (0x00BBGGRR).
 #[inline]
 pub const fn rgb_to_colorref(rgb: u32) -> u32 {
@@ -1215,6 +1258,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rotated_visible_tile_count_drops_clipped_corners() {
+        let clip = RotatedViewClip::new(1584.0, 1054.0, 0.7);
+        let (wp, tiles_per_side) = (256.0 * 2.0_f64.powf(13.5 - 8.0), 64);
+        let tile_px = wp / tiles_per_side as f64;
+        let (cu, cv) = (0.5, 0.5);
+        let all = visible_tile_count(0, tiles_per_side - 1, 0, tiles_per_side - 1, None, tiles_per_side, tile_px, wp, cu, cv);
+        let clipped = visible_tile_count(0, tiles_per_side - 1, 0, tiles_per_side - 1, Some(clip), tiles_per_side, tile_px, wp, cu, cv);
+        assert_eq!(all, 64 * 64);
+        assert!(clipped > 0 && clipped * 2 < all, "clipped={clipped} all={all}");
     }
 
     #[test]

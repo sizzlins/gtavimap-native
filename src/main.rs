@@ -36,6 +36,8 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -559,6 +561,14 @@ impl Drop for SidebarRowsCache {
     }
 }
 
+/// Hand unused pages back to Windows after a heavy load (JSON parse buffers,
+/// growth slack), so idle working set reflects what is actually in use.
+fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+    }
+}
+
 fn enabled_cats_hash(set: &HashSet<String>) -> u64 {
     let mut acc = set.len() as u64;
     for key in set {
@@ -724,6 +734,11 @@ struct AppState {
     compass_last_tick: Option<Instant>,
     aimed_marker: Option<usize>,
     aim_camera: bool,
+    /// Counts timer ticks between recomputing the ahead-of-you marker (the scan
+    /// walks every enabled marker, so 20 Hz is plenty and saves idle CPU).
+    aimed_tick: u8,
+    idle_trimmed: bool,
+    last_idle_trim: Option<Instant>,
     // Smooth live-follow motion, advanced in the display-refresh present loop.
     motion_clock: Instant,
     motion_last_frame: Option<Instant>,
@@ -997,7 +1012,9 @@ impl AppState {
         let moving = !(settled_x && settled_y) || (direct_cam && !settled_yaw) || compass_tweening;
         let keep = moving || center_moved || rotation_moved;
         self.motion_animating = keep;
-        if !keep {
+        if keep {
+            self.idle_trimmed = false;
+        } else {
             self.frame_buffer = None;
         }
         keep
@@ -1376,6 +1393,7 @@ impl AppState {
                 if progress_dirty {
                     self.save_progress();
                 }
+                trim_working_set();
                 self.invalidate();
             }
             Err(e) => {
@@ -1422,6 +1440,7 @@ impl AppState {
             return;
         }
         self.maybe_start_save_sync();
+        trim_working_set();
     }
 
     fn maybe_start_save_sync(&mut self) {
@@ -3538,11 +3557,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         }
                         dirty = true;
                     }
-                    if state.update_aimed() {
+                    if state.aimed_tick == 0 && state.update_aimed() {
                         dirty = true;
                     }
+                    state.aimed_tick = state.aimed_tick.wrapping_add(1) % 3;
                 } else {
                     state.auto_followed_session = false;
+                    state.aimed_tick = 0;
                     dirty |= state.update_aimed();
                 }
                 // Follow centering and live compass animation run at display refresh in
@@ -4032,6 +4053,9 @@ fn main() {
         compass_last_tick: None,
         aimed_marker: None,
         aim_camera: !progress.aim_with_player,
+        aimed_tick: 0,
+        idle_trimmed: false,
+        last_idle_trim: None,
         motion_clock: Instant::now(),
         motion_last_frame: None,
         motion_player_x: MotionTrack::new(false, 40.0, 0.002),
@@ -4100,6 +4124,7 @@ fn main() {
                 Ok(mut state) => {
                     let animating = state.advance_smooth_motion();
                     if animating || paint_pending {
+                        state.idle_trimmed = false;
                         state.invalidate();
                     }
                     animating
@@ -4113,8 +4138,29 @@ fn main() {
                 if animating && DwmFlush() < 0 {
                     std::thread::sleep(Duration::from_millis(1));
                 }
-            } else if WaitMessage() == 0 {
-                std::thread::sleep(Duration::from_millis(1));
+            } else {
+                // While idle in the background, hand unused pages back so the game
+                // keeps the RAM; foreground activity is never trimmed under the user.
+                let now = Instant::now();
+                let mut trim_now = false;
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    if !state.idle_trimmed
+                        && GetForegroundWindow() != hwnd
+                        && state
+                            .last_idle_trim
+                            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30))
+                    {
+                        state.idle_trimmed = true;
+                        state.last_idle_trim = Some(now);
+                        trim_now = true;
+                    }
+                }
+                if trim_now {
+                    trim_working_set();
+                }
+                if WaitMessage() == 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
         }
         if !accel_table.is_null() {
@@ -4689,6 +4735,9 @@ mod state_tests {
             compass_last_tick: None,
             aimed_marker: None,
             aim_camera: false,
+            aimed_tick: 0,
+            idle_trimmed: false,
+            last_idle_trim: None,
             motion_clock: Instant::now(),
             motion_last_frame: None,
             motion_player_x: MotionTrack::new(false, 40.0, 0.002),

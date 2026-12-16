@@ -565,7 +565,18 @@ pub fn load_map_data(
     clean_card_pins(&mut data);
     snap_to_rpf_coords(&client, cache_dir, &mut data, force_refresh);
     apply_verified_pin_overrides(&mut data);
+    shrink_map_data(&mut data);
     Ok(data)
+}
+
+/// Release growth slack from the load-time Vecs (markers grow to a power of two).
+fn shrink_map_data(data: &mut MapData) {
+    data.markers.shrink_to_fit();
+    data.categories.shrink_to_fit();
+    for category in &mut data.categories {
+        category.marker_indices.shrink_to_fit();
+    }
+    data.key_aliases.shrink_to_fit();
 }
 
 fn apply_verified_pin_overrides(data: &mut MapData) {
