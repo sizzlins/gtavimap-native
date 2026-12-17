@@ -39,7 +39,7 @@
 
 ### Map
 
-- Day and Night tiles from the [Open GTA 6 Map](https://github.com/fbritoferreira/gta6) dataset (`categories.json` + `locations.json`, cached in `cache/`), to zoom 17, rendered on the CPU.
+- Day and Night tiles from the [Open GTA 6 Map](https://github.com/fbritoferreira/gta6) dataset (`categories.json` + `locations.json`, cached in `cache/`), rendered on the CPU. Tiles go up to zoom 17; the camera zooms to 20 and smoothly upscales the zoom-17 tiles above 17.
 - Collectible pins snap 1-to-1 to exact RPF native coordinates where available. Duplicate same-card pins within 30 m merge, and RNG yellow-box card pins move into Yellow loot boxes.
 - Hover a pin for its wrapped description, screenshot (`.webp` or `.jpg`, decoded on the CPU), and distance. `$` marks cash/drug pins, and `!` marks chapter/tool locks.
 - `T` toggles a 250-point breadcrumb trail (`Shift+T` clears it), `N` jumps to the nearest uncollected pin, and `Shift` + right-click drops a custom pin with a route-distance line (`X` clears custom pins).

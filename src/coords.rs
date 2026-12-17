@@ -3,7 +3,10 @@
 
 pub const BASE_ZOOM: u32 = 8;
 pub const MIN_ZOOM: f64 = 8.0;
-pub const MAX_ZOOM: f64 = 17.0;
+/// Last tile level published by the tile CDN; camera zoom above this
+/// magnifies those tiles instead of requesting higher-zoom ones.
+pub const MAX_TILE_ZOOM: u32 = 17;
+pub const MAX_ZOOM: f64 = 20.0;
 pub const TILE_SIZE: f64 = 256.0;
 pub const ORIGIN_X: i32 = 127;
 pub const ORIGIN_Y: i32 = 127;
@@ -23,7 +26,7 @@ pub struct Camera {
     /// Center of the map viewport in normalized [0, 1] coordinates of tile (127, 127).
     pub center_u: f64,
     pub center_v: f64,
-    /// Continuous zoom level in [8.0, 17.0].
+    /// Continuous zoom level in [8.0, 20.0]; above 17 the map overzooms native tiles.
     pub zoom: f64,
     /// Clockwise screen rotation in radians (0 = north-up).
     pub rotation: f64,

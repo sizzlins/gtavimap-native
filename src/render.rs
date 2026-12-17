@@ -1,7 +1,7 @@
 //! Pure CPU pixel buffer renderer for map tiles + markers, plus GDI helpers.
 //! Zero OpenGL/DX12/Vulkan/WebView2 -> 0 MB Dedicated GPU VRAM.
 
-use crate::coords::{game_to_uv, local_to_tile, Camera, BASE_ZOOM, TILE_SIZE};
+use crate::coords::{game_to_uv, local_to_tile, Camera, BASE_ZOOM, MAX_TILE_ZOOM, TILE_SIZE};
 use crate::coords::PlayerTrail;
 use crate::data::{is_permanent_category, CustomPin, MapData};
 use crate::icons::{self, icon_row};
@@ -40,6 +40,7 @@ pub struct PixelCanvas {
     pub height: usize,
     pub pixels: Vec<u32>,
     sx_lut: Vec<usize>,
+    sx_w_lut: Vec<u32>,
     unfound_buf: Vec<(i32, i32, usize, bool)>,
     /// North-up oversized tile buffer used only while compass rotation is on.
     rot_canvas: Option<Box<PixelCanvas>>,
@@ -52,6 +53,7 @@ impl PixelCanvas {
             height: 0,
             pixels: Vec::new(),
             sx_lut: Vec::new(),
+            sx_w_lut: Vec::new(),
             unfound_buf: Vec::new(),
             rot_canvas: None,
         }
@@ -122,7 +124,7 @@ impl PixelCanvas {
         let h = self.height;
         self.fill(if night { NIGHT_BG } else { DAY_BG });
 
-        let tz = (cam.zoom.round() as u32).clamp(BASE_ZOOM, 17);
+        let tz = (cam.zoom.round() as u32).clamp(BASE_ZOOM, MAX_TILE_ZOOM);
         let tiles_per_side = 1_i32 << (tz - BASE_ZOOM);
         let wp = cam.world_pixels();
         let tile_screen_px = wp / (tiles_per_side as f64);
@@ -283,6 +285,12 @@ impl PixelCanvas {
         if tw == 0 || th == 0 {
             return;
         }
+        if dw as f64 > src_w || dh as f64 > src_h {
+            self.blit_tile_magnified(
+                tile, src_x, src_y, src_w, src_h, dst_x0, dst_y0, dst_x1, dst_y1, cx0, cy0, cx1, cy1,
+            );
+            return;
+        }
         let max_sx = (tw - 1) as i32;
         let max_sy = (th - 1) as i32;
 
@@ -309,6 +317,94 @@ impl PixelCanvas {
             let dst_row = &mut pixels[dy as usize * cw + cx0 as usize..dy as usize * cw + cx1 as usize];
             for (dst_px, &sx_idx) in dst_row.iter_mut().zip(sx_lut.iter()) {
                 *dst_px = src_row[sx_idx];
+            }
+        }
+    }
+
+    /// Bilinearly magnify a tile region shown larger than its source pixels
+    /// (overzoomed past the last native tile level). Vertical blending runs once
+    /// per source column into a scratch row, so the inner loop does one blend per
+    /// output pixel instead of three.
+    #[allow(clippy::too_many_arguments)]
+    fn blit_tile_magnified(
+        &mut self,
+        tile: &DecodedTile,
+        src_x: f64,
+        src_y: f64,
+        src_w: f64,
+        src_h: f64,
+        dst_x0: i32,
+        dst_y0: i32,
+        dst_x1: i32,
+        dst_y1: i32,
+        cx0: i32,
+        cy0: i32,
+        cx1: i32,
+        cy1: i32,
+    ) {
+        let dw = (dst_x1 - dst_x0).max(1);
+        let dh = (dst_y1 - dst_y0).max(1);
+        let tw = tile.width as usize;
+        let th = tile.height as usize;
+        let max_sx = tw - 1;
+        let max_sy = th - 1;
+        let inv_dw = src_w / dw as f64;
+        let inv_dh = src_h / dh as f64;
+
+        let span_w = (cx1 - cx0) as usize;
+        self.sx_lut.clear();
+        self.sx_w_lut.clear();
+        if self.sx_lut.capacity() < span_w {
+            self.sx_lut.reserve(span_w - self.sx_lut.capacity());
+        }
+        if self.sx_w_lut.capacity() < span_w {
+            self.sx_w_lut.reserve(span_w - self.sx_w_lut.capacity());
+        }
+        for dx in cx0..cx1 {
+            // Map destination pixel centres onto source pixel centres so native
+            // 1:1 scale lands exactly on source pixels.
+            let s = src_x + (dx - dst_x0) as f64 * inv_dw + 0.5 * inv_dw - 0.5;
+            if s <= 0.0 {
+                self.sx_lut.push(0);
+                self.sx_w_lut.push(0);
+            } else if s >= max_sx as f64 {
+                self.sx_lut.push(max_sx);
+                self.sx_w_lut.push(0);
+            } else {
+                let i = s.floor() as usize;
+                self.sx_lut.push(i);
+                self.sx_w_lut.push(((s - i as f64) * 256.0).round() as u32);
+            }
+        }
+
+        let mut row_tmp = vec![0u32; tw];
+        let cw = self.width;
+        let sx_lut = &self.sx_lut;
+        let sw_lut = &self.sx_w_lut;
+        let pixels = &mut self.pixels;
+        for dy in cy0..cy1 {
+            let s = src_y + (dy - dst_y0) as f64 * inv_dh + 0.5 * inv_dh - 0.5;
+            let (y0, ty) = if s <= 0.0 {
+                (0usize, 0u32)
+            } else if s >= max_sy as f64 {
+                (max_sy, 0u32)
+            } else {
+                let i = s.floor() as usize;
+                (i, (((s - i as f64) * 256.0).round() as u32).min(256))
+            };
+            let y1 = if y0 < max_sy { y0 + 1 } else { y0 };
+            let row0 = &tile.pixels[y0 * tw..(y0 + 1) * tw];
+            let row1 = &tile.pixels[y1 * tw..(y1 + 1) * tw];
+            for (out, (&a, &b)) in row_tmp.iter_mut().zip(row0.iter().zip(row1.iter())) {
+                *out = blend_rgb(a, b, ty);
+            }
+            let dst_row =
+                &mut pixels[dy as usize * cw + cx0 as usize..dy as usize * cw + cx1 as usize];
+            for ((dst_px, &x0), &tx) in
+                dst_row.iter_mut().zip(sx_lut.iter()).zip(sw_lut.iter())
+            {
+                let x1 = if x0 < max_sx { x0 + 1 } else { x0 };
+                *dst_px = blend_rgb(row_tmp[x0], row_tmp[x1], tx);
             }
         }
     }
@@ -1039,7 +1135,7 @@ mod tests {
         // At fractional zooms (11.6, 12.8, 14.6 were reported flickering) adjacent
         // tile rects must share edges exactly: right edge of lx == left edge of
         // lx+1, and likewise vertically, for every tile row/column.
-        for zoom in [8.5, 11.0, 11.6, 12.8, 14.6, 16.5, 17.0] {
+        for zoom in [8.5, 11.0, 11.6, 12.8, 14.6, 16.5, 17.0, 18.0, 20.0] {
             let cam = Camera { center_u: 0.529_68, center_v: 0.703_80, zoom, rotation: 0.0 };
             let tz = (zoom.round() as u32).clamp(BASE_ZOOM, 17);
             let ts = 1_i32 << (tz - BASE_ZOOM);
@@ -1059,6 +1155,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn overzoomed_tile_blit_uses_bilinear_sampling() {
+        let tile = DecodedTile {
+            width: 2,
+            height: 2,
+            pixels: vec![0, 0, 0x00FF_FFFF, 0x00FF_FFFF],
+        };
+        let mut c = PixelCanvas::new();
+        c.resize(4, 4);
+        c.blit_tile_subrect(&tile, 0.0, 0.0, 2.0, 2.0, 0, 0, 4, 4);
+        // A 2x2 tile stretched to 4x4: dst (1,1) samples 25% toward the next
+        // source pixel on both axes, so black/white mixes to 63 per channel
+        // instead of snapping to a hard 2x2 block.
+        assert_eq!(c.pixels[0], 0);
+        assert_eq!(c.pixels[1 * 4 + 1], 0x003F_3F3F);
+        assert_eq!(c.pixels[3 * 4 + 3], 0x00FF_FFFF);
     }
 
     #[test]
