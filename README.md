@@ -222,14 +222,15 @@ v0.4.7 was reported as `Trojan:Win32/Bearfoos.B!ml` on one machine. It scans cle
 
 ## Credits
 
-- Marker and location data: [Open GTA 6 Map](https://github.com/fbritoferreira/gta6) (CC BY 4.0).
-- `ASAV` save decryption and LZ4 block decoding adapted from [Noamb15/gta6-ps5-to-victory](https://github.com/Noamb15/gta6-ps5-to-victory) (MIT License); crypto parameters are fetched at runtime and verified by SHA-256, and none are stored in this repo.
-- Build `1.0.2.1` `COLLECTABLE` native RVA reference via [letilav0/VISE](https://github.com/letilav0/VISE) (`profiles/natives.1.0.2.1.json`).
-- Card positions by native hash: `card_map.json` from [Matotoru/LootGoblinTracker](https://github.com/Matotoru/LootGoblinTracker), fetched at runtime.
-- Stunt positions by stat id: [GTAVIMap](https://jeanropke.github.io/GTAVIMap/) native data, fetched at runtime.
+- Marker and location data, descriptions and hover screenshots: [Open GTA 6 Map](https://github.com/fbritoferreira/gta6), adapted and snapped to native coordinates, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- `ASAV` save decryption and LZ4 block decoding adapted from [Noamb15/gta6-save-to-anything](https://github.com/Noamb15/gta6-save-to-anything) (MIT, formerly `gta6-ps5-to-victory`). Crypto parameters are fetched at runtime from [alfizari/GTA-6-Save-decrypt](https://github.com/alfizari/GTA-6-Save-decrypt) and verified by SHA-256; none are stored in this repo.
+- Save keys and stat ids named by [NotHGM/gta6-hash-database](https://github.com/NotHGM/gta6-hash-database) (MIT); `robbery_locations.tsv` and `gang_operations.tsv` are fetched at runtime.
+- Build `1.0.2.1` `COLLECTABLE` native RVA reference via [letilav0/VISE](https://github.com/letilav0/VISE) (MIT) (`profiles/natives.1.0.2.1.json`).
+- Card positions (`card_map.json`), unique weapons (`unique_weapons.json`) and collection/standout details (`collection_details.json`, `standout_details.json`, `standout_keys.json`) from [Matotoru/LootGoblinTracker](https://github.com/Matotoru/LootGoblinTracker), fetched at runtime.
+- Native collectible coordinates, save-bridge keys and stunt positions by stat id: [GTAVIMap](https://jeanropke.github.io/GTAVIMap/) native data, fetched at runtime.
 - Marker icons (`assets/icons.webp`): rasterized from the SVG icons in [Matotoru/LootGoblinTracker](https://github.com/Matotoru/LootGoblinTracker) (`dashboard/icons.js`).
 - Map tiles: fetched at runtime from `map-tiles.b-cdn.net` (Day/Night zoom 8 to 17). Map imagery belongs to Rockstar Games.
-- This repository contains original Rust client code only.
+- MIT license notices for the adapted code and referenced data are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The Rust client code here is original except where noted above.
 
 ## PortWatch
 
