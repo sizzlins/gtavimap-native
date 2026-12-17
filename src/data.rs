@@ -10,6 +10,18 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+/// Cached runtime datasets older than this are re-fetched on the next launch.
+/// If the network is down the stale copy is still used.
+pub(crate) const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+pub(crate) fn cache_is_fresh(path: &Path) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(|t| SystemTime::now().duration_since(t).map_or(true, |age| age < CACHE_TTL))
+        .unwrap_or(false)
+}
 
 const DATA_HOST: &str = "fbritoferreira.github.io";
 const DATA_PREFIX: &str = "/gta6/";
@@ -392,9 +404,13 @@ fn fetch_or_cache_json<T: serde::de::DeserializeOwned>(
         let _ = fs::remove_file(&local_path);
         None
     };
+    let mut stale = None;
     if !force_refresh {
         if let Some(parsed) = read_disk() {
-            return Ok(parsed);
+            if cache_is_fresh(&local_path) {
+                return Ok(parsed);
+            }
+            stale = Some(parsed);
         }
     }
     let url_path = format!("{DATA_PREFIX}{}", rel_path.trim_start_matches('/'));
@@ -413,6 +429,8 @@ fn fetch_or_cache_json<T: serde::de::DeserializeOwned>(
                 if let Some(parsed) = read_disk() {
                     return Ok(parsed);
                 }
+            } else if let Some(parsed) = stale {
+                return Ok(parsed);
             }
             Err(e)
         }
@@ -820,9 +838,13 @@ fn fetch_or_cache_rpf(
         let _ = fs::remove_file(&local_path);
         None
     };
+    let mut stale = false;
     if !force_refresh {
         if let Some(groups) = read_disk() {
-            return Some(groups);
+            if cache_is_fresh(&local_path) {
+                return Some(groups);
+            }
+            stale = true;
         }
     }
     // gtavimap.com stopped serving these files; the JeanRopke GitHub Pages
@@ -834,8 +856,8 @@ fn fetch_or_cache_rpf(
             return Some(groups);
         }
     }
-    // Offline or server hiccup during Refresh: fall back to a valid cached copy instead of dropping it.
-    if force_refresh { read_disk() } else { None }
+    // Offline or server hiccup during Refresh/expiry: fall back to a valid cached copy instead of dropping it.
+    if force_refresh || stale { read_disk() } else { None }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2546,6 +2568,20 @@ mod tests {
         let entries: Vec<_> = fs::read_dir(&nested).unwrap().flatten().collect();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].file_name().to_string_lossy(), "data.json");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_freshness_expires_after_ttl() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_cache_ttl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("entry.json");
+        assert!(!cache_is_fresh(&path));
+        write_cache_atomic(&path, b"{}");
+        assert!(cache_is_fresh(&path));
+        let old = SystemTime::now() - CACHE_TTL - Duration::from_secs(60);
+        fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        assert!(!cache_is_fresh(&path));
         let _ = fs::remove_dir_all(&dir);
     }
 

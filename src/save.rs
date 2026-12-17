@@ -6,7 +6,7 @@
 //! from the pinned commit of `alfizari/GTA-6-Save-decrypt`, SHA-256 verified,
 //! and cached under `cache/save_tool.py`.
 
-use crate::data::{write_cache_atomic, Category, Marker};
+use crate::data::{cache_is_fresh, write_cache_atomic, Category, Marker};
 use crate::http::HttpClient;
 use aes::Aes256;
 use ctr::cipher::{KeyIvInit, StreamCipher};
@@ -853,9 +853,16 @@ fn fetch_cached(
         }
         None
     };
+    let mut stale = false;
     if !force_refresh {
-        if let Some(b) = read_cached() {
-            return Some(b);
+        for cached in [&local, &legacy] {
+            if let Some(b) = read_valid_cache(cached, valid) {
+                if cache_is_fresh(cached) {
+                    return Some(b);
+                }
+                stale = true;
+                break;
+            }
         }
     }
     if let Ok(bytes) = client.get_https(host, url_path) {
@@ -864,7 +871,7 @@ fn fetch_cached(
             return Some(bytes);
         }
     }
-    if force_refresh { read_cached() } else { None }
+    if force_refresh || stale { read_cached() } else { None }
 }
 
 fn valid_bridge_json(bytes: &[u8]) -> bool {
@@ -2101,6 +2108,16 @@ mod tests {
         write_cache_atomic(&legacy, br#"{"cards":{"stale":1}}"#);
         write_cache_atomic(&local, br#"{"cards":{"fresh":2}}"#);
         let client = HttpClient::new().unwrap();
+        let got = fetch_cached(&client, &dir, "test.json", "invalid.invalid", "/", false, valid_card_map).unwrap();
+        assert_eq!(got, br#"{"cards":{"fresh":2}}"#);
+
+        // Expired cache tries the network, then falls back to the stale copy offline.
+        let old = std::time::SystemTime::now()
+            - crate::data::CACHE_TTL
+            - std::time::Duration::from_secs(60);
+        for path in [&legacy, &local] {
+            fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(old).unwrap();
+        }
         let got = fetch_cached(&client, &dir, "test.json", "invalid.invalid", "/", false, valid_card_map).unwrap();
         assert_eq!(got, br#"{"cards":{"fresh":2}}"#);
         let _ = fs::remove_dir_all(&dir);

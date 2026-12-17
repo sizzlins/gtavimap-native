@@ -1,0 +1,47 @@
+name: Update marker icons
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  icons:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: scripts/package-lock.json
+      - name: Install icon tools
+        working-directory: scripts
+        run: npm ci
+      - name: Regenerate icon atlas
+        run: node scripts/render-icons.mjs
+      - name: Open pull request when the atlas changed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet -- assets/icons.webp; then
+            echo "Icon atlas already matches LootGoblinTracker."
+            exit 0
+          fi
+          branch="automation/lootgoblin-icons"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add assets/icons.webp
+          git commit -m "chore: refresh marker icons from LootGoblinTracker"
+          git push --force origin "$branch"
+          if [ -z "$(gh pr list --head "$branch" --state open --json number --jq '.[0].number')" ]; then
+            gh pr create --head "$branch" --base main \
+              --title "Refresh marker icons from LootGoblinTracker" \
+              --body "LootGoblinTracker's dashboard/icons.js changed upstream, so this regenerates assets/icons.webp from it. Row order and category mapping did not change. Run the app or tests before merging, then include the updated atlas in the next release."
+          fi

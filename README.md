@@ -95,7 +95,7 @@ Opt out: set `GTAVIMAP_NO_UPDATE=1`.
 
 ## What it tracks
 
-Pin counts below come from the 2026-12-15 Open GTA 6 Map snapshot as the app builds it: 64 categories and 9,299 pins. The Refresh button re-fetches every dataset (Open GTA 6 Map, native coordinates, card and weapon data, hash database), so counts can change after a refresh; the status bar shows the loaded totals and native-snap counts. In the sidebar, `found/total` next to a category is your own progress. A green `$` means the category pays cash, and `!` means a chapter or tool lock applies.
+Pin counts below come from the 2026-12-15 Open GTA 6 Map snapshot as the app builds it: 64 categories and 9,299 pins. Cached datasets older than a day re-fetch on the next launch, and the Refresh button forces every dataset (Open GTA 6 Map, native coordinates, card and weapon data, hash database) to update right away, so counts can change after a refresh; the status bar shows the loaded totals and native-snap counts. In the sidebar, `found/total` next to a category is your own progress. A green `$` means the category pays cash, and `!` means a chapter or tool lock applies.
 
 Cards, cocaine flamingos, doubloons, book swaps, Ahol Street Art, WAiNK scans, underwater discoveries, 1010 murals, magazines/books/comics, luxury watches, meteorites, Kenton treasures, Wyman cars and discovered standout vehicles auto-sync from your ASAV save and live game RAM. Gang operations, robberies, stunt jumps, knife flights and under-the-bridge flights sync from save stats (and live with the optional VISE mod, which also tracks owned unique weapons). Categories without per-pin save hash tables (basketball hoops, SCOOP containers, hidden packages, messages in a bottle, unique playlists, most clothing pickups, repeatable yellow loot boxes, vehicle requests/spawns) use live RAM proximity while playing where supported, or manual clicking to mark found. Found state saves to `progress.json`.
 
@@ -219,6 +219,8 @@ v0.4.7 was reported as `Trojan:Win32/Bearfoos.B!ml` on one machine. It scans cle
 1. Install Rust with rustup. Put MSVC `rc.exe`, `windres`, or `llvm-rc` on PATH (or set `RC` to one).
 2. Run `cargo build --release`.
 3. Output: `target/release/GTAVIMap.exe`. The build embeds the icon, application manifest, and version info from `app.rc` and `app.manifest`. Check in Explorer Properties > Details that the FileVersion matches `Cargo.toml`, since a wrong resource compiler can produce a malformed version block.
+
+Marker icons come from LootGoblinTracker. A scheduled workflow regenerates `assets/icons.webp` when its `dashboard/icons.js` changes and opens a pull request. To refresh it by hand, run `npm ci --prefix scripts` and `node scripts/render-icons.mjs`.
 
 ## Credits
 

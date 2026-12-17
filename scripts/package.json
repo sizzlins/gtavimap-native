@@ -1,0 +1,9 @@
+{
+  "name": "gtavimap-icon-sync",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@resvg/resvg-js": "2.6.2",
+    "sharp": "0.35.6"
+  }
+}
