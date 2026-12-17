@@ -230,3 +230,7 @@ v0.4.7 was reported as `Trojan:Win32/Bearfoos.B!ml` on one machine. It scans cle
 - Marker icons (`assets/icons.webp`): rasterized from the SVG icons in [Matotoru/LootGoblinTracker](https://github.com/Matotoru/LootGoblinTracker) (`dashboard/icons.js`).
 - Map tiles: fetched at runtime from `map-tiles.b-cdn.net` (Day/Night zoom 8 to 17). Map imagery belongs to Rockstar Games.
 - This repository contains original Rust client code only.
+
+## PortWatch
+
+PortWatch ownership check: `portwatch-verify-fusht6q1slt9`
