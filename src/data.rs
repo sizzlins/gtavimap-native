@@ -249,6 +249,9 @@ pub struct UserProgress {
     /// One-time migration flag so v0.6.0-0.6.2 users who defaulted off get turned on once.
     #[serde(default)]
     pub fastest_gps_default_migrated: bool,
+    /// Hidden progress.json `hide_star` switch (true hides the GitHub star button and star tips).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hide_star: bool,
 }
 
 fn default_text_scale() -> f32 {
@@ -257,6 +260,10 @@ fn default_text_scale() -> f32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl Default for UserProgress {
@@ -287,6 +294,7 @@ impl Default for UserProgress {
             category_presets: Vec::new(),
             fastest_game_gps: true,
             fastest_gps_default_migrated: false,
+            hide_star: false,
         }
     }
 }
@@ -1419,7 +1427,7 @@ fn slugify(s: &str) -> String {
 /// Returns `(category_key, display_name)` for a split subcategory, or None to
 /// keep the location in its parent kind category.
 /// Split keys are `{parent}-{slug}` (weapon: `weapon-unique` / `weapon-pickup`,
-/// vehicle: `vehicle-request` / `vehicle-spawn`, gang: `gang-compound`,
+/// vehicle: `vehicle-request-*` / `vehicle-spawn`, gang: `gang-compound`,
 /// other: `other-{type-slug}`), which `migrate_enabled_categories` relies on.
 fn split_subcategory(kind: &str, item_type: &str, name: &str) -> Option<(String, String)> {
     let t = item_type.trim();
@@ -1429,7 +1437,16 @@ fn split_subcategory(kind: &str, item_type: &str, name: &str) -> Option<(String,
         ("weapon", _) if t == "Unique Weapon" || legendary => Some(("weapon-unique".into(), "Unique weapons".into())),
         ("weapon", "Weapon pickup") => Some(("weapon-pickup".into(), "Weapon pickups".into())),
         ("vehicle", "Vehicle request") => {
-            Some(("vehicle-request".into(), "Vehicle requests".into()))
+            let low = name.to_ascii_lowercase();
+            if low.contains("randy") {
+                Some(("vehicle-request-randy".into(), "Randy's Wish List".into()))
+            } else if low.contains("moses") {
+                Some(("vehicle-request-moses".into(), "Moses' Requests".into()))
+            } else if low.contains("wyman") {
+                Some(("vehicle-request-wyman".into(), "Wyman's Requests".into()))
+            } else {
+                Some(("vehicle-request".into(), "Vehicle requests".into()))
+            }
         }
         ("vehicle", "Vehicle spawn") => Some(("vehicle-spawn".into(), "Vehicle spawns".into())),
         ("gang", "Gang compound") => Some(("gang-compound".into(), "Gang compounds".into())),
@@ -1438,12 +1455,10 @@ fn split_subcategory(kind: &str, item_type: &str, name: &str) -> Option<(String,
     }
 }
 
-/// Keep saved `enabled_categories` working across the v0.4.0 category splits:
-/// a legacy parent key (`weapon`, `other`, `vehicle`, `gang`) expands to the
-/// parent category (if it still exists, e.g. standout `vehicle`) plus every
-/// `{parent}-*` subcategory; keys that still exist are kept as-is, unknown
-/// keys are dropped. Expansion only runs while `run_legacy` is true (once per
-/// progress.json); valid-key filtering always runs.
+/// Keep saved `enabled_categories` working across category splits:
+/// legacy parent keys (`weapon`, `other`, `vehicle`, `gang`) expand once while
+/// `run_legacy` is true; `vehicle-request` expands to `vehicle-request-*`
+/// whenever the combined bucket is replaced by per-contact subcategories.
 pub fn migrate_enabled_categories(
     enabled: &HashSet<String>,
     categories: &[Category],
@@ -1464,6 +1479,13 @@ pub fn migrate_enabled_categories(
                         out.insert(c.key.clone());
                     }
                 }
+            }
+        }
+    }
+    if enabled.contains("vehicle-request") && !valid.contains("vehicle-request") {
+        for c in categories {
+            if c.key.starts_with("vehicle-request-") {
+                out.insert(c.key.clone());
             }
         }
     }
@@ -1569,8 +1591,19 @@ fn build_map_data(kinds: &[RawKind], locations: &[RawLocation]) -> MapData {
         };
 
         let num_in_cat = data.categories[cat_idx].marker_indices.len() + 1;
-        let name = if !loc.name.trim().is_empty() {
-            loc.name.trim().to_string()
+        let raw_name = loc.name.trim();
+        let name = if !raw_name.is_empty() {
+            // Strip redundant "(Randy's/Moses'/Wyman's request)" suffix now that each contact has its own category.
+            let stripped = if data.categories[cat_idx].key.starts_with("vehicle-request-") {
+                raw_name
+                    .rsplit_once(" (")
+                    .filter(|(_, tail)| tail.to_ascii_lowercase().ends_with("request)"))
+                    .map(|(head, _)| head.trim_end())
+                    .unwrap_or(raw_name)
+            } else {
+                raw_name
+            };
+            stripped.to_string()
         } else if !loc.item_type.trim().is_empty() {
             format!("{} #{num_in_cat}", loc.item_type.trim())
         } else {
@@ -1853,6 +1886,7 @@ mod tests {
             raw_loc("car-meet-001", "other", "Car Meet"),
             raw_loc("vehicle-standout-1", "vehicle", "Standout vehicle"),
             raw_loc("vehicle-request-001", "vehicle", "Vehicle request"),
+            RawLocation { name: "Comet (Randy's request)".into(), ..raw_loc("vehicle-request-002", "vehicle", "Vehicle request") },
             raw_loc("vehicle-spawn-001", "vehicle", "Vehicle spawn"),
             // Unsplit kind/type combo stays in its parent category.
             raw_loc("vehicle-standout-2", "vehicle", "Standout vehicle"),
@@ -1863,7 +1897,7 @@ mod tests {
             keys,
             HashSet::from([
                 "weapon-unique", "weapon-pickup", "other-wyman-car", "other-shipwreck",
-                "other-car-meet", "vehicle", "vehicle-request", "vehicle-spawn",
+                "other-car-meet", "vehicle", "vehicle-request", "vehicle-request-randy", "vehicle-spawn",
             ])
         );
         let by_key = |k: &str| data.categories.iter().find(|c| c.key == k).unwrap();
@@ -1873,6 +1907,10 @@ mod tests {
         assert_eq!(by_key("weapon-pickup").marker_indices.len(), 1);
         assert_eq!(by_key("vehicle").marker_indices.len(), 2);
         assert!(by_key("vehicle-request").collectible); // inherits Collectibles group
+        assert_eq!(by_key("vehicle-request-randy").name, "Randy's Wish List");
+        assert!(by_key("vehicle-request-randy").collectible);
+        let randy_mi = by_key("vehicle-request-randy").marker_indices[0];
+        assert_eq!(data.markers[randy_mi].name, "Comet");
         assert!(!by_key("other-wyman-car").collectible);
         // No marker was lost in the split.
         assert_eq!(data.markers.len(), locs.len());
@@ -1889,7 +1927,7 @@ mod tests {
             HashSet::from([
                 "weapon-unique".to_string(), "weapon-pickup".into(),
                 "other-wyman-car".into(), "other-shipwreck".into(), "other-car-meet".into(),
-                "vehicle".into(), "vehicle-request".into(), "vehicle-spawn".into(),
+                "vehicle".into(), "vehicle-request".into(), "vehicle-request-randy".into(), "vehicle-spawn".into(),
             ])
         );
         // After migration the saved set holds subcategory keys only, so a later
@@ -1905,7 +1943,10 @@ mod tests {
         );
         assert_eq!(
             migrate_enabled_categories(&only_vehicle, &data.categories, true),
-            HashSet::from(["vehicle".to_string(), "vehicle-request".into(), "vehicle-spawn".into()])
+            HashSet::from([
+                "vehicle".to_string(), "vehicle-request".into(),
+                "vehicle-request-randy".into(), "vehicle-spawn".into(),
+            ])
         );
     }
 
@@ -2429,6 +2470,8 @@ mod tests {
         assert_eq!((d.text_scale, d.waypoint), (1.0, None));
         assert!(!d.categories_migrated);
         assert!(d.fastest_game_gps);
+        assert!(!d.hide_star);
+        assert!(!serde_json::to_string(&d).unwrap().contains("hide_star"));
         assert!(d.custom_pins.is_empty() && d.category_presets.is_empty());
 
         let dir = std::env::temp_dir().join(format!("gtavimap_progress_all_{}", std::process::id()));
@@ -2512,6 +2555,18 @@ mod tests {
         );
         assert_eq!(split_subcategory("weapon", "Other", "X"), None);
         assert_eq!(
+            split_subcategory("vehicle", "Vehicle request", "Banshee (Randy's request)"),
+            Some(("vehicle-request-randy".into(), "Randy's Wish List".into()))
+        );
+        assert_eq!(
+            split_subcategory("vehicle", "Vehicle request", "Cheetah (Moses' request)"),
+            Some(("vehicle-request-moses".into(), "Moses' Requests".into()))
+        );
+        assert_eq!(
+            split_subcategory("vehicle", "Vehicle request", "Bobcat (Wyman's request)"),
+            Some(("vehicle-request-wyman".into(), "Wyman's Requests".into()))
+        );
+        assert_eq!(
             split_subcategory("vehicle", "Vehicle request", "X"),
             Some(("vehicle-request".into(), "Vehicle requests".into()))
         );
@@ -2547,6 +2602,9 @@ mod tests {
         };
         let cats = vec![
             cat("vehicle"),
+            cat("vehicle-request-randy"),
+            cat("vehicle-request-moses"),
+            cat("vehicle-request-wyman"),
             cat("vehicle-spawn"),
             cat("weapon-unique"),
             cat("weapon-pickup"),
@@ -2561,7 +2619,11 @@ mod tests {
         let expanded = migrate_enabled_categories(&enabled, &cats, true);
         assert_eq!(
             expanded,
-            ["vehicle", "vehicle-spawn", "weapon-unique", "weapon-pickup", "gang-compound", "other-wyman-car", "card"]
+            [
+                "vehicle", "vehicle-request-randy", "vehicle-request-moses",
+                "vehicle-request-wyman", "vehicle-spawn", "weapon-unique",
+                "weapon-pickup", "gang-compound", "other-wyman-car", "card",
+            ]
                 .into_iter()
                 .map(String::from)
                 .collect()
@@ -2570,6 +2632,15 @@ mod tests {
         assert_eq!(
             filtered,
             ["vehicle", "card"].into_iter().map(String::from).collect()
+        );
+        // Saved pre-split `vehicle-request` expands to all contact buckets even when run_legacy=false.
+        let old_req = HashSet::from(["vehicle-request".to_string(), "card".to_string()]);
+        assert_eq!(
+            migrate_enabled_categories(&old_req, &cats, false),
+            ["vehicle-request-randy", "vehicle-request-moses", "vehicle-request-wyman", "card"]
+                .into_iter()
+                .map(String::from)
+                .collect()
         );
         assert!(migrate_enabled_categories(&HashSet::new(), &cats, true).is_empty());
     }

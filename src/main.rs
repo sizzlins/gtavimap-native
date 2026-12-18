@@ -208,6 +208,7 @@ fn save_summary_text(s: &SaveSummary) -> String {
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum ListRow {
     Category(usize),
     Marker(usize),
@@ -287,6 +288,7 @@ fn startup_tip_step(
     open_count: u32,
     github_starred: bool,
     seen_star_reminder: bool,
+    hide_star: bool,
 ) -> Option<u8> {
     if !seen_follow_tip && !player_live {
         return Some(TIP_FOLLOW);
@@ -294,7 +296,7 @@ fn startup_tip_step(
     if !seen_tips_v2 {
         return Some(TIP_WAYPOINT);
     }
-    if open_count == 2 && !seen_star_reminder {
+    if !hide_star && open_count == 2 && !seen_star_reminder {
         return Some(if github_starred {
             TIP_STAR_THANKS_2ND
         } else {
@@ -616,6 +618,7 @@ struct RowsCacheKey {
     enabled_hash: u64,
     text_bits: u32,
     dpi_bits: u32,
+    dist_bucket: Option<(i32, i32)>,
 }
 
 /// Offscreen bitmap for the scrollable sidebar list rows, which change far less
@@ -813,6 +816,10 @@ struct AppState {
     install_targets: Vec<PathBuf>,
     install_yes_btn: Option<BtnRect>,
     install_no_btn: Option<BtnRect>,
+    pending_bulk_action: Option<u32>,
+    bulk_yes_btn: Option<BtnRect>,
+    bulk_no_btn: Option<BtnRect>,
+    bulk_card_rect: Option<(i32, i32, i32, i32)>,
     was_game_running: bool,
     tip_step: Option<u8>,
     tip_rect: Option<(i32, i32, i32, i32)>,
@@ -842,6 +849,8 @@ struct AppState {
     /// Switch the live in-game GPS to the fastest route (the app map always shows the fastest route).
     fastest_game_gps: bool,
     fastest_gps_default_migrated: bool,
+    /// Hidden progress.json `hide_star` switch (true hides the GitHub star button and star tips).
+    hide_star: bool,
     /// Hidden progress.json `new_icons` switch (false = older icon atlas).
     new_icons: bool,
     compass_tween: Option<CompassTween>,
@@ -1403,6 +1412,7 @@ impl AppState {
             category_presets: self.category_presets.clone(),
             fastest_game_gps: self.fastest_game_gps,
             fastest_gps_default_migrated: self.fastest_gps_default_migrated,
+            hide_star: self.hide_star,
         };
         if let Err(e) = p.save(&self.progress_path) {
             self.loading_msg = format!("Progress save failed: {e}");
@@ -1521,12 +1531,17 @@ impl AppState {
                 ClickAction::None
             }
             TIP_FASTEST_GPS => {
-                self.tip_step = if self.github_starred {
+                if self.hide_star {
                     self.seen_tips_v2 = true;
-                    Some(TIP_STAR_THANKS)
+                    self.tip_step = None;
                 } else {
-                    Some(TIP_STAR)
-                };
+                    self.tip_step = if self.github_starred {
+                        self.seen_tips_v2 = true;
+                        Some(TIP_STAR_THANKS)
+                    } else {
+                        Some(TIP_STAR)
+                    };
+                }
                 self.tip_rect = None;
                 self.save_progress();
                 self.invalidate();
@@ -1564,31 +1579,68 @@ impl AppState {
                 self.list_rows.push(ListRow::Category(i));
             }
         } else {
-            for (i, c) in self.data.categories.iter().enumerate() {
-                let money_hit = c.pays_money && (q == "money" || q == "cash" || q == "$");
-                if money_hit
-                    || c.name.to_lowercase().contains(&q)
-                    || c.group.to_lowercase().contains(&q)
-                    || c.reward.to_lowercase().contains(&q)
-                    || c.unlock_note.to_lowercase().contains(&q)
-                {
-                    self.list_rows.push(ListRow::Category(i));
-                }
+            let mut matched_cats: Vec<usize> = self
+                .data
+                .categories
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| {
+                    let money_hit = c.pays_money && (q == "money" || q == "cash" || q == "$");
+                    (money_hit
+                        || c.name.to_lowercase().contains(&q)
+                        || c.group.to_lowercase().contains(&q)
+                        || c.reward.to_lowercase().contains(&q)
+                        || c.unlock_note.to_lowercase().contains(&q))
+                    .then_some(i)
+                })
+                .collect();
+            matched_cats.sort_by(|&a, &b| {
+                self.data.categories[a]
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&self.data.categories[b].name.to_ascii_lowercase())
+            });
+            for i in matched_cats {
+                self.list_rows.push(ListRow::Category(i));
             }
-            let mut matched_markers = 0usize;
-            for (i, m) in self.data.markers.iter().enumerate() {
-                let money_hit = m.pays_money && (q == "money" || q == "cash" || q == "$");
-                if money_hit
-                    || m.name.to_lowercase().contains(&q)
-                    || m.area.to_lowercase().contains(&q)
-                    || m.desc.to_lowercase().contains(&q)
-                {
-                    self.list_rows.push(ListRow::Marker(i));
-                    matched_markers += 1;
-                    if matched_markers >= 120 {
-                        break;
+
+            let (ref_x, ref_y) = self
+                .live
+                .player
+                .as_ref()
+                .map(|p| (p.x, p.y))
+                .unwrap_or_else(|| crate::coords::uv_to_game(self.cam.center_u, self.cam.center_v));
+            let mut matched_markers: Vec<(usize, f64)> = self
+                .data
+                .markers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| {
+                    let money_hit = m.pays_money && (q == "money" || q == "cash" || q == "$");
+                    let cat_name = self.data.categories[m.cat_idx].name.to_lowercase();
+                    if money_hit
+                        || m.name.to_lowercase().contains(&q)
+                        || cat_name.contains(&q)
+                        || m.area.to_lowercase().contains(&q)
+                        || m.desc.to_lowercase().contains(&q)
+                    {
+                        let dx = m.game_x - ref_x;
+                        let dy = m.game_y - ref_y;
+                        Some((i, dx * dx + dy * dy))
+                    } else {
+                        None
                     }
-                }
+                })
+                .collect();
+            matched_markers.sort_by(|&(ia, d2a), &(ib, d2b)| {
+                self.data.markers[ia]
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&self.data.markers[ib].name.to_ascii_lowercase())
+                    .then_with(|| d2a.total_cmp(&d2b))
+            });
+            for (i, _) in matched_markers.into_iter().take(120) {
+                self.list_rows.push(ListRow::Marker(i));
             }
         }
         let max_scroll = self.max_list_scroll();
@@ -1636,12 +1688,13 @@ impl AppState {
                 let total_cats = map_data.categories.len();
                 // Expand pre-v0.4.0 parent keys (weapon/other/vehicle/gang) once.
                 let legacy_cats = !self.categories_migrated;
-                self.enabled_cats = migrate_enabled_categories(
+                let migrated = migrate_enabled_categories(
                     &self.enabled_cats,
                     &map_data.categories,
                     legacy_cats,
                 );
-                let mut progress_dirty = legacy_cats;
+                let mut progress_dirty = legacy_cats || migrated != self.enabled_cats;
+                self.enabled_cats = migrated;
                 self.categories_migrated = true;
                 self.loading_msg = loaded_status_message(
                     total_markers,
@@ -2163,7 +2216,59 @@ impl AppState {
         (self.collectible_found, self.collectible_total)
     }
 
+    fn clear_bulk_confirm(&mut self) {
+        self.pending_bulk_action = None;
+        self.bulk_yes_btn = None;
+        self.bulk_no_btn = None;
+        self.bulk_card_rect = None;
+    }
+
+    fn apply_bulk_category_action(&mut self, btn_id: u32) {
+        self.clear_bulk_confirm();
+        match btn_id {
+            BTN_COLLECTIBLES => {
+                self.prev_enabled_cats = Some(self.enabled_cats.clone());
+                self.enable_collectibles_only();
+                self.enabled_cats_unset = false;
+            }
+            BTN_ALL => {
+                self.prev_enabled_cats = Some(self.enabled_cats.clone());
+                self.enabled_cats =
+                    self.data.categories.iter().map(|c| c.key.clone()).collect();
+                self.enabled_cats_unset = false;
+            }
+            BTN_NONE => {
+                self.prev_enabled_cats = Some(self.enabled_cats.clone());
+                self.enabled_cats.clear();
+                self.enabled_cats_unset = false;
+            }
+            _ => return,
+        }
+        self.save_progress();
+        self.invalidate();
+    }
+
     fn handle_click(&mut self, x: i32, y: i32, right_click: bool) -> ClickAction {
+        if let Some(act) = self.pending_bulk_action {
+            if !right_click && self.bulk_yes_btn.is_some_and(|b| hit_rect(b, x, y)) {
+                self.apply_bulk_category_action(act);
+                return ClickAction::None;
+            }
+            if !right_click && self.bulk_no_btn.is_some_and(|b| hit_rect(b, x, y)) {
+                self.clear_bulk_confirm();
+                self.invalidate();
+                return ClickAction::None;
+            }
+            let inside = self
+                .bulk_card_rect
+                .is_some_and(|(x0, y0, x1, y1)| x >= x0 && x < x1 && y >= y0 && y < y1);
+            if inside {
+                return ClickAction::None;
+            }
+            self.clear_bulk_confirm();
+            self.invalidate();
+            return ClickAction::None;
+        }
         if !right_click && !self.install_targets.is_empty() {
             if self.install_yes_btn.is_some_and(|b| hit_rect(b, x, y)) {
                 self.accept_mod_install(EMBEDDED_ROUTE_ASI);
@@ -2180,7 +2285,7 @@ impl AppState {
                     .tip_rect
                     .is_some_and(|(x0, y0, x1, y1)| x >= x0 && x < x1 && y >= y0 && y < y1);
             // If clicking the star button directly while a tip is open, let the button handler own the thank-you transition.
-            let on_star_btn = !right_click && hit_rect(self.map_buttons()[7], x, y);
+            let on_star_btn = !right_click && !self.hide_star && hit_rect(self.map_buttons()[7], x, y);
             if !on_star_btn {
                 let action = self.advance_or_dismiss_tip(inside);
                 if inside {
@@ -2191,6 +2296,9 @@ impl AppState {
         // Floating toolbar buttons on top-left of map
         if !right_click {
             for b in self.map_buttons() {
+                if b.id == BTN_GITHUB_STAR && self.hide_star {
+                    continue;
+                }
                 if hit_rect(b, x, y) {
                     match b.id {
                         BTN_TOGGLE_SIDEBAR => {
@@ -2228,21 +2336,10 @@ impl AppState {
                 for b in self.sidebar_buttons() {
                     if hit_rect(b, x, y) {
                         match b.id {
-                            BTN_COLLECTIBLES => {
-                                self.prev_enabled_cats = Some(self.enabled_cats.clone());
-                                self.enable_collectibles_only();
-                                self.enabled_cats_unset = false;
-                            }
-                            BTN_ALL => {
-                                self.prev_enabled_cats = Some(self.enabled_cats.clone());
-                                self.enabled_cats =
-                                    self.data.categories.iter().map(|c| c.key.clone()).collect();
-                                self.enabled_cats_unset = false;
-                            }
-                            BTN_NONE => {
-                                self.prev_enabled_cats = Some(self.enabled_cats.clone());
-                                self.enabled_cats.clear();
-                                self.enabled_cats_unset = false;
+                            BTN_COLLECTIBLES | BTN_ALL | BTN_NONE => {
+                                self.pending_bulk_action = Some(b.id);
+                                self.invalidate();
+                                return ClickAction::None;
                             }
                             BTN_PRESETS => {
                                 let presets = self
@@ -2444,7 +2541,9 @@ impl AppState {
             let map_btns = self.map_buttons();
             for b in map_btns {
                 if b.id == BTN_GITHUB_STAR {
-                    draw_star_button(mem_dc, b, self.github_starred);
+                    if !self.hide_star {
+                        draw_star_button(mem_dc, b, self.github_starred);
+                    }
                     continue;
                 }
                 let active = (b.id == BTN_FOLLOW && self.follow_player)
@@ -2458,12 +2557,13 @@ impl AppState {
             let fb = map_btns[1];
             let first_row_right = map_btns
                 .iter()
-                .filter(|b| b.y == fb.y)
+                .filter(|b| !(b.id == BTN_GITHUB_STAR && self.hide_star) && b.y == fb.y)
                 .map(|b| b.x + b.w)
                 .max()
                 .unwrap_or(mx);
             let all_btns_bottom = map_btns
                 .iter()
+                .filter(|b| !(b.id == BTN_GITHUB_STAR && self.hide_star))
                 .map(|b| b.y + b.h)
                 .max()
                 .unwrap_or(self.scaled(8));
@@ -2645,6 +2745,70 @@ impl AppState {
                 self.install_no_btn = None;
             }
 
+            // 2c. Yes / No confirmation card for Collectibles / All / None bulk category switches.
+            if let Some(act) = self.pending_bulk_action {
+                let pad = self.scaled(10);
+                let btn_h = self.scaled(26);
+                let gap = self.scaled(6);
+                let max_cw = (mw - self.scaled(16)).max(self.scaled(200));
+                let cw = self.scaled(320).min(max_cw);
+                let inner_w = (cw - pad * 2).max(self.scaled(140));
+                let title = match act {
+                    BTN_COLLECTIBLES => "Show Collectibles Only?",
+                    BTN_ALL => "Enable All Categories?",
+                    _ => "Hide All Categories?",
+                };
+                let body = "Replace your current category checkboxes? You can undo anytime from Presets.";
+                SelectObject(mem_dc, self.font_bold);
+                let title_h = measure_wrapped_height(mem_dc, title, inner_w).max(self.scaled(18));
+                SelectObject(mem_dc, self.font_small);
+                let body_h = measure_wrapped_height(mem_dc, body, inner_w).max(self.scaled(28));
+                let ch = pad + title_h + gap + body_h + gap + btn_h + pad;
+                let cx = mx + self.scaled(8);
+                let cy = all_btns_bottom + self.scaled(8);
+                self.bulk_card_rect = Some((cx, cy, cx + cw, cy + ch));
+                fill_rect_rgb(mem_dc, cx, cy, cx + cw, cy + ch, 0x111622);
+                frame_rect_rgb(mem_dc, cx, cy, cx + cw, cy + ch, COL_BTN_ACTIVE);
+                SelectObject(mem_dc, self.font_bold);
+                SetTextColor(mem_dc, rgb_to_colorref(COL_TEXT));
+                draw_text_wrapped(mem_dc, title, cx + pad, cy + pad, cx + cw - pad, cy + pad + title_h);
+                SelectObject(mem_dc, self.font_small);
+                SetTextColor(mem_dc, rgb_to_colorref(COL_MUTED));
+                draw_text_wrapped(
+                    mem_dc,
+                    body,
+                    cx + pad,
+                    cy + pad + title_h + gap,
+                    cx + cw - pad,
+                    cy + pad + title_h + gap + body_h,
+                );
+                let by = cy + ch - pad - btn_h;
+                let yes_btn = BtnRect {
+                    id: 0,
+                    x: cx + pad,
+                    y: by,
+                    w: self.scaled(76),
+                    h: btn_h,
+                    label: "Yes",
+                };
+                let no_btn = BtnRect {
+                    id: 0,
+                    x: yes_btn.x + yes_btn.w + self.scaled(8),
+                    y: by,
+                    w: self.scaled(76),
+                    h: btn_h,
+                    label: "No",
+                };
+                draw_button(mem_dc, yes_btn, true, self.font_small);
+                draw_button(mem_dc, no_btn, false, self.font_small);
+                self.bulk_yes_btn = Some(yes_btn);
+                self.bulk_no_btn = Some(no_btn);
+            } else {
+                self.bulk_yes_btn = None;
+                self.bulk_no_btn = None;
+                self.bulk_card_rect = None;
+            }
+
             // 3. Hover tooltip card over map
             if let Some(mi) = self.hovered_marker.filter(|&mi| self.marker_visible(mi)) {
                 self.draw_tooltip(mem_dc, mi, mx, my, mw, mh, false);
@@ -2775,6 +2939,14 @@ impl AppState {
         if rows_h <= 0 || sw <= 1 {
             return;
         }
+        let dist_bucket = if self.search_text.trim().is_empty() {
+            None
+        } else {
+            self.live
+                .player
+                .as_ref()
+                .map(|p| ((p.x / 25.0).round() as i32, (p.y / 25.0).round() as i32))
+        };
         let key = RowsCacheKey {
             sw,
             top: list_top,
@@ -2785,6 +2957,7 @@ impl AppState {
             enabled_hash: enabled_cats_hash(&self.enabled_cats),
             text_bits: self.text_scale.to_bits(),
             dpi_bits: self.dpi_scale.to_bits(),
+            dist_bucket,
         };
         if self.rows_cache.as_ref().is_none_or(|c| c.key != key) {
             self.rows_cache = SidebarRowsCache::new(hdc, sw, rows_h, key);
@@ -2868,9 +3041,25 @@ impl AppState {
                             let ix = self.scaled(9);
                             blit_icon(cdc, ix, ry + (row_h - icon_sz) / 2, icons::icon_row(&cat.key), row_bg, icon_sz);
                             SelectObject(cdc, self.font_small);
+                            let dist_str = self.live.player.as_ref().map(|p| {
+                                format_distance(distance_m((p.x, p.y), (m.game_x, m.game_y)))
+                            });
+                            let dist_w = if dist_str.is_some() { self.scaled(48).max(44) } else { 0 };
                             SetTextColor(cdc, rgb_to_colorref(if found { COL_GREEN } else { COL_TEXT }));
                             let label = format!("{} ({})", m.name, cat.name);
-                            draw_text_line(cdc, &label, ix + icon_sz + self.scaled(3), ry, sw - 10, ry + row_h, DT_LEFT | DT_END_ELLIPSIS);
+                            draw_text_line(
+                                cdc,
+                                &label,
+                                ix + icon_sz + self.scaled(3),
+                                ry,
+                                sw - 10 - dist_w,
+                                ry + row_h,
+                                DT_LEFT | DT_END_ELLIPSIS,
+                            );
+                            if let Some(ds) = dist_str {
+                                SetTextColor(cdc, rgb_to_colorref(COL_MUTED));
+                                draw_text_line(cdc, &ds, sw - 10 - dist_w, ry, sw - 10, ry + row_h, DT_RIGHT);
+                            }
                         }
                     }
                 }
@@ -4324,6 +4513,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     state.invalidate();
                 }
                 x if x == VK_ESCAPE => {
+                    state.clear_bulk_confirm();
                     state.dismiss_follow_tip();
                     state.selected_marker = None;
                     state.invalidate();
@@ -4636,6 +4826,10 @@ fn main() {
         install_targets: Vec::new(),
         install_yes_btn: None,
         install_no_btn: None,
+        pending_bulk_action: None,
+        bulk_yes_btn: None,
+        bulk_no_btn: None,
+        bulk_card_rect: None,
         was_game_running: false,
         tip_step: None,
         tip_rect: None,
@@ -4659,6 +4853,7 @@ fn main() {
         compass_rotate: progress.compass_rotate,
         fastest_game_gps: progress.fastest_game_gps,
         fastest_gps_default_migrated: progress.fastest_gps_default_migrated,
+        hide_star: progress.hide_star,
         new_icons: progress.new_icons,
         compass_tween: None,
         compass_last_tick: None,
@@ -4703,6 +4898,7 @@ fn main() {
         state.open_count,
         state.github_starred,
         state.seen_star_reminder,
+        state.hide_star,
     );
     state.show_follow_tip = state.tip_step == Some(TIP_FOLLOW);
     state.was_game_running = state.live.game_running;
@@ -5352,6 +5548,10 @@ mod state_tests {
             install_targets: Vec::new(),
             install_yes_btn: None,
             install_no_btn: None,
+            pending_bulk_action: None,
+            bulk_yes_btn: None,
+            bulk_no_btn: None,
+            bulk_card_rect: None,
             was_game_running: false,
             tip_step: None,
             tip_rect: None,
@@ -5376,6 +5576,7 @@ mod state_tests {
             compass_rotate: false,
             fastest_game_gps: false,
             fastest_gps_default_migrated: true,
+            hide_star: false,
             new_icons: false,
             compass_tween: None,
             compass_last_tick: None,
@@ -5790,7 +5991,7 @@ mod state_tests {
         st.data.markers = (0..130)
             .map(|i| {
                 let mut m = marker(&format!("cap-{i}"), 0, 0.5, 0.5);
-                m.name = format!("Cap Match {i}");
+                m.name = format!("Cap Match {i:03}");
                 m
             })
             .collect();
@@ -5875,18 +6076,39 @@ mod state_tests {
         let side_btn = |st: &AppState, id: u32| {
             st.sidebar_buttons().into_iter().find(|b| b.id == id).expect("sidebar button")
         };
+        let confirm_bulk = |st: &mut AppState, yes: bool| {
+            st.bulk_yes_btn = Some(BtnRect { id: 0, x: 400, y: 100, w: 76, h: 26, label: "Yes" });
+            st.bulk_no_btn = Some(BtnRect { id: 0, x: 484, y: 100, w: 76, h: 26, label: "No" });
+            st.bulk_card_rect = Some((390, 50, 710, 140));
+            let (cx, cy) = if yes { (420, 110) } else { (500, 110) };
+            st.handle_click(cx, cy, false);
+        };
+        // Clicking None opens confirmation without changing categories; No cancels; Yes applies.
         let (x, y) = center_btn(side_btn(&st, BTN_NONE));
         st.handle_click(x, y, false);
+        assert_eq!(st.pending_bulk_action, Some(BTN_NONE));
+        assert_eq!(st.enabled_cats.len(), 2);
+        confirm_bulk(&mut st, false);
+        assert_eq!(st.pending_bulk_action, None);
+        assert_eq!(st.enabled_cats.len(), 2);
+        st.handle_click(x, y, false);
+        confirm_bulk(&mut st, true);
         assert!(st.enabled_cats.is_empty());
         assert!(st.prev_enabled_cats.is_some());
+
         let (x, y) = center_btn(side_btn(&st, BTN_ALL));
         st.handle_click(x, y, false);
+        assert_eq!(st.pending_bulk_action, Some(BTN_ALL));
+        confirm_bulk(&mut st, true);
         assert_eq!(
             st.enabled_cats,
             HashSet::from(["card".to_string(), "shop".to_string()])
         );
+
         let (x, y) = center_btn(side_btn(&st, BTN_COLLECTIBLES));
         st.handle_click(x, y, false);
+        assert_eq!(st.pending_bulk_action, Some(BTN_COLLECTIBLES));
+        confirm_bulk(&mut st, true);
         assert_eq!(st.enabled_cats, HashSet::from(["card".to_string()]));
 
         let pb = side_btn(&st, BTN_PRESETS);
@@ -6281,11 +6503,65 @@ mod state_tests {
         // Clicking anywhere dismisses the thank-you card.
         assert!(matches!(st.handle_click(50, 50, false), ClickAction::None));
         assert_eq!(st.tip_step, None);
-        // Second open: unstarred shows one-time reminder; starred shows 2nd thank-you; 3rd open shows nothing.
-        assert_eq!(startup_tip_step(true, true, true, 2, false, false), Some(TIP_STAR_REMINDER));
-        assert_eq!(startup_tip_step(true, true, true, 2, true, false), Some(TIP_STAR_THANKS_2ND));
-        assert_eq!(startup_tip_step(true, true, true, 2, false, true), None);
-        assert_eq!(startup_tip_step(true, true, true, 3, false, false), None);
+        // Second open: unstarred shows one-time reminder; starred shows 2nd thank-you; 3rd open shows nothing; hide_star skips star tips.
+        assert_eq!(startup_tip_step(true, true, true, 2, false, false, false), Some(TIP_STAR_REMINDER));
+        assert_eq!(startup_tip_step(true, true, true, 2, true, false, false), Some(TIP_STAR_THANKS_2ND));
+        assert_eq!(startup_tip_step(true, true, true, 2, false, true, false), None);
+        assert_eq!(startup_tip_step(true, true, true, 3, false, false, false), None);
+        assert_eq!(startup_tip_step(true, true, true, 2, false, false, true), None);
+
+        // Secret hide_star JSON flag suppresses toolbar star clicks and skips TIP_STAR after TIP_FASTEST_GPS.
+        st.hide_star = true;
+        st.github_starred = false;
+        let star_btn = st.map_buttons()[7];
+        assert!(matches!(st.handle_click(star_btn.x + 4, star_btn.y + 4, false), ClickAction::None));
+        assert!(!st.github_starred);
+        st.tip_step = Some(TIP_FASTEST_GPS);
+        st.tip_rect = Some((100, 100, 400, 200));
+        assert!(matches!(st.handle_click(150, 150, false), ClickAction::None));
+        assert_eq!(st.tip_step, None);
+        st.hide_star = false;
+
+        // Search sorts matching categories A->Z and matching markers A->Z then closest to player.
+        let mut s_far = marker("safe-far", 0, 0.5, 0.5);
+        s_far.name = "Safe".into();
+        s_far.game_x = 1000.0;
+        s_far.game_y = 0.0;
+        let mut s_near = marker("safe-near", 0, 0.5, 0.5);
+        s_near.name = "Safe".into();
+        s_near.game_x = 50.0;
+        s_near.game_y = 0.0;
+        let mut s_alpha = marker("alpha-safe", 1, 0.5, 0.5);
+        s_alpha.name = "Alpha Safe".into();
+        s_alpha.game_x = 2000.0;
+        s_alpha.game_y = 0.0;
+        st.data = MapData {
+            categories: vec![
+                { let mut c = category("zcat", "Crime", false, vec![]); c.name = "Zebra Safe".into(); c },
+                { let mut c = category("acat", "Crime", false, vec![]); c.name = "Apple Safe".into(); c },
+            ],
+            markers: vec![s_far, s_near, s_alpha],
+            ..MapData::default()
+        };
+        st.live.player = Some(LivePlayer {
+            x: 0.0, y: 0.0, z: 0.0, fwd_x: 1.0, fwd_y: 0.0, u: 0.5, v: 0.5,
+        });
+        st.search_text = "safe".into();
+        st.rebuild_list_rows();
+        assert_eq!(
+            st.list_rows,
+            vec![
+                ListRow::Category(1), // Apple Safe before Zebra Safe
+                ListRow::Category(0),
+                ListRow::Marker(2),   // Alpha Safe (A->Z first)
+                ListRow::Marker(1),   // Safe (50 m) before Safe (1000 m)
+                ListRow::Marker(0),
+            ]
+        );
+        // Searching a category name also lists its markers even if their own names don't repeat it.
+        st.search_text = "apple".into();
+        st.rebuild_list_rows();
+        assert_eq!(st.list_rows, vec![ListRow::Category(1), ListRow::Marker(2)]);
 
         // One-time upgrade reset keyed by ONBOARDING_REV: resets legacy/dev users once
         // while keeping collected pins; future versions with same rev are unaffected.

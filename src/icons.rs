@@ -50,7 +50,11 @@ pub fn icon_row(cat_key: &str) -> usize {
         "bookswap" => 29,
         "mural" => 30,
         "streetart" => 31,
-        "vehicle" | "vehicle-request" => 32,
+        "vehicle"
+        | "vehicle-request"
+        | "vehicle-request-randy"
+        | "vehicle-request-moses"
+        | "vehicle-request-wyman" => 32,
         "bridge" => 33,
         "knife" => 34,
         "basejump" => 35,
@@ -192,6 +196,8 @@ mod tests {
             ("doubloon", 22), ("watch", 23), ("clothing", 24), ("easteregg", 25),
             ("package", 26), ("meteorite", 27), ("bottle", 28), ("bookswap", 29),
             ("mural", 30), ("streetart", 31), ("vehicle", 32), ("vehicle-request", 32),
+            ("vehicle-request-randy", 32), ("vehicle-request-moses", 32),
+            ("vehicle-request-wyman", 32),
             ("bridge", 33), ("knife", 34), ("basejump", 35), ("fishing", 36),
             ("hunting", 37), ("event", 38), ("safe", 39), ("towatm", 40), ("payday", 41),
             ("weapon", 42), ("safehouse", 43), ("hotel", 43), ("shop", 44), ("food", 45),

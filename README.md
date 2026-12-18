@@ -90,15 +90,17 @@ Pin counts below come from the 2026-12-15 Open GTA 6 Map snapshot: 64 categories
 | Magazines, books and comics | 189 | Readable or WAiNK scans. Unlocks styles and tattoos |
 | Messages in a bottle | 6 | Exploration and 100% progress |
 | Meteorites | 327 | $ Sell fragments to Kenton, pawn shops or Lifeinvader |
+| Moses' Requests | 7 | Vehicles wanted by Moses. Locked luxury cars may need the Slim Jim or Key Cloner |
+| Randy's Wish List | 19 | Vehicles wanted by Randy. Locked luxury cars may need the Slim Jim or Key Cloner |
 | SCOOP containers | 385 | $ Cash, drugs, weapons and loot. Locked in chapter 1, needs the Cut-Off Tool in chapter 3 |
 | Standout vehicles | 811 | Unique and standout vehicles. Locked luxury cars may need the Slim Jim or Key Cloner |
 | Treasures | 60 | $ Sell relics to Capt. Kenton. Needs scuba or a metal detector |
 | Underwater discoveries | 33 | $ Sell relics to Capt. Kenton. Needs scuba or a metal detector |
 | Unique playlists | 7 | Unlocks music playlists |
 | Unique weapons | 119 | Unique weapons, often looted from gang operations |
-| Vehicle requests | 28 | Vehicles wanted by Moses, Randy and Wyman. Locked luxury cars may need the Slim Jim or Key Cloner |
 | Vehicle spawns | 10 | Parked vehicle spawns, including aircraft. Locked luxury cars may need the Slim Jim or Key Cloner |
 | WAiNK scans | 127 | WAiNK phone scan progress and outfit unlocks |
+| Wyman's Requests | 2 | Vehicles wanted by Wyman. Locked luxury cars may need the Slim Jim or Key Cloner |
 | Yellow loot boxes | 1,023 | $ Cards and random loot from yellow boxes and kickable mailboxes |
 
 </details>
