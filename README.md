@@ -21,11 +21,11 @@
 2. Click `Yes, Install` on the bottom-left prompt to add `gtavimap_sync.luau` and `gtavimap_route.asi` to VODKA or LarpCity automatically. Nothing to drag or drop. Click `No` if you only want offline save sync.
 3. Launch GTA VI through VODKA or LarpCity. `GTAVIMap.exe` attaches on its own and starts following your character.
 
-![GTAVIMap Native live tracking preview](assets/preview.png?v=2)
+![GTAVIMap Native live tracking and fastest route preview](assets/preview.png?v=3)
 
-![Waypoint pin matching between GTAVIMap (left) and the in-game map (right)](assets/waypoint-sync.jpg?v=1)
+![Waypoint pin and fastest route matching between GTAVIMap (left) and the in-game map (right)](assets/waypoint-sync.jpg?v=2)
 
-![Night map with search results, selected pin highlight, and category presets](assets/search-night.jpg?v=1)
+![Night map with search results, hover screenshot card, and live fastest route](assets/search-night.jpg?v=2)
 
 ## Waypoints and Fastest GPS
 
