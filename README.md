@@ -222,6 +222,10 @@ v0.4.7 was reported as `Trojan:Win32/Bearfoos.B!ml` on one machine. It scans cle
 
 Marker icons come from LootGoblinTracker. A scheduled workflow regenerates `assets/icons.webp` when its `dashboard/icons.js` changes and opens a pull request. To refresh it by hand, run `npm ci --prefix scripts` and `node scripts/render-icons.mjs`.
 
+## License
+
+MIT. See [LICENSE](LICENSE) for the full text and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party notices.
+
 ## Credits
 
 - Marker and location data, descriptions and hover screenshots: [Open GTA 6 Map](https://github.com/fbritoferreira/gta6), adapted and snapped to native coordinates, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
