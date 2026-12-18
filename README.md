@@ -1,4 +1,4 @@
-<p align="center"><a href="assets/app.png"><img src="assets/app.png" alt="GTAVIMap icon" width="128" height="128"></a></p>
+<p align="center"><a href="assets/app.svg"><img src="assets/app.svg" alt="GTAVIMap icon" width="128" height="128"></a></p>
 
 <h1 align="center">GTAVIMap Native</h1>
 
