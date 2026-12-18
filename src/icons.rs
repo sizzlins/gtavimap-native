@@ -2,10 +2,19 @@
 //! pre-rasterized from its inline SVGs into `assets/icons.webp`: row = icon, columns = 16/20/24 px
 //! in 24 px cells.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 const CELL: usize = 24;
 pub const SIZES: [usize; 3] = [16, 20, 24];
+
+/// Hidden `new_icons` setting from progress.json: false keeps the older atlas,
+/// true draws the current LootGoblinTracker atlas. Set once at startup.
+static NEW_ICONS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_new_icons(on: bool) {
+    NEW_ICONS.store(on, Ordering::Relaxed);
+}
 
 /// Atlas row for an Open GTA 6 Map category key (row order matches `assets/icons.webp`).
 pub fn icon_row(cat_key: &str) -> usize {
@@ -85,17 +94,27 @@ struct Atlas {
     rgba: Vec<u8>,
 }
 
+fn decode_atlas(bytes: &'static [u8]) -> Atlas {
+    let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).expect("icons atlas header");
+    let (w, h) = dec.dimensions();
+    let mut rgba = vec![0u8; dec.output_buffer_size().expect("icons atlas size")];
+    dec.read_image(&mut rgba).expect("icons atlas decode");
+    assert!(dec.has_alpha(), "icons atlas must be RGBA");
+    Atlas { width: w as usize, height: h as usize, rgba }
+}
+
+fn atlas_for(new_icons: bool) -> &'static Atlas {
+    static OLD_ATLAS: OnceLock<Atlas> = OnceLock::new();
+    static NEW_ATLAS: OnceLock<Atlas> = OnceLock::new();
+    if new_icons {
+        NEW_ATLAS.get_or_init(|| decode_atlas(include_bytes!("../assets/icons.webp")))
+    } else {
+        OLD_ATLAS.get_or_init(|| decode_atlas(include_bytes!("../assets/icons-old.webp")))
+    }
+}
+
 fn atlas() -> &'static Atlas {
-    static ATLAS: OnceLock<Atlas> = OnceLock::new();
-    ATLAS.get_or_init(|| {
-        let bytes: &[u8] = include_bytes!("../assets/icons.webp");
-        let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).expect("icons.webp header");
-        let (w, h) = dec.dimensions();
-        let mut rgba = vec![0u8; dec.output_buffer_size().expect("icons.webp size")];
-        dec.read_image(&mut rgba).expect("icons.webp decode");
-        assert!(dec.has_alpha(), "icons.webp must be RGBA");
-        Atlas { width: w as usize, height: h as usize, rgba }
-    })
+    atlas_for(NEW_ICONS.load(Ordering::Relaxed))
 }
 
 /// Alpha-blend icon `row` at size index `size` (into `SIZES`) centered on (cx, cy) of a 0x00RRGGBB buffer.
@@ -151,6 +170,15 @@ mod tests {
         blit(&mut px, 32, 32, 0, 9, 16, 16);
         blit(&mut px[..10], 32, 32, 0, 2, 16, 16);
         blit(&mut px, 32, 32, 0, 2, i32::MIN, i32::MIN);
+    }
+
+    #[test]
+    fn hidden_new_icons_switch_selects_the_other_atlas() {
+        let old = atlas_for(false);
+        let new = atlas_for(true);
+        assert_eq!((old.width, old.height), (new.width, new.height));
+        assert_eq!(old.height, 62 * CELL);
+        assert_ne!(old.rgba, new.rgba, "old and new atlases must differ");
     }
 
     #[test]

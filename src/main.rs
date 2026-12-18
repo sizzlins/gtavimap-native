@@ -730,6 +730,8 @@ struct AppState {
     auto_open: bool,
     /// Rotate the map so the live look direction points up while following.
     compass_rotate: bool,
+    /// Hidden progress.json `new_icons` switch (false = older icon atlas).
+    new_icons: bool,
     compass_tween: Option<CompassTween>,
     compass_last_tick: Option<Instant>,
     aimed_marker: Option<usize>,
@@ -1244,6 +1246,7 @@ impl AppState {
             auto_open: self.auto_open,
             aim_with_player: !self.aim_camera,
             compass_rotate: self.compass_rotate,
+            new_icons: self.new_icons,
             text_scale: self.text_scale,
             waypoint: self.waypoint,
             categories_migrated: self.categories_migrated,
@@ -3827,6 +3830,7 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("."));
     let progress_path = exe_dir.join("progress.json");
     let (progress, load_warning) = UserProgress::load(&progress_path);
+    icons::set_new_icons(progress.new_icons);
 
     let client = Arc::new(HttpClient::new().expect("WinHTTP init failed"));
     if let Ok(exe_path) = std::env::current_exe() {
@@ -4049,6 +4053,7 @@ fn main() {
         custom_pins: progress.custom_pins.clone(),
         auto_open: progress.auto_open,
         compass_rotate: progress.compass_rotate,
+        new_icons: progress.new_icons,
         compass_tween: None,
         compass_last_tick: None,
         aimed_marker: None,
@@ -4731,6 +4736,7 @@ mod state_tests {
             custom_pins: Vec::new(),
             auto_open: false,
             compass_rotate: false,
+            new_icons: false,
             compass_tween: None,
             compass_last_tick: None,
             aimed_marker: None,
@@ -5557,6 +5563,7 @@ mod state_tests {
         st.auto_open = true;
         st.aim_camera = false;
         st.compass_rotate = true;
+        st.new_icons = true;
         st.text_scale = 1.5;
         st.waypoint = Some((10.0, 20.0));
         st.category_presets = vec![CategoryPreset {
@@ -5570,7 +5577,7 @@ mod state_tests {
         assert_eq!(p.collected, st.collected);
         assert_eq!(p.enabled_categories, Some(st.enabled_cats.clone()));
         assert!(p.hide_collected && p.night_mode && p.seen_follow_tip && p.auto_open);
-        assert!(p.aim_with_player && p.compass_rotate && p.categories_migrated);
+        assert!(p.aim_with_player && p.compass_rotate && p.new_icons && p.categories_migrated);
         assert_eq!((p.center_u, p.center_v, p.zoom), (Some(0.4), Some(0.6), Some(12.5)));
         assert_eq!(p.custom_pins, st.custom_pins);
         assert_eq!(p.text_scale, 1.5);

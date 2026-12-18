@@ -208,6 +208,10 @@ pub struct UserProgress {
     /// Compass mode: while following, rotate the map so the look direction points up.
     #[serde(default)]
     pub compass_rotate: bool,
+    /// Hidden marker icon set: false keeps the older atlas, true uses the current
+    /// LootGoblinTracker one. Edit in progress.json; no UI control.
+    #[serde(default)]
+    pub new_icons: bool,
     /// UI text scale from the font size slider; missing in older files.
     #[serde(default = "default_text_scale")]
     pub text_scale: f32,
@@ -242,6 +246,7 @@ impl Default for UserProgress {
             auto_open: false,
             aim_with_player: false,
             compass_rotate: false,
+            new_icons: false,
             text_scale: 1.0,
             waypoint: None,
             categories_migrated: false,
