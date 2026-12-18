@@ -244,12 +244,19 @@ pub struct UserProgress {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub category_presets: Vec<CategoryPreset>,
     /// Route the in-game GPS via the fastest path (app map always shows the fastest path).
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub fastest_game_gps: bool,
+    /// One-time migration flag so v0.6.0-0.6.2 users who defaulted off get turned on once.
+    #[serde(default)]
+    pub fastest_gps_default_migrated: bool,
 }
 
 fn default_text_scale() -> f32 {
     1.0
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for UserProgress {
@@ -278,7 +285,8 @@ impl Default for UserProgress {
             waypoint: None,
             categories_migrated: false,
             category_presets: Vec::new(),
-            fastest_game_gps: false,
+            fastest_game_gps: true,
+            fastest_gps_default_migrated: false,
         }
     }
 }
@@ -1932,6 +1940,7 @@ mod tests {
         let p: UserProgress = serde_json::from_str(old).expect("legacy progress parses");
         assert!(p.custom_pins.is_empty());
         assert!(p.collected.contains("a"));
+        assert!(p.fastest_game_gps);
 
         let mut p2 = UserProgress::default();
         p2.custom_pins.push(CustomPin { u: 0.25, v: 0.75, label: "Pin 1".into() });
@@ -2419,6 +2428,7 @@ mod tests {
         assert_eq!((d.center_u, d.center_v, d.zoom), (None, None, None));
         assert_eq!((d.text_scale, d.waypoint), (1.0, None));
         assert!(!d.categories_migrated);
+        assert!(d.fastest_game_gps);
         assert!(d.custom_pins.is_empty() && d.category_presets.is_empty());
 
         let dir = std::env::temp_dir().join(format!("gtavimap_progress_all_{}", std::process::id()));

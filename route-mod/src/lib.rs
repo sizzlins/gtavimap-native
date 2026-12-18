@@ -8,8 +8,8 @@
 //!   side of the road near the pin, planned by travel time) and exports its
 //!   polyline to `%TEMP%\gtavimap_route_path.txt` for GTAVIMap Native.
 //! - Reads `%TEMP%\gtavimap_route_cfg.txt` ("1" or "0"):
-//!   - "1": also applies the fastest route to the in-game GPS (slot 0).
-//!   - "0" (default): leaves slot 0 untouched so the game keeps its own routing,
+//!   - "1" (default): also applies the fastest route to the in-game GPS (slot 0).
+//!   - "0": leaves slot 0 untouched so the game keeps its own routing,
 //!     while computing the app's fastest route invisibly in slot 3 (`kShow = 0`,
 //!     leaving slot 2 free for RydeMe).
 
@@ -185,7 +185,7 @@ static TICK_SEEN: [AtomicBool; 4] = [
 ];
 static TICKING: AtomicBool = AtomicBool::new(false);
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
-static GAME_FASTEST: AtomicBool = AtomicBool::new(false);
+static GAME_FASTEST: AtomicBool = AtomicBool::new(true);
 static TRIAL_SLOT_PREEMPTED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
@@ -256,7 +256,7 @@ fn parse_cfg_bool(text: &str) -> bool {
 fn read_game_fastest_cfg() -> bool {
     fs::read_to_string(temp_file("gtavimap_route_cfg.txt"))
         .map(|s| parse_cfg_bool(&s))
-        .unwrap_or(false)
+        .unwrap_or(true)
 }
 
 fn atomic_write_text(dest: &std::path::Path, content: &str) {
@@ -869,7 +869,7 @@ impl TickState {
             wp_cmd_seeded: false,
             last_export_ms: 0,
             last_slot0_sig: (0, 0),
-            game_fastest: false,
+            game_fastest: true,
             cfg_initialized: false,
             trial_owned: false,
         }

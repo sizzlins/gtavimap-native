@@ -274,6 +274,10 @@ fn apply_one_time_onboarding_reset(progress: &mut UserProgress) {
         progress.seen_star_reminder = false;
         progress.declined_mod_install = false;
     }
+    if !progress.fastest_gps_default_migrated {
+        progress.fastest_gps_default_migrated = true;
+        progress.fastest_game_gps = true;
+    }
 }
 
 fn startup_tip_step(
@@ -837,6 +841,7 @@ struct AppState {
     compass_rotate: bool,
     /// Switch the live in-game GPS to the fastest route (the app map always shows the fastest route).
     fastest_game_gps: bool,
+    fastest_gps_default_migrated: bool,
     /// Hidden progress.json `new_icons` switch (false = older icon atlas).
     new_icons: bool,
     compass_tween: Option<CompassTween>,
@@ -1397,6 +1402,7 @@ impl AppState {
             categories_migrated: self.categories_migrated,
             category_presets: self.category_presets.clone(),
             fastest_game_gps: self.fastest_game_gps,
+            fastest_gps_default_migrated: self.fastest_gps_default_migrated,
         };
         if let Err(e) = p.save(&self.progress_path) {
             self.loading_msg = format!("Progress save failed: {e}");
@@ -4652,6 +4658,7 @@ fn main() {
         auto_open: progress.auto_open,
         compass_rotate: progress.compass_rotate,
         fastest_game_gps: progress.fastest_game_gps,
+        fastest_gps_default_migrated: progress.fastest_gps_default_migrated,
         new_icons: progress.new_icons,
         compass_tween: None,
         compass_last_tick: None,
@@ -5368,6 +5375,7 @@ mod state_tests {
             auto_open: false,
             compass_rotate: false,
             fastest_game_gps: false,
+            fastest_gps_default_migrated: true,
             new_icons: false,
             compass_tween: None,
             compass_last_tick: None,
@@ -6290,6 +6298,18 @@ mod state_tests {
         assert_eq!(legacy.open_count, 0);
         assert!(!legacy.seen_follow_tip && !legacy.seen_tips_v2 && !legacy.seen_star_reminder);
         assert!(legacy.collected.contains("card-1"));
+        assert!(legacy.fastest_game_gps && legacy.fastest_gps_default_migrated);
+        // Existing v0.6.0-0.6.2 users with fastest_game_gps=false flip on once, then can turn it off normally.
+        let mut prior_off: UserProgress = serde_json::from_str(
+            r#"{"collected":[],"onboarding_rev":1,"open_count":3,"seen_follow_tip":true,"seen_tips_v2":true,"fastest_game_gps":false}"#,
+        )
+        .unwrap();
+        apply_one_time_onboarding_reset(&mut prior_off);
+        assert!(prior_off.fastest_game_gps && prior_off.fastest_gps_default_migrated);
+        assert!(prior_off.seen_follow_tip && prior_off.seen_tips_v2);
+        prior_off.fastest_game_gps = false;
+        apply_one_time_onboarding_reset(&mut prior_off);
+        assert!(!prior_off.fastest_game_gps);
         legacy.open_count = 1;
         legacy.seen_follow_tip = true;
         legacy.seen_tips_v2 = true;

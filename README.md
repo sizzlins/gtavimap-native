@@ -32,7 +32,7 @@
 1. Double-click anywhere on the map to drop a waypoint in both GTAVIMap and the live game.
 2. Press `Delete` to clear it in both. Setting a destination inside the game updates the pin here too.
 3. While you are in a vehicle, GTAVIMap permanently draws the fastest road path to your pin (ignoring one-way streets, minimizing road distance, and picking the better side of the road near the pin).
-4. Click `Fastest GPS` in the top toolbar to switch the live in-game minimap and pause map to that same fastest route. Leave it off to keep vanilla routing in game while the app still shows the fastest route.
+4. `Fastest GPS` in the top toolbar is on by default so the live in-game minimap and pause map use that same fastest route. Turn it off anytime to keep vanilla routing in game while the app still shows the fastest route.
 5. Do not run `x3GPS.dll` alongside `gtavimap_route.asi`; both hook the same game route function.
 
 ## Tracking and Map
