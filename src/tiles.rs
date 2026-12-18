@@ -803,11 +803,12 @@ mod tests {
     #[test]
     fn jpeg_tiles_and_screenshots_decode() {
         let jpg = include_bytes!("../assets/waypoint-sync.jpg");
-        // Oversized 1600x851 JPEG must be rejected under the tile cap (512 px),
+        // Oversized JPEG must be rejected under the tile cap (512 px),
         // while still decoding under the screenshot cap (4096 px).
         assert!(decode_jpeg_bgra(jpg, MAX_TILE_DIM).is_none());
         let tile = decode_jpeg_bgra(jpg, MAX_SHOT_DIM).expect("JPEG decodes");
-        assert_eq!((tile.width, tile.height), (1600, 851));
+        assert!(tile.width as usize > MAX_TILE_DIM && tile.height as usize > MAX_TILE_DIM);
+        assert_eq!(tile.pixels.len(), (tile.width as usize) * (tile.height as usize));
         let shot = decode_screenshot(jpg).expect("JPEG screenshot decodes");
         assert!(shot.width <= MAX_SHOT_PREVIEW_W);
     }

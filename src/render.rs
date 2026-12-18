@@ -806,40 +806,64 @@ impl PixelCanvas {
         }
     }
 
-    /// Draw the destination pin for a waypoint sent to the game: teal head
-    /// with a white center and a stem pointing at the exact spot.
+    /// Draw the destination pin for a waypoint sent to the game: anti-aliased
+    /// GTA VI teardrop (mint-cyan fill, dark outline, dark center hole) whose
+    /// bottom tip lands on the exact coordinate.
     pub fn draw_waypoint(&mut self, cam: &Camera, gx: f64, gy: f64, pin_r: i32) {
         let w = self.width as f64;
         let h = self.height as f64;
         let (u, v) = game_to_uv(gx, gy);
         let (sx, sy) = cam.uv_to_viewport(u, v, w, h);
-        if sx < -32.0 || sy < -32.0 || sx > w + 32.0 || sy > h + 32.0 {
+        let r1 = pin_r.max(4) as f64;
+        let r2 = (r1 * 0.10).max(0.75);
+        let drop_h = r1 * 1.55;
+        let border = (r1 * 0.22).max(1.8);
+        let pad = r1 + drop_h + border + 4.0;
+        if sx < -pad || sy < -pad || sx > w + pad || sy > h + pad {
             return;
         }
-        let cx = sx.round() as i32;
-        let cy = sy.round() as i32;
-        let r = pin_r.max(4);
-        let stem_tip_y = cy + (r as f64 * 1.8).round() as i32;
-        self.fill_triangle(
-            (cx as f64 - r as f64 * 0.45, cy as f64 + r as f64 * 0.5),
-            (cx as f64 + r as f64 * 0.45, cy as f64 + r as f64 * 0.5),
-            (cx as f64, stem_tip_y as f64),
-            0x002E_E6C8,
-        );
-        let outer = r + 2;
-        let outer2 = outer * outer;
-        let r2 = r * r;
-        let inner = (r / 3).max(1);
-        let inner2 = inner * inner;
-        for dy in -outer..=outer {
-            for dx in -outer..=outer {
-                let d2 = dx * dx + dy * dy;
-                if d2 <= inner2 {
-                    self.set_px(cx + dx, cy + dy, 0x00FF_FFFF);
-                } else if d2 <= r2 {
-                    self.set_px(cx + dx, cy + dy, 0x002E_E6C8);
-                } else if d2 <= outer2 {
-                    self.set_px(cx + dx, cy + dy, 0x000B_101A);
+        let head_x = sx;
+        let head_y = sy - (drop_h + r2 + border);
+        let hole_r = (r1 * 0.36).max(2.0);
+        let b = (r1 - r2) / drop_h;
+        let a = (1.0 - b * b).max(0.0).sqrt();
+        let min_x = (head_x - r1 - border - 1.0).floor() as i32;
+        let max_x = (head_x + r1 + border + 1.0).ceil() as i32;
+        let min_y = (head_y - r1 - border - 1.0).floor() as i32;
+        let max_y = (sy + 1.0).ceil() as i32;
+
+        const FILL: (f64, f64, f64) = (0x24 as f64, 0xF0 as f64, 0xC8 as f64);
+        const INK: (f64, f64, f64) = (0x0B as f64, 0x14 as f64, 0x16 as f64);
+
+        for y in min_y..=max_y {
+            let dy = y as f64 + 0.5 - head_y;
+            for x in min_x..=max_x {
+                let dx = (x as f64 + 0.5 - head_x).abs();
+                // Exact uneven-capsule SDF: circular head (r1) tapered smoothly to tip (r2).
+                let k = -dx * b + dy * a;
+                let d = if k < 0.0 {
+                    dx.hypot(dy) - r1
+                } else if k > a * drop_h {
+                    dx.hypot(dy - drop_h) - r2
+                } else {
+                    dx * a + dy * b - r1
+                };
+                let outer_a = (border + 0.5 - d).clamp(0.0, 1.0);
+                if outer_a <= 0.0 {
+                    continue;
+                }
+                let fill_t = (0.5 - d).clamp(0.0, 1.0);
+                let hole_t = (hole_r + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                let t = fill_t * (1.0 - hole_t);
+                let r = (INK.0 + (FILL.0 - INK.0) * t).round() as u32;
+                let g = (INK.1 + (FILL.1 - INK.1) * t).round() as u32;
+                let bl = (INK.2 + (FILL.2 - INK.2) * t).round() as u32;
+                let col = (r << 16) | (g << 8) | bl;
+                let alpha = (outer_a * 255.0).round() as u32;
+                if alpha >= 255 {
+                    self.set_px(x, y, col);
+                } else if alpha > 0 {
+                    self.blend_px(x, y, col, alpha);
                 }
             }
         }
@@ -1365,11 +1389,15 @@ mod tests {
     fn draw_waypoint_renders_teal_pin_at_game_coords() {
         let mut c = PixelCanvas::new();
         c.resize(64, 64);
+        c.fill(DAY_BG);
         let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 12.0, rotation: 0.0 };
         let (gx, gy) = crate::coords::uv_to_game(0.5, 0.5);
         c.draw_waypoint(&cam, gx, gy, 9);
-        assert_eq!(c.pixels[32 * 64 + 32], 0x00FF_FFFF); // white center
-        assert_eq!(c.pixels[38 * 64 + 32], 0x002E_E6C8); // teal head below center
+        // Bottom tip lands on (32, 32), head center sits ~17 px above it (~y=15).
+        assert_eq!(c.pixels[15 * 64 + 32], 0x000B_1416); // dark center hole
+        assert_eq!(c.pixels[15 * 64 + 38], 0x0024_F0C8); // mint-cyan body right of hole
+        assert_eq!(c.pixels[30 * 64 + 32], 0x000B_1416); // dark outline at bottom tip
+        assert_eq!(c.pixels[34 * 64 + 32], DAY_BG); // nothing drawn below the tip
     }
 
     #[test]
