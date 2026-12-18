@@ -197,6 +197,24 @@ pub struct UserProgress {
     pub zoom: Option<f64>,
     #[serde(default)]
     pub seen_follow_tip: bool,
+    /// Dismissed the onboarding tips (double-click waypoint, Fastest GPS, GitHub star).
+    #[serde(default)]
+    pub seen_tips_v2: bool,
+    /// Number of times the user has launched the app (for the one-time 2nd-open star reminder).
+    #[serde(default)]
+    pub open_count: u32,
+    /// True once the user clicked the GitHub star button in the app.
+    #[serde(default)]
+    pub github_starred: bool,
+    /// True once the 2nd-open star reminder or follow-up thank-you has been shown.
+    #[serde(default)]
+    pub seen_star_reminder: bool,
+    /// True if the user clicked No on the one-click VISE script installer card.
+    #[serde(default)]
+    pub declined_mod_install: bool,
+    /// Onboarding reset revision; bump `ONBOARDING_REV` in a future release to re-run onboarding once.
+    #[serde(default)]
+    pub onboarding_rev: u32,
     /// User pins; missing in progress.json files from before v0.4.0.
     #[serde(default)]
     pub custom_pins: Vec<CustomPin>,
@@ -225,6 +243,9 @@ pub struct UserProgress {
     /// Named category-selection presets saved by the user; missing in older files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub category_presets: Vec<CategoryPreset>,
+    /// Route the in-game GPS via the fastest path (app map always shows the fastest path).
+    #[serde(default)]
+    pub fastest_game_gps: bool,
 }
 
 fn default_text_scale() -> f32 {
@@ -242,6 +263,12 @@ impl Default for UserProgress {
             center_v: None,
             zoom: None,
             seen_follow_tip: false,
+            seen_tips_v2: false,
+            open_count: 0,
+            github_starred: false,
+            seen_star_reminder: false,
+            declined_mod_install: false,
+            onboarding_rev: 0,
             custom_pins: Vec::new(),
             auto_open: false,
             aim_with_player: false,
@@ -251,6 +278,7 @@ impl Default for UserProgress {
             waypoint: None,
             categories_migrated: false,
             category_presets: Vec::new(),
+            fastest_game_gps: false,
         }
     }
 }

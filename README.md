@@ -2,7 +2,7 @@
 
 <h1 align="center">GTAVIMap Native</h1>
 
-<p align="center">A small native Windows companion map (a single under-2 MB <code>.exe</code>, written in Rust with Win32/GDI) for tracking GTA VI collectibles alongside LarpCity and VODKA. It renders on the CPU (0 MB dedicated GPU VRAM, usually 20 to 45 MB of RAM; a maximized 4K view holds more tile cache), so you can <code>Alt+Tab</code> to it on 8 GB GPUs without triggering VRAM spillover.</p>
+<p align="center">Native Windows companion map for GTA VI on LarpCity and VODKA. One 2.2 MB Rust <code>.exe</code> rendered on the CPU: 0 MB GPU VRAM, about 21 to 35 MB RAM, safe to <code>Alt+Tab</code> on 8 GB GPUs.</p>
 
 <p align="center">
   <a href="https://github.com/sizzlins/gtavimap-native/releases/latest"><img src="https://img.shields.io/github/v/release/sizzlins/gtavimap-native?style=for-the-badge&logo=github&label=release&color=B7410E" alt="Latest release"></a>
@@ -13,13 +13,13 @@
   <a href="https://github.com/sizzlins/gtavimap-native/stargazers"><img src="https://img.shields.io/github/stars/sizzlins/gtavimap-native?style=flat-square&logo=github&color=E3B341" alt="Stars"></a>
 </p>
 
-<p align="center">Download the <a href="https://github.com/sizzlins/gtavimap-native/releases/latest">latest release</a> and run <code>GTAVIMap.exe</code>. Community: <a href="https://fluxer.com/channels/1578808364215840768/1580864011774197761">Fluxer</a>.</p>
+<p align="center"><a href="https://github.com/sizzlins/gtavimap-native/releases/latest">Download the latest release</a> · <a href="https://fluxer.com/channels/1578808364215840768/1580864011774197761">Fluxer community</a></p>
 
-## Start in 30 seconds
+## Start in 20 seconds
 
-1. Copy `mod\gtavimap_sync.luau` and `mod\gtavimap_waypoint.luau` into your runner's `scripts\` folder (VODKA: `vodka\scripts\`, LarpCity: `bin\scripts\`). Skip this step if you only want offline save sync.
-2. Launch the game through LarpCity or VODKA.
-3. Launch `GTAVIMap.exe`. It attaches on its own. `Alt+Tab` between game and map while you play.
+1. Download and run `GTAVIMap.exe`.
+2. Click `Yes, Install` on the bottom-left prompt to add `gtavimap_sync.luau` and `gtavimap_route.asi` to VODKA or LarpCity automatically. Nothing to drag or drop. Click `No` if you only want offline save sync.
+3. Launch GTA VI through VODKA or LarpCity. `GTAVIMap.exe` attaches on its own and starts following your character.
 
 ![GTAVIMap Native live tracking preview](assets/preview.png?v=2)
 
@@ -27,77 +27,51 @@
 
 ![Night map with search results, selected pin highlight, and category presets](assets/search-night.jpg?v=1)
 
-## What it does
+## Waypoints and Fastest GPS
 
-### Tracking
+1. Double-click anywhere on the map to drop a waypoint in both GTAVIMap and the live game.
+2. Press `Delete` to clear it in both. Setting a destination inside the game updates the pin here too.
+3. While you are in a vehicle, GTAVIMap permanently draws the fastest road path to your pin (ignoring one-way streets, minimizing road distance, and picking the better side of the road near the pin).
+4. Click `Fastest GPS` in the top toolbar to switch the live in-game minimap and pause map to that same fastest route. Leave it off to keep vanilla routing in game while the app still shows the fastest route.
+5. Do not run `x3GPS.dll` alongside `gtavimap_route.asi`; both hook the same game route function.
 
-- Click a pin to mark it found. Saves to `progress.json` next to the exe.
-- Permanent places (safehouses, shops, ATMs, hospitals, ...) stay visible with Hide Found on.
-- Syncs your latest `ASAV` save offline: collectibles, hideout luxury watches, completion %, discovered locations, cleared gang operations, and discovered vehicles.
-- With the VISE sync mod, robberies, stunts, gang operations, and owned unique weapons update live from game stats instead of at the next save.
-- Live player position, heading, and the rendered camera orientation come from read-only game memory. While Following, frames are presented on the display's refresh clock with interpolation between game-frame updates, so Follow and Compass move smoothly; camera yaw falls back to the VISE sync mod when the camera matrix is unavailable. `Follow (G)` turns on by itself once per session.
+## Tracking and Map
 
-### Map
-
-- Day and Night tiles from the [Open GTA 6 Map](https://github.com/fbritoferreira/gta6) dataset (`categories.json` + `locations.json`, cached in `cache/`), rendered on the CPU. Tiles go up to zoom 17; the camera zooms to 20 and smoothly upscales the zoom-17 tiles above 17.
-- Collectible pins snap 1-to-1 to exact RPF native coordinates where available. Duplicate same-card pins within 30 m merge, and RNG yellow-box card pins move into Yellow loot boxes.
-- Hover a pin for its wrapped description, screenshot (`.webp` or `.jpg`, decoded on the CPU), and distance. `$` marks cash/drug pins, and `!` marks chapter/tool locks.
-- `T` toggles a 250-point breadcrumb trail (`Shift+T` clears it), `N` jumps to the nearest uncollected pin, and `Shift` + right-click drops a custom pin with a route-distance line (`X` clears custom pins).
-- While Following, `A` (auto-open) shows the nearest marker near where you aim in a bottom-right card and rings it on the map. The `Camera ▾` menu chooses whether auto-open and Compass use the camera (game memory first, VISE mod fallback) or your character, and also holds the Compass toggle.
-- `Compass (C)` rotates the map so your look direction points up while following. Toggle it from the `Camera ▾` menu or with `C`; it is off (north-up) by default, freezes when you stop following or drag the map, and turns back to north-up when toggled off. Compass rotation follows the rendered camera matrix directly from game memory every display refresh; if only the mod's 10 Hz yaw is available it eases toward each new heading at constant speed (0.14 s tween) instead of snapping.
-
-### Waypoint
-
-1. Double-click the map.
-2. The game gets a waypoint at that spot. This needs `gtavimap_waypoint.luau` in the runner's `scripts\` folder, from step 1 above.
-3. `Delete` clears it in both. Setting a destination in game moves the pin here too.
-
-### Text size
-
-- Sidebar slider, 75% to 250%, saved in `progress.json`. Scales all interface text, list rows, and the status bar. Handy at TV distance where Windows display scaling renders inconsistently between apps.
-
-### Mods, in short
-
-- `gtavimap_sync.luau` reads game stats, inventory, the camera angle, and the active waypoint. It writes done ids, camera yaw (fallback when direct memory is unavailable), and waypoint state to `scripts\.data\gtavimap_sync.json`.
-- `gtavimap_waypoint.luau` is the one write exception: double-clicking rewrites it with the clicked coordinates, VISE hot-reloads it, and it places the in-game waypoint.
-- Unique weapon ids and pins come from [LootGoblinTracker](https://github.com/Matotoru/LootGoblinTracker) `unique_weapons.json`, fetched at runtime.
-- Weapon, vehicle, gang, and `Other` pins split by subtype. Category toggles from older versions carry over.
+- Click a pin to mark it found. Progress saves to `progress.json` next to `GTAVIMap.exe`. Permanent places (safehouses, shops, ATMs, hospitals) stay visible with Hide Found on.
+- Offline `ASAV` save sync plus live read-only RAM tracking cover collectibles, watches, completion %, discovered locations, gang operations, and vehicles. With `gtavimap_sync.luau`, robberies, stunts, gang ops, and owned unique weapons update live.
+- Live `Follow (G)` and `Compass (C)` run on your display refresh clock using direct camera memory (falling back to the sync mod yaw). `A` auto-opens the marker ahead of where you aim.
+- Day and Night tiles render on the CPU up to zoom 20 (upscaling zoom-17 tiles smoothly past 17). Hover any pin for its description, screenshot, cash (`$`), or lock (`!`) note.
+- Sidebar text slider scales the UI from 75% to 250% for TV distance.
 
 ## Hotkeys
 
 | Key | Action |
 | --- | --- |
-| `F` | Search |
-| `Enter` | Jump to first search result |
-| Right-click sidebar category | Solo that category |
-| Right-click stacked map pins | Pick a pin from the stack |
-| `H` | Hide/show found |
-| `D` | Day/Night |
-| `G` | Follow player |
-| `T` | Trail on/off |
-| `Shift+T` | Clear trail |
-| `N` | Nearest uncollected |
-| `A` | Auto-open |
-| `C` | Compass rotation on/off |
+| Double-click map | Set live waypoint |
 | `Delete` | Clear waypoint |
-| `Shift` + right-click | Drop custom pin |
-| `X` | Clear custom pins |
-| `R` | Reset camera |
-| `Tab` | Collapse sidebar |
+| `F` / `Enter` | Search / jump to first result |
+| Right-click category / stacked pins | Solo category / pick from stack |
+| `H` / `D` | Hide found / Day-Night map |
+| `G` / `C` / `A` | Follow / Compass / Auto-open |
+| `T` / `Shift+T` | Trail on-off / clear trail |
+| `N` / `R` / `Tab` | Nearest uncollected / reset view / collapse sidebar |
+| `Shift` + right-click / `X` | Drop custom pin / clear custom pins |
+
+## How the embedded mods work
+
+- `gtavimap_route.asi` runs inside GTA VI build `1.0.2.1` (VODKA `plugins\` or LarpCity `bin\plugins\`, or renamed to `.dll` in `%LOCALAPPDATA%\larp\mods\`). It places and clears waypoints directly, exports the fastest road path to GTAVIMap, and switches in-game slot 0 when `Fastest GPS` is on.
+- `gtavimap_sync.luau` runs in VISE `scripts\` to report live robbery/stunt/gang stats, owned unique weapons, fallback camera yaw, and in-game waypoint position to `scripts\.data\gtavimap_sync.json`.
+- Older drag-and-drop installs of `gtavimap_waypoint.luau` stay idle once `gtavimap_route.asi` is present, so nothing double-fires. Existing files are never overwritten.
 
 ## Updates
 
-1. On startup GTAVIMap checks GitHub for a newer release in the background.
-2. A newer exe downloads and verifies (size and SHA-256) in the background.
-3. It swaps in on your next exit. No restart while you play.
-
-Opt out: set `GTAVIMAP_NO_UPDATE=1`.
+1. On launch, GTAVIMap checks GitHub for a newer release in the background.
+2. Any update downloads and checks size plus SHA-256 before staging.
+3. The new exe swaps in on your next exit. Set `GTAVIMAP_NO_UPDATE=1` to opt out.
 
 ## What it tracks
 
-Pin counts below come from the 2026-12-15 Open GTA 6 Map snapshot as the app builds it: 64 categories and 9,299 pins. Cached datasets older than a day re-fetch on the next launch, and the Refresh button forces every dataset (Open GTA 6 Map, native coordinates, card and weapon data, hash database) to update right away, so counts can change after a refresh; the status bar shows the loaded totals and native-snap counts. In the sidebar, `found/total` next to a category is your own progress. A green `$` means the category pays cash, and `!` means a chapter or tool lock applies.
-
-Cards, cocaine flamingos, doubloons, book swaps, Ahol Street Art, WAiNK scans, underwater discoveries, 1010 murals, magazines/books/comics, luxury watches, meteorites, Kenton treasures, Wyman cars and discovered standout vehicles auto-sync from your ASAV save and live game RAM. Gang operations, robberies, stunt jumps, knife flights and under-the-bridge flights sync from save stats (and live with the optional VISE mod, which also tracks owned unique weapons). Categories without per-pin save hash tables (basketball hoops, SCOOP containers, hidden packages, messages in a bottle, unique playlists, most clothing pickups, repeatable yellow loot boxes, vehicle requests/spawns) use live RAM proximity while playing where supported, or manual clicking to mark found. Found state saves to `progress.json`.
+Pin counts below come from the 2026-12-15 Open GTA 6 Map snapshot: 64 categories and 9,299 pins. Cached datasets older than a day refresh on the next launch, and `Refresh` forces every dataset to update right away. Collectible pins snap 1-to-1 to native RPF coordinates where available.
 
 <details>
 <summary>Collectibles (4,480 pins)</summary>
@@ -205,38 +179,42 @@ These pins stay visible with Hide Found on.
 
 </details>
 
-Discovered locations, cleared gang operations and discovered vehicle models have no pins of their own, so the sidebar progress header shows them as counts next to your save completion percentage.
+Discovered locations, cleared gang operations, and discovered vehicle models appear as counts in the sidebar progress header.
 
 ## If Windows Defender flags the exe
 
-1. Open Protection history and note the exact detection name.
-2. Share that name in issue #14.
+1. Open Protection history and copy the exact detection name.
+2. Post that name in issue #14, or build from source below.
 
-v0.4.7 was reported as `Trojan:Win32/Bearfoos.B!ml` on one machine. It scans clean locally and Microsoft reports Undetected on VirusTotal. The remaining flags are ML heuristics on an unsigned binary, and a false positive submission is pending. You can also build the same exe from source below.
+Release binaries are unsigned and read game memory, which can trigger ML heuristics on some machines. Both `GTAVIMap.exe` and `gtavimap_route.asi` scan clean locally with `MpCmdRun`.
 
-## Build
+## Build from source
 
-1. Install Rust with rustup. Put MSVC `rc.exe`, `windres`, or `llvm-rc` on PATH (or set `RC` to one).
-2. Run `cargo build --release`.
-3. Output: `target/release/GTAVIMap.exe`. The build embeds the icon, application manifest, and version info from `app.rc` and `app.manifest`. Check in Explorer Properties > Details that the FileVersion matches `Cargo.toml`, since a wrong resource compiler can produce a malformed version block.
+1. Install Rust with rustup and put MSVC `rc.exe`, `windres`, or `llvm-rc` on `PATH` (or set `RC`).
+2. Build the route plugin: `cargo build --release -p gtavimap_route`
+3. Build `GTAVIMap.exe` with the plugin embedded:
+   ```powershell
+   $env:GTAVIMAP_ROUTE_ASI = (Resolve-Path target\release\gtavimap_route.dll).Path
+   cargo build --release -p gtavimap
+   ```
+4. Output: `target\release\GTAVIMap.exe` and `target\release\gtavimap_route.dll` (rename to `.asi` for manual install).
 
-Marker icons come from LootGoblinTracker. A scheduled workflow regenerates `assets/icons.webp` when its `dashboard/icons.js` changes and opens a pull request. To refresh it by hand, run `npm ci --prefix scripts` and `node scripts/render-icons.mjs`.
+To regenerate marker icons from LootGoblinTracker by hand, run `npm ci --prefix scripts` and `node scripts/render-icons.mjs`.
 
 ## License
 
-MIT. See [LICENSE](LICENSE) for the full text and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party notices.
+MIT. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Credits
 
-- Marker and location data, descriptions and hover screenshots: [Open GTA 6 Map](https://github.com/fbritoferreira/gta6), adapted and snapped to native coordinates, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
-- `ASAV` save decryption and LZ4 block decoding adapted from [Noamb15/gta6-save-to-anything](https://github.com/Noamb15/gta6-save-to-anything) (MIT, formerly `gta6-ps5-to-victory`). Crypto parameters are fetched at runtime from [alfizari/GTA-6-Save-decrypt](https://github.com/alfizari/GTA-6-Save-decrypt) and verified by SHA-256; none are stored in this repo.
-- Save keys and stat ids named by [NotHGM/gta6-hash-database](https://github.com/NotHGM/gta6-hash-database) (MIT); `robbery_locations.tsv` and `gang_operations.tsv` are fetched at runtime.
-- Build `1.0.2.1` `COLLECTABLE` native RVA reference via [letilav0/VISE](https://github.com/letilav0/VISE) (MIT) (`profiles/natives.1.0.2.1.json`).
-- Card positions (`card_map.json`), unique weapons (`unique_weapons.json`) and collection/standout details (`collection_details.json`, `standout_details.json`, `standout_keys.json`) from [Matotoru/LootGoblinTracker](https://github.com/Matotoru/LootGoblinTracker), fetched at runtime.
-- Native collectible coordinates, save-bridge keys and stunt positions by stat id: [GTAVIMap](https://jeanropke.github.io/GTAVIMap/) native data, fetched at runtime.
-- Marker icons (`assets/icons.webp`): rasterized from the SVG icons in [Matotoru/LootGoblinTracker](https://github.com/Matotoru/LootGoblinTracker) (`dashboard/icons.js`).
-- Map tiles: fetched at runtime from `map-tiles.b-cdn.net` (Day/Night zoom 8 to 17). Map imagery belongs to Rockstar Games.
-- MIT license notices for the adapted code and referenced data are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The Rust client code here is original except where noted above.
+- Marker data, descriptions, and screenshots: [Open GTA 6 Map](https://github.com/fbritoferreira/gta6), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- `ASAV` save decryption and LZ4 decoding adapted from [Noamb15/gta6-save-to-anything](https://github.com/Noamb15/gta6-save-to-anything) (MIT). Crypto parameters are fetched at runtime from [alfizari/GTA-6-Save-decrypt](https://github.com/alfizari/GTA-6-Save-decrypt) and SHA-256 verified.
+- Save keys and stat ids: [NotHGM/gta6-hash-database](https://github.com/NotHGM/gta6-hash-database) (MIT).
+- Build `1.0.2.1` native RVA reference: [letilav0/VISE](https://github.com/letilav0/VISE) (MIT).
+- Fastest road routing RVAs, request flags, and better-side search in `route-mod/` adapted from [Alexr03/x3GPS](https://github.com/Alexr03/x3GPS) (MIT).
+- Card positions, unique weapons, collection/standout details, and marker icons (`assets/icons.webp`): [Matotoru/LootGoblinTracker](https://github.com/Matotoru/LootGoblinTracker).
+- Native collectible coordinates, save-bridge keys, and stunt positions: [GTAVIMap](https://jeanropke.github.io/GTAVIMap/) native data.
+- Map tiles: `map-tiles.b-cdn.net`. Map imagery belongs to Rockstar Games.
 
 ## PortWatch
 

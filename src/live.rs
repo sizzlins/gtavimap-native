@@ -72,6 +72,13 @@ pub struct SaveInfo {
     pub modified: SystemTime,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveRoute {
+    pub waypoint: (f64, f64),
+    pub length_m: f64,
+    pub points_uv: Vec<(f64, f64)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LivePickup {
     pub hash: u32,
@@ -108,6 +115,13 @@ pub struct LiveTracker {
     /// Ids the `gtavimap_sync.luau` VISE mod reports as done (robberies, stunts, gang ops, owned unique weapons).
     pub mod_done: HashSet<u32>,
     pub mod_done_dirty: bool,
+    route_file: PathBuf,
+    route_file_mtime: Option<SystemTime>,
+    last_route_scan: Option<Instant>,
+    route_cfg_file: PathBuf,
+    waypoint_cmd_file: PathBuf,
+    /// Active fastest road route exported by `gtavimap_route.asi` for the live game session.
+    pub route: Option<LiveRoute>,
     vtable_kind: HashMap<u64, u8>,
     collectibles_seeded: bool,
     pub player: Option<LivePlayer>,
@@ -177,6 +191,12 @@ impl LiveTracker {
             mod_waypoint: None,
             mod_done: HashSet::new(),
             mod_done_dirty: false,
+            route_file: std::env::temp_dir().join("gtavimap_route_path.txt"),
+            route_file_mtime: None,
+            last_route_scan: None,
+            route_cfg_file: std::env::temp_dir().join("gtavimap_route_cfg.txt"),
+            waypoint_cmd_file: std::env::temp_dir().join("gtavimap_waypoint_cmd.txt"),
+            route: None,
             access_denied: false,
         }
     }
@@ -205,6 +225,9 @@ impl LiveTracker {
         self.mod_waypoint = None;
         self.mod_done.clear();
         self.mod_file_mtime = None;
+        self.route = None;
+        self.route_file_mtime = None;
+        self.last_route_scan = None;
     }
 
     /// Poll live player position (every call) and latest save header (every 3s).
@@ -317,33 +340,30 @@ impl LiveTracker {
             }
         }
 
-        // 3. Mod storage: checked every poll since it carries the live camera yaw.
+        // 3. Mod storage: stat first so unchanged polls skip opening a kernel file handle.
         if let Some(path) = self.mod_file.as_ref() {
-            if let Ok(mut file) = fs::File::open(path) {
-                if let Ok(mtime) = file.metadata().and_then(|m| m.modified()) {
-                    if Some(mtime) != self.mod_file_mtime {
-                        let mut bytes = Vec::new();
-                        if std::io::Read::read_to_end(&mut file, &mut bytes).is_ok() {
-                            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                                self.mod_file_mtime = Some(mtime);
-                                if let Some(done) = parse_mod_storage_value(&v) {
-                                    if done != self.mod_done {
-                                        self.mod_done = done;
-                                        self.mod_done_dirty = true;
-                                    }
+            if let Ok(mtime) = fs::metadata(path).and_then(|m| m.modified()) {
+                if Some(mtime) != self.mod_file_mtime {
+                    if let Ok(bytes) = fs::read(path) {
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                            self.mod_file_mtime = Some(mtime);
+                            if let Some(done) = parse_mod_storage_value(&v) {
+                                if done != self.mod_done {
+                                    self.mod_done = done;
+                                    self.mod_done_dirty = true;
                                 }
-                                let fresh = self.session_started_at.is_some_and(|a| mtime >= a);
-                                let cam_fwd = parse_mod_cam_yaw_value(&v).filter(|_| fresh).map(yaw_to_fwd);
-                                if !self.cam_fwd_direct && cam_fwd != self.cam_fwd {
-                                    self.cam_fwd = cam_fwd;
-                                    changed = true;
-                                }
-                                if fresh {
-                                    if let Some(wp) = parse_mod_waypoint_value(&v) {
-                                        if self.mod_waypoint != Some(wp) {
-                                            self.mod_waypoint = Some(wp);
-                                            changed = true;
-                                        }
+                            }
+                            let fresh = self.session_started_at.is_some_and(|a| mtime >= a);
+                            let cam_fwd = parse_mod_cam_yaw_value(&v).filter(|_| fresh).map(yaw_to_fwd);
+                            if !self.cam_fwd_direct && cam_fwd != self.cam_fwd {
+                                self.cam_fwd = cam_fwd;
+                                changed = true;
+                            }
+                            if fresh {
+                                if let Some(wp) = parse_mod_waypoint_value(&v) {
+                                    if self.mod_waypoint != Some(wp) {
+                                        self.mod_waypoint = Some(wp);
+                                        changed = true;
                                     }
                                 }
                             }
@@ -353,7 +373,155 @@ impl LiveTracker {
             }
         }
 
+        // 4. Fastest route polyline exported by gtavimap_route.asi (stat-checked at ~7 Hz).
+        if self.pid != 0
+            && self
+                .last_route_scan
+                .map_or(true, |t| now.duration_since(t) >= Duration::from_millis(150))
+        {
+            self.last_route_scan = Some(now);
+            if let Ok(mtime) = fs::metadata(&self.route_file).and_then(|m| m.modified()) {
+                if Some(mtime) != self.route_file_mtime {
+                    if let Ok(text) = fs::read_to_string(&self.route_file) {
+                        self.route_file_mtime = Some(mtime);
+                        if let Some(parsed) = parse_route_file(&text, self.pid) {
+                            if self.route != parsed {
+                                self.route = parsed;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         changed
+    }
+
+    /// Persist the in-game Fastest GPS toggle so `gtavimap_route.asi` picks it up live.
+    pub fn write_fastest_gps_setting(&self, enabled: bool) -> std::io::Result<()> {
+        let body = if enabled { "1\n" } else { "0\n" };
+        let tmp = self.route_cfg_file.with_extension("tmp");
+        fs::write(&tmp, body)?;
+        if fs::rename(&tmp, &self.route_cfg_file).is_err() {
+            let _ = fs::remove_file(&tmp);
+            fs::write(&self.route_cfg_file, body)?;
+        }
+        Ok(())
+    }
+
+    /// Send a direct waypoint set or clear command to `gtavimap_route.asi`.
+    pub fn write_waypoint_cmd(&self, gx: f64, gy: f64, clear: bool) -> std::io::Result<()> {
+        if !clear && (!gx.is_finite() || !gy.is_finite()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "non-finite waypoint coordinates",
+            ));
+        }
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(1);
+        let prev = SEQ.fetch_max(now_ms, std::sync::atomic::Ordering::Relaxed);
+        let seq = if now_ms <= prev {
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+        } else {
+            now_ms
+        };
+        let body = if clear {
+            format!("{seq} clear\n")
+        } else {
+            format!("{seq} set {gx:.1} {gy:.1}\n")
+        };
+        let tmp = self.waypoint_cmd_file.with_extension("tmp");
+        fs::write(&tmp, &body)?;
+        if fs::rename(&tmp, &self.waypoint_cmd_file).is_err() {
+            let _ = fs::remove_file(&tmp);
+            fs::write(&self.waypoint_cmd_file, &body)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn test_set_route_cfg_path(&mut self, path: PathBuf) {
+        self.route_cfg_file = path;
+    }
+
+    #[cfg(test)]
+    pub fn test_set_waypoint_cmd_path(&mut self, path: PathBuf) {
+        self.waypoint_cmd_file = path;
+    }
+
+    /// True if `gtavimap_route.asi` (or `.dll`) is present in the runner's plugins or mods folder.
+    pub fn route_plugin_installed(&self) -> bool {
+        if let Some(scripts) = self
+            .mod_file
+            .as_ref()
+            .and_then(|f| f.parent())
+            .and_then(|d| d.parent())
+        {
+            if let Some(runner) = scripts.parent() {
+                if runner.join("plugins").join("gtavimap_route.asi").is_file()
+                    || runner.join("mods").join("gtavimap_route.dll").is_file()
+                {
+                    return true;
+                }
+            }
+            if self.larp_root.is_none() {
+                return false;
+            }
+        }
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(root) = self.larp_root.as_ref() {
+            roots.push(root.clone());
+        } else {
+            for p in [r"C:\Games\Vodka", r"D:\Games\Vodka", r"D:\Games\Larp", r"C:\Games\Larp"] {
+                roots.push(PathBuf::from(p));
+            }
+        }
+        for root in roots {
+            for p in [
+                root.join("plugins").join("gtavimap_route.asi"),
+                root.join("bin").join("plugins").join("gtavimap_route.asi"),
+                root.join("mods").join("gtavimap_route.dll"),
+                root.join("bin").join("mods").join("gtavimap_route.dll"),
+            ] {
+                if p.is_file() {
+                    return true;
+                }
+            }
+        }
+        if self.larp_root.is_none() {
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                let mods = PathBuf::from(local).join("larp").join("mods");
+                if mods.join("gtavimap_route.dll").is_file()
+                    || mods.join("gtavimap_route.asi").is_file()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Existing VISE `scripts\` folders (across detected LarpCity & VODKA installs)
+    /// that are missing `gtavimap_sync.luau`, or (when `has_route_asi` is true)
+    /// missing the sibling `plugins\gtavimap_route.asi`.
+    pub fn missing_script_targets(&self, has_route_asi: bool) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(r) = self.larp_root.as_ref() {
+            roots.push(r.clone());
+        }
+        for p in [r"C:\Games\Vodka", r"D:\Games\Vodka", r"D:\Games\Larp", r"C:\Games\Larp"] {
+            roots.push(PathBuf::from(p));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let l = PathBuf::from(local);
+            roots.push(l.join("larp"));
+            roots.push(l.join("vodka"));
+        }
+        find_missing_script_targets(&roots, has_route_asi)
     }
 
     /// Where the installed waypoint bridge script lives, beside the sync mod's storage.
@@ -684,6 +852,85 @@ fn parse_mod_storage_value(v: &serde_json::Value) -> Option<HashSet<u32>> {
 /// Parse the camera yaw (degrees) the mod stores as `"cam_yaw": "-87.5"`.
 fn parse_mod_cam_yaw_value(v: &serde_json::Value) -> Option<f64> {
     v.get("cam_yaw")?.as_str()?.parse::<f64>().ok().filter(|y| y.is_finite())
+}
+
+/// Scan candidate runner roots for existing VISE `scripts\` directories missing
+/// `gtavimap_sync.luau` or (when `has_route_asi` is true) sibling `plugins\gtavimap_route.asi`.
+pub(crate) fn find_missing_script_targets(roots: &[PathBuf], has_route_asi: bool) -> Vec<PathBuf> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for root in roots {
+        for scripts in [root.join("scripts"), root.join("bin").join("scripts")] {
+            if !scripts.is_dir() {
+                continue;
+            }
+            let key = scripts
+                .canonicalize()
+                .unwrap_or_else(|_| scripts.clone())
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            if !seen.insert(key) {
+                continue;
+            }
+            let missing_sync = !scripts.join("gtavimap_sync.luau").is_file();
+            let missing_asi = has_route_asi
+                && scripts.parent().is_some_and(|p| {
+                    let plugins = p.join("plugins");
+                    plugins.is_dir() && !plugins.join("gtavimap_route.asi").is_file()
+                });
+            if missing_sync || missing_asi {
+                out.push(scripts);
+            }
+        }
+    }
+    out
+}
+
+/// Parse the route file written by `gtavimap_route.asi`.
+/// Returns `None` when the file is for a different PID or malformed,
+/// `Some(None)` when the route was cleared, and `Some(Some(route))` when active.
+fn parse_route_file(text: &str, expected_pid: u32) -> Option<Option<LiveRoute>> {
+    let mut lines = text.lines();
+    let header = lines.next()?.trim();
+    let mut parts = header.split_whitespace();
+    if parts.next()? != "v1" {
+        return None;
+    }
+    let pid: u32 = parts.next()?.parse().ok()?;
+    if pid != expected_pid {
+        return None;
+    }
+    let third = parts.next()?;
+    if third == "none" {
+        return Some(None);
+    }
+    let wx: f64 = third.parse().ok()?;
+    let wy: f64 = parts.next()?.parse().ok()?;
+    let length_m: f64 = parts.next()?.parse().ok()?;
+    if !wx.is_finite() || !wy.is_finite() || !length_m.is_finite() || length_m < 0.0 {
+        return None;
+    }
+    let mut points_uv = Vec::with_capacity(text.len() / 16);
+    for line in lines {
+        let mut xy = line.split_whitespace();
+        let (Some(xs), Some(ys)) = (xy.next(), xy.next()) else {
+            continue;
+        };
+        if let (Ok(x), Ok(y)) = (xs.parse::<f64>(), ys.parse::<f64>()) {
+            if x.is_finite() && y.is_finite() {
+                points_uv.push(game_to_uv(x, y));
+            }
+        }
+    }
+    if points_uv.len() < 2 {
+        return Some(None);
+    }
+    points_uv.shrink_to_fit();
+    Some(Some(LiveRoute {
+        waypoint: (wx, wy),
+        length_m,
+        points_uv,
+    }))
 }
 
 /// Parse the mod's `"waypoint"` report: `"x,y"` for an active destination or
@@ -1729,5 +1976,37 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert!(ram_category_matches(0, 0xAEDA_7008, "hoop", true));
         assert!(ram_category_matches(1, 2, "anything", true));
         assert!(!ram_category_matches(1, 2, "anything", false));
+    }
+
+    #[test]
+    fn parse_route_file_checks_pid_clear_and_points() {
+        let valid = "v1 1234 100.00 -200.00 1321.5 0\n10.00 20.00\n50.00 -50.00\n100.00 -200.00\n";
+        let got = parse_route_file(valid, 1234).unwrap().unwrap();
+        assert_eq!(got.waypoint, (100.0, -200.0));
+        assert!((got.length_m - 1321.5).abs() < 1e-6);
+        assert_eq!(got.points_uv.len(), 3);
+        assert!(parse_route_file(valid, 9999).is_none());
+        assert_eq!(parse_route_file("v1 1234 none\n", 1234), Some(None));
+        assert!(parse_route_file("garbage", 1234).is_none());
+    }
+
+    #[test]
+    fn find_missing_script_targets_dedupes_and_checks_luau_and_plugins() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_targets_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let vodka = dir.join("Vodka");
+        let larp = dir.join("Larp");
+        fs::create_dir_all(vodka.join("scripts")).unwrap();
+        fs::create_dir_all(vodka.join("plugins")).unwrap();
+        fs::create_dir_all(larp.join("bin").join("scripts")).unwrap();
+        // Larp already has sync script; Vodka is missing it.
+        fs::write(larp.join("bin").join("scripts").join("gtavimap_sync.luau"), b"--").unwrap();
+        let found = find_missing_script_targets(&[vodka.clone(), vodka.clone(), larp.clone()], false);
+        assert_eq!(found, vec![vodka.join("scripts")]);
+        // Once Vodka has gtavimap_sync.luau, it is only flagged if has_route_asi is true and plugins lacks it.
+        fs::write(vodka.join("scripts").join("gtavimap_sync.luau"), b"--").unwrap();
+        assert!(find_missing_script_targets(&[vodka.clone()], false).is_empty());
+        assert_eq!(find_missing_script_targets(&[vodka.clone()], true), vec![vodka.join("scripts")]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

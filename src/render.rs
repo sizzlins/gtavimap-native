@@ -41,6 +41,7 @@ pub struct PixelCanvas {
     pub pixels: Vec<u32>,
     sx_lut: Vec<usize>,
     sx_w_lut: Vec<u32>,
+    row_tmp: Vec<u32>,
     unfound_buf: Vec<(i32, i32, usize, bool)>,
     /// North-up oversized tile buffer used only while compass rotation is on.
     rot_canvas: Option<Box<PixelCanvas>>,
@@ -54,6 +55,7 @@ impl PixelCanvas {
             pixels: Vec::new(),
             sx_lut: Vec::new(),
             sx_w_lut: Vec::new(),
+            row_tmp: Vec::new(),
             unfound_buf: Vec::new(),
             rot_canvas: None,
         }
@@ -69,6 +71,18 @@ impl PixelCanvas {
                 self.pixels.shrink_to_fit();
             }
         }
+    }
+
+    /// Release pixel and scratch buffers when minimized or idle in the background.
+    pub fn release_scratch(&mut self) {
+        self.width = 0;
+        self.height = 0;
+        self.pixels = Vec::new();
+        self.sx_lut = Vec::new();
+        self.sx_w_lut = Vec::new();
+        self.row_tmp = Vec::new();
+        self.unfound_buf = Vec::new();
+        self.rot_canvas = None;
     }
 
     pub fn fill(&mut self, color: u32) {
@@ -377,10 +391,11 @@ impl PixelCanvas {
             }
         }
 
-        let mut row_tmp = vec![0u32; tw];
+        self.row_tmp.resize(tw, 0);
         let cw = self.width;
         let sx_lut = &self.sx_lut;
         let sw_lut = &self.sx_w_lut;
+        let row_tmp = &mut self.row_tmp;
         let pixels = &mut self.pixels;
         for dy in cy0..cy1 {
             let s = src_y + (dy - dst_y0) as f64 * inv_dh + 0.5 * inv_dh - 0.5;
@@ -599,11 +614,23 @@ impl PixelCanvas {
     }
 
     fn draw_line_px(&mut self, a: (f64, f64), b: (f64, f64), color: u32) {
+        self.draw_line_px_width(a, b, 0, 1, color);
+    }
+
+    fn draw_line_px_width(
+        &mut self,
+        a: (f64, f64),
+        b: (f64, f64),
+        min_d: i32,
+        max_d: i32,
+        color: u32,
+    ) {
         // Clip to the canvas first (Liang-Barsky): route and trail segments
         // can span tens of thousands of off-screen pixels at high zoom, and
         // stepping through all of them every repaint is wasted work.
-        let (minx, miny) = (-1.0f64, -1.0f64);
-        let (maxx, maxy) = (self.width as f64, self.height as f64);
+        let pad = max_d.abs().max(min_d.abs()) as f64 + 1.0;
+        let (minx, miny) = (-pad, -pad);
+        let (maxx, maxy) = (self.width as f64 + pad, self.height as f64 + pad);
         let dx = b.0 - a.0;
         let dy = b.1 - a.1;
         let (mut t0, mut t1) = (0.0f64, 1.0f64);
@@ -641,11 +668,11 @@ impl PixelCanvas {
             let t = i as f64 / steps as f64;
             let x = (a.0 + (b.0 - a.0) * t).round() as i32;
             let y = (a.1 + (b.1 - a.1) * t).round() as i32;
-            // 2x2 block so the trail reads at low zoom.
-            self.set_px(x, y, color);
-            self.set_px(x + 1, y, color);
-            self.set_px(x, y + 1, color);
-            self.set_px(x + 1, y + 1, color);
+            for oy in min_d..=max_d {
+                for ox in min_d..=max_d {
+                    self.set_px(x + ox, y + oy, color);
+                }
+            }
         }
     }
 
@@ -664,6 +691,34 @@ impl PixelCanvas {
                 self.draw_line_px(p, cur, color);
             }
             prev = Some(cur);
+        }
+    }
+
+    /// Draw the live fastest road route (dark casing + bright teal core matching the waypoint pin).
+    /// When `player_uv` is on the route (within ~45 m), starts cleanly from the projected player
+    /// point with zero heap allocations per frame.
+    pub fn draw_gps_route(&mut self, cam: &Camera, points_uv: &[(f64, f64)], player_uv: Option<(f64, f64)>) {
+        if points_uv.len() < 2 || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let trim = route_start_from_player(points_uv, player_uv);
+        let w = self.width as f64;
+        let h = self.height as f64;
+        for &(min_d, max_d, color) in &[(-2, 2, 0x0008_121A), (-1, 1, 0x002E_E6C8)] {
+            let (mut prev, tail): (Option<(f64, f64)>, &[(f64, f64)]) = match trim {
+                Some((seg_idx, proj)) => (
+                    Some(cam.uv_to_viewport(proj.0, proj.1, w, h)),
+                    &points_uv[seg_idx + 1..],
+                ),
+                None => (None, points_uv),
+            };
+            for &(u, v) in tail {
+                let cur = cam.uv_to_viewport(u, v, w, h);
+                if let Some(p) = prev {
+                    self.draw_line_px_width(p, cur, min_d, max_d, color);
+                }
+                prev = Some(cur);
+            }
         }
     }
 
@@ -1124,6 +1179,34 @@ pub const fn rgb_to_colorref(rgb: u32) -> u32 {
     let g = (rgb >> 8) & 0xFF;
     let b = rgb & 0xFF;
     (b << 16) | (g << 8) | r
+}
+
+/// Project `player_uv` onto the closest route segment; if within ~45 m (`0.0028` UV),
+/// returns `(seg_idx, projected_point)` so `draw_gps_route` can start there with zero allocations.
+fn route_start_from_player(
+    points_uv: &[(f64, f64)],
+    player_uv: Option<(f64, f64)>,
+) -> Option<(usize, (f64, f64))> {
+    const MAX_SNAP_UV2: f64 = 0.0028 * 0.0028; // ~45 m on 16384 m world
+    let (pu, pv) = player_uv?;
+    let mut best: Option<(usize, f64, (f64, f64))> = None;
+    for (i, seg) in points_uv.windows(2).enumerate() {
+        let (ax, ay) = seg[0];
+        let (bx, by) = seg[1];
+        let (dx, dy) = (bx - ax, by - ay);
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 1e-18 {
+            (((pu - ax) * dx + (pv - ay) * dy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let proj = (ax + dx * t, ay + dy * t);
+        let d2 = (pu - proj.0).powi(2) + (pv - proj.1).powi(2);
+        if d2 <= MAX_SNAP_UV2 && best.map_or(true, |(_, bd2, _)| d2 < bd2) {
+            best = Some((i, d2, proj));
+        }
+    }
+    best.map(|(idx, _, proj)| (idx, proj))
 }
 
 #[cfg(test)]
@@ -1829,5 +1912,25 @@ mod tests {
         assert_eq!(c.pixels[16 * 64 + 48], B, "top-right child samples parent top-right");
         assert_eq!(c.pixels[48 * 64 + 16], C, "bottom-left child samples parent bottom-left");
         assert_eq!(c.pixels[48 * 64 + 48], D, "bottom-right child samples parent bottom-right");
+    }
+
+    #[test]
+    fn draw_gps_route_paints_core_and_dark_casing_and_trims_behind_player() {
+        let mut c = PixelCanvas::new();
+        c.resize(64, 64);
+        c.fill(DAY_BG);
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 8.0, rotation: 0.0 };
+        c.draw_gps_route(&cam, &[(0.45, 0.5), (0.55, 0.5)], None);
+        // Center pixel gets the teal core; 2 px off-axis gets the dark casing.
+        assert_eq!(c.pixels[32 * 64 + 32], 0x002E_E6C8);
+        assert_eq!(c.pixels[30 * 64 + 32], 0x0008_121A);
+        // Player partway along route trims the already-driven start with zero allocation.
+        let (seg_idx, proj) = route_start_from_player(
+            &[(0.500, 0.500), (0.502, 0.500), (0.504, 0.500)],
+            Some((0.501, 0.500)),
+        )
+        .unwrap();
+        assert_eq!(seg_idx, 0);
+        assert!((proj.0 - 0.501).abs() < 1e-9);
     }
 }

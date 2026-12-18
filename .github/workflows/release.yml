@@ -35,10 +35,16 @@ jobs:
             Write-Error "Release tag '$($env:TAG)' does not match Cargo.toml version 'v$ver'"
             exit 1
           }
-      - run: cargo test --locked
-      - run: cargo build --release --locked
+      - run: cargo test --workspace --locked
+      - run: cargo build --release -p gtavimap_route --locked
+      - name: Build GTAVIMap.exe with embedded route plugin
+        shell: pwsh
+        run: |
+          Copy-Item target/release/gtavimap_route.dll target/release/gtavimap_route.asi -Force
+          $env:GTAVIMAP_ROUTE_ASI = (Resolve-Path target/release/gtavimap_route.asi).Path
+          cargo build --release -p gtavimap --locked
       - name: Upload assets
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" target/release/GTAVIMap.exe mod/*.luau --clobber
+        run: gh release upload "$TAG" target/release/GTAVIMap.exe target/release/gtavimap_route.asi mod/*.luau --clobber

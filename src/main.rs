@@ -46,6 +46,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_DELETE, VK_ESCAPE,
     VK_RETURN, VK_SHIFT, VK_TAB,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TILE_READY: u32 = WM_APP + 1;
@@ -177,6 +178,8 @@ const BTN_NEAREST: u32 = 10;
 const BTN_AUTO_OPEN: u32 = 11;
 const BTN_AIM_MODE: u32 = 12;
 const BTN_PRESETS: u32 = 13;
+const BTN_FASTEST_GPS: u32 = 14;
+const BTN_GITHUB_STAR: u32 = 15;
 const MENU_AIM_CAMERA: usize = 1;
 const MENU_AIM_PLAYER: usize = 2;
 const MENU_COMPASS: usize = 3;
@@ -210,8 +213,96 @@ enum ListRow {
     Marker(usize),
 }
 
+const GITHUB_REPO_URL: &str = "https://github.com/sizzlins/gtavimap-native";
+const EMBEDDED_SYNC_LUAU: &str = include_str!("../mod/gtavimap_sync.luau");
+const EMBEDDED_ROUTE_ASI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gtavimap_route.asi"));
+/// GitHub Primer Dark `--button-star-iconColor` yellow (`#eac54f`) and muted outline (`#8b949e`).
+const COL_GITHUB_STAR_FILLED: u32 = 0xEAC54F;
+const COL_GITHUB_STAR_OUTLINE: u32 = 0x8B949E;
+const TIP_FOLLOW: u8 = 0;
+const TIP_WAYPOINT: u8 = 1;
+const TIP_FASTEST_GPS: u8 = 2;
+const TIP_STAR: u8 = 3;
+const TIP_STAR_REMINDER: u8 = 4;
+const TIP_STAR_THANKS: u8 = 5;
+const TIP_STAR_THANKS_2ND: u8 = 6;
+
+fn tip_content(step: u8) -> (&'static str, &'static str) {
+    match step {
+        TIP_FOLLOW => (
+            "Follow (G) — Live Player Tracking (1/4)",
+            "Launch GTA via VODKA or LarpCity to auto-track your live position & arrow. Click card for next tip.",
+        ),
+        TIP_WAYPOINT => (
+            "Double-Click to Pin Live Waypoint (2/4)",
+            "Double-click anywhere on the map to drop a waypoint and send it straight to the live game. Press Delete to clear. Click card for next tip.",
+        ),
+        TIP_FASTEST_GPS => (
+            "Fastest GPS — Live Game Routing (3/4)",
+            "GTAVIMap always draws the fastest road route to your pin. Click Fastest GPS to switch the live in-game minimap and map routing too. Click card for next tip.",
+        ),
+        TIP_STAR => (
+            "Star GTAVIMap on GitHub (4/4)",
+            "Click the star icon above (or this card) to star sizzlins/gtavimap-native on GitHub and light up the star. Click outside to dismiss.",
+        ),
+        TIP_STAR_REMINDER => (
+            "Still enjoying GTAVIMap?",
+            "Looks like you haven't clicked the star yet. Click the star icon above to star sizzlins/gtavimap-native on GitHub. This reminder only shows once.",
+        ),
+        TIP_STAR_THANKS => (
+            "Thank you for starring GTAVIMap!",
+            "Your star is lit up and helps more players find the map. Click anywhere to dismiss.",
+        ),
+        _ => (
+            "Thanks again for starring GTAVIMap!",
+            "Appreciate the support — have a great run across Leonida. Click anywhere to dismiss.",
+        ),
+    }
+}
+
+const ONBOARDING_REV: u32 = 1;
+
+/// One-time onboarding reset keyed by `ONBOARDING_REV`. Preserves all collectibles/settings,
+/// resets onboarding/reminder flags once whenever a user upgrades from an older revision,
+/// and stays untouched on future versions until `ONBOARDING_REV` is bumped again.
+fn apply_one_time_onboarding_reset(progress: &mut UserProgress) {
+    if progress.onboarding_rev < ONBOARDING_REV {
+        progress.onboarding_rev = ONBOARDING_REV;
+        progress.open_count = 0;
+        progress.seen_follow_tip = false;
+        progress.seen_tips_v2 = false;
+        progress.seen_star_reminder = false;
+        progress.declined_mod_install = false;
+    }
+}
+
+fn startup_tip_step(
+    player_live: bool,
+    seen_follow_tip: bool,
+    seen_tips_v2: bool,
+    open_count: u32,
+    github_starred: bool,
+    seen_star_reminder: bool,
+) -> Option<u8> {
+    if !seen_follow_tip && !player_live {
+        return Some(TIP_FOLLOW);
+    }
+    if !seen_tips_v2 {
+        return Some(TIP_WAYPOINT);
+    }
+    if open_count == 2 && !seen_star_reminder {
+        return Some(if github_starred {
+            TIP_STAR_THANKS_2ND
+        } else {
+            TIP_STAR_REMINDER
+        });
+    }
+    None
+}
+
 enum ClickAction {
     None,
+    OpenUrl(&'static str),
     AimMenu {
         x: i32,
         y: i32,
@@ -591,7 +682,7 @@ fn compute_map_buttons(
     follow_player: bool,
     show_trail: bool,
     aim_camera: bool,
-) -> [BtnRect; 6] {
+) -> [BtnRect; 8] {
     let s = |v: i32| scaled_px(v, text_scale, dpi_scale);
     let margin = s(8);
     let h = s(28);
@@ -637,7 +728,9 @@ fn compute_map_buttons(
         s(4),
         if aim_camera { "Camera \u{25BE}" } else { "Player \u{25BE}" },
     );
-    [toggle, follow, trail, nearest, auto_open, aim_mode]
+    let fastest_gps = next(aim_mode, BTN_FASTEST_GPS, s(96), margin, "Fastest GPS");
+    let github_star = next(fastest_gps, BTN_GITHUB_STAR, toggle_d, margin, "");
+    [toggle, follow, trail, nearest, auto_open, aim_mode, fastest_gps, github_star]
 }
 
 struct AppState {
@@ -707,6 +800,18 @@ struct AppState {
     auto_followed_session: bool,
     show_follow_tip: bool,
     seen_follow_tip: bool,
+    seen_tips_v2: bool,
+    open_count: u32,
+    github_starred: bool,
+    seen_star_reminder: bool,
+    declined_mod_install: bool,
+    onboarding_rev: u32,
+    install_targets: Vec<PathBuf>,
+    install_yes_btn: Option<BtnRect>,
+    install_no_btn: Option<BtnRect>,
+    was_game_running: bool,
+    tip_step: Option<u8>,
+    tip_rect: Option<(i32, i32, i32, i32)>,
 
     save_bridge: Arc<Mutex<Option<Arc<SaveBridge>>>>,
     save_crypto: Arc<Mutex<Option<CryptoParams>>>,
@@ -730,6 +835,8 @@ struct AppState {
     auto_open: bool,
     /// Rotate the map so the live look direction points up while following.
     compass_rotate: bool,
+    /// Switch the live in-game GPS to the fastest route (the app map always shows the fastest route).
+    fastest_game_gps: bool,
     /// Hidden progress.json `new_icons` switch (false = older icon atlas).
     new_icons: bool,
     compass_tween: Option<CompassTween>,
@@ -879,7 +986,7 @@ impl AppState {
         ]
     }
 
-    fn map_buttons(&self) -> [BtnRect; 6] {
+    fn map_buttons(&self) -> [BtnRect; 8] {
         let (mx, _, _, _) = self.map_rect();
         compute_map_buttons(
             mx,
@@ -1043,6 +1150,25 @@ impl AppState {
         self.invalidate();
     }
 
+    fn toggle_fastest_game_gps(&mut self) {
+        self.fastest_game_gps = !self.fastest_game_gps;
+        let write_res = self.live.write_fastest_gps_setting(self.fastest_game_gps);
+        self.loading_msg = match write_res {
+            Err(e) => format!("Fastest GPS setting write failed: {e}"),
+            Ok(()) if !self.live.route_plugin_installed() => {
+                "Fastest GPS needs gtavimap_route.asi in your runner's plugins folder".into()
+            }
+            Ok(()) if self.fastest_game_gps => {
+                "Fastest GPS on: in-game map now uses the fastest route".into()
+            }
+            Ok(()) => {
+                "Fastest GPS off: in-game map uses default routing (app keeps fastest route)".into()
+            }
+        };
+        self.save_progress();
+        self.invalidate();
+    }
+
     /// Recompute the marker ahead of the player; returns true when it changed.
     fn update_aimed(&mut self) -> bool {
         let next = match (&self.live.player, self.auto_open && self.follow_player) {
@@ -1089,57 +1215,67 @@ impl AppState {
         }
     }
 
-    /// Double-click on the map: hand the coords to the VISE waypoint bridge
-    /// script, which hot-reloads and places the in-game waypoint. The app
-    /// itself stays read-only; without the mod nothing happens in game.
+    /// Double-click on the map: send waypoint coordinates via `gtavimap_route.asi`
+    /// (preferred, no script hot-reload) or fall back to `gtavimap_waypoint.luau`.
     fn set_waypoint(&mut self, gx: f64, gy: f64) {
         self.pending_waypoint = None;
-        match self.live.waypoint_script_path() {
-            Some(path) => match write_waypoint_request(&path, gx, gy, false) {
-                Ok(()) => {
-                    self.waypoint = Some((gx, gy));
-                    // Ignore stale mod reports until the mod polls the new request.
-                    self.live.mod_waypoint = None;
-                    self.pending_waypoint = Some(PendingWaypoint {
-                        expected: Some((gx, gy)),
-                        deadline: Instant::now() + WAYPOINT_REPORT_GRACE,
-                    });
-                    self.save_progress();
-                    self.loading_msg =
-                        format!("Waypoint requested at ({:.0}, {:.0}) via VISE mod", gx, gy)
-                }
-                Err(e) => self.loading_msg = format!("Waypoint write failed: {e}"),
-            },
+        let res = if self.live.route_plugin_installed() {
+            Some((self.live.write_waypoint_cmd(gx, gy, false), "plugin"))
+        } else {
+            self.live
+                .waypoint_script_path()
+                .map(|path| (write_waypoint_request(&path, gx, gy, false), "VISE mod"))
+        };
+        match res {
+            Some((Ok(()), via)) => {
+                self.waypoint = Some((gx, gy));
+                // Ignore stale mod reports until the mod polls the new request.
+                self.live.mod_waypoint = None;
+                self.pending_waypoint = Some(PendingWaypoint {
+                    expected: Some((gx, gy)),
+                    deadline: Instant::now() + WAYPOINT_REPORT_GRACE,
+                });
+                self.save_progress();
+                self.loading_msg =
+                    format!("Waypoint requested at ({:.0}, {:.0}) via {via}", gx, gy);
+            }
+            Some((Err(e), _)) => self.loading_msg = format!("Waypoint write failed: {e}"),
             None => {
                 self.loading_msg =
-                    "Waypoint needs the GTAVIMap VISE mod in the runner's scripts folder".into()
+                    "Waypoint needs gtavimap_route.asi in your runner's plugins folder".into();
             }
         }
         self.invalidate();
     }
 
-    /// Delete key: drop the app pin and ask the mod to clear the in-game one.
+    /// Delete key: drop the app pin and clear the in-game waypoint.
     fn clear_waypoint(&mut self) {
         if self.waypoint.is_none() {
             return;
         }
         self.waypoint = None;
         self.live.mod_waypoint = None;
+        self.live.route = None;
         self.pending_waypoint = None;
-        match self.live.waypoint_script_path() {
-            Some(path) => match write_waypoint_request(&path, 0.0, 0.0, true) {
-                Ok(()) => {
-                    self.pending_waypoint = Some(PendingWaypoint {
-                        expected: None,
-                        deadline: Instant::now() + WAYPOINT_REPORT_GRACE,
-                    });
-                    self.loading_msg = "Waypoint cleared".into();
-                }
-                Err(e) => self.loading_msg = format!("Waypoint clear failed: {e}"),
-            },
+        let res = if self.live.route_plugin_installed() {
+            Some(self.live.write_waypoint_cmd(0.0, 0.0, true))
+        } else {
+            self.live
+                .waypoint_script_path()
+                .map(|path| write_waypoint_request(&path, 0.0, 0.0, true))
+        };
+        match res {
+            Some(Ok(())) => {
+                self.pending_waypoint = Some(PendingWaypoint {
+                    expected: None,
+                    deadline: Instant::now() + WAYPOINT_REPORT_GRACE,
+                });
+                self.loading_msg = "Waypoint cleared".into();
+            }
+            Some(Err(e)) => self.loading_msg = format!("Waypoint clear failed: {e}"),
             None => {
                 self.loading_msg =
-                    "Waypoint needs the GTAVIMap VISE mod in the runner's scripts folder".into()
+                    "Waypoint needs gtavimap_route.asi in your runner's plugins folder".into();
             }
         }
         self.save_progress();
@@ -1156,6 +1292,9 @@ impl AppState {
         }
         if self.pending_waypoint.is_none() && !waypoint_report_matches(self.waypoint, reported) {
             self.waypoint = reported;
+            if reported.is_none() {
+                self.live.route = None;
+            }
             self.save_progress();
             return true;
         }
@@ -1242,6 +1381,12 @@ impl AppState {
             center_v: Some(self.cam.center_v),
             zoom: Some(self.cam.zoom),
             seen_follow_tip: self.seen_follow_tip,
+            seen_tips_v2: self.seen_tips_v2,
+            open_count: self.open_count,
+            github_starred: self.github_starred,
+            seen_star_reminder: self.seen_star_reminder,
+            declined_mod_install: self.declined_mod_install,
+            onboarding_rev: self.onboarding_rev,
             custom_pins: self.custom_pins.clone(),
             auto_open: self.auto_open,
             aim_with_player: !self.aim_camera,
@@ -1251,18 +1396,141 @@ impl AppState {
             waypoint: self.waypoint,
             categories_migrated: self.categories_migrated,
             category_presets: self.category_presets.clone(),
+            fastest_game_gps: self.fastest_game_gps,
         };
         if let Err(e) = p.save(&self.progress_path) {
             self.loading_msg = format!("Progress save failed: {e}");
         }
     }
 
+    fn refresh_install_prompt(&mut self) {
+        if self.declined_mod_install {
+            self.install_targets.clear();
+            self.install_yes_btn = None;
+            self.install_no_btn = None;
+            return;
+        }
+        self.install_targets = self.live.missing_script_targets(!EMBEDDED_ROUTE_ASI.is_empty());
+        if self.install_targets.is_empty() {
+            self.install_yes_btn = None;
+            self.install_no_btn = None;
+        }
+    }
+
+    fn accept_mod_install(&mut self, asi_bytes: &[u8]) {
+        match install_mods_to_targets(&self.install_targets, asi_bytes) {
+            Ok((n_files, n_asi)) => {
+                self.install_targets.clear();
+                self.install_yes_btn = None;
+                self.install_no_btn = None;
+                let note = if n_asi > 0 && self.live.game_running {
+                    " (restart game once to load gtavimap_route.asi)"
+                } else {
+                    ""
+                };
+                self.loading_msg = format!("Installed {n_files} live mod file(s){note}");
+                self.live.poll();
+            }
+            Err(e) => {
+                self.loading_msg = format!("Mod install failed: {e}");
+            }
+        }
+        self.invalidate();
+    }
+
+    fn decline_mod_install(&mut self) {
+        self.declined_mod_install = true;
+        self.install_targets.clear();
+        self.install_yes_btn = None;
+        self.install_no_btn = None;
+        self.save_progress();
+        self.invalidate();
+    }
+
     fn dismiss_follow_tip(&mut self) {
-        if self.show_follow_tip {
+        if self.show_follow_tip || self.tip_step.is_some() {
+            let step = self.tip_step;
             self.show_follow_tip = false;
             self.seen_follow_tip = true;
+            if step.is_some_and(|s| s >= TIP_WAYPOINT) {
+                self.seen_tips_v2 = true;
+            }
+            if step.is_some_and(|s| s == TIP_STAR_REMINDER || s == TIP_STAR_THANKS_2ND) {
+                self.seen_star_reminder = true;
+            }
+            self.tip_step = None;
+            self.tip_rect = None;
             self.save_progress();
             self.invalidate();
+        }
+    }
+
+    fn active_tip_step(&self) -> Option<u8> {
+        self.tip_step.or_else(|| self.show_follow_tip.then_some(TIP_FOLLOW))
+    }
+
+    fn click_github_star(&mut self) -> ClickAction {
+        let was_reminder = self.tip_step == Some(TIP_STAR_REMINDER);
+        self.github_starred = true;
+        self.show_follow_tip = false;
+        self.seen_follow_tip = true;
+        self.seen_tips_v2 = true;
+        if was_reminder || self.open_count >= 2 {
+            self.seen_star_reminder = true;
+        }
+        self.tip_step = Some(if was_reminder || self.open_count == 2 {
+            TIP_STAR_THANKS_2ND
+        } else {
+            TIP_STAR_THANKS
+        });
+        self.tip_rect = None;
+        self.loading_msg = "Thanks for starring GTAVIMap on GitHub!".into();
+        self.save_progress();
+        self.invalidate();
+        ClickAction::OpenUrl(GITHUB_REPO_URL)
+    }
+
+    fn advance_or_dismiss_tip(&mut self, inside_card: bool) -> ClickAction {
+        let Some(step) = self.active_tip_step() else {
+            return ClickAction::None;
+        };
+        if !inside_card {
+            self.dismiss_follow_tip();
+            return ClickAction::None;
+        }
+        match step {
+            TIP_FOLLOW => {
+                self.show_follow_tip = false;
+                self.seen_follow_tip = true;
+                self.tip_step = if self.seen_tips_v2 { None } else { Some(TIP_WAYPOINT) };
+                self.tip_rect = None;
+                self.save_progress();
+                self.invalidate();
+                ClickAction::None
+            }
+            TIP_WAYPOINT => {
+                self.tip_step = Some(TIP_FASTEST_GPS);
+                self.tip_rect = None;
+                self.invalidate();
+                ClickAction::None
+            }
+            TIP_FASTEST_GPS => {
+                self.tip_step = if self.github_starred {
+                    self.seen_tips_v2 = true;
+                    Some(TIP_STAR_THANKS)
+                } else {
+                    Some(TIP_STAR)
+                };
+                self.tip_rect = None;
+                self.save_progress();
+                self.invalidate();
+                ClickAction::None
+            }
+            TIP_STAR | TIP_STAR_REMINDER => self.click_github_star(),
+            _ => {
+                self.dismiss_follow_tip();
+                ClickAction::None
+            }
         }
     }
 
@@ -1890,8 +2158,29 @@ impl AppState {
     }
 
     fn handle_click(&mut self, x: i32, y: i32, right_click: bool) -> ClickAction {
-        if self.show_follow_tip {
-            self.dismiss_follow_tip();
+        if !right_click && !self.install_targets.is_empty() {
+            if self.install_yes_btn.is_some_and(|b| hit_rect(b, x, y)) {
+                self.accept_mod_install(EMBEDDED_ROUTE_ASI);
+                return ClickAction::None;
+            }
+            if self.install_no_btn.is_some_and(|b| hit_rect(b, x, y)) {
+                self.decline_mod_install();
+                return ClickAction::None;
+            }
+        }
+        if self.active_tip_step().is_some() {
+            let inside = !right_click
+                && self
+                    .tip_rect
+                    .is_some_and(|(x0, y0, x1, y1)| x >= x0 && x < x1 && y >= y0 && y < y1);
+            // If clicking the star button directly while a tip is open, let the button handler own the thank-you transition.
+            let on_star_btn = !right_click && hit_rect(self.map_buttons()[7], x, y);
+            if !on_star_btn {
+                let action = self.advance_or_dismiss_tip(inside);
+                if inside {
+                    return action;
+                }
+            }
         }
         // Floating toolbar buttons on top-left of map
         if !right_click {
@@ -1918,6 +2207,8 @@ impl AppState {
                                 compass_rotate: self.compass_rotate,
                             };
                         }
+                        BTN_FASTEST_GPS => self.toggle_fastest_game_gps(),
+                        BTN_GITHUB_STAR => return self.click_github_star(),
                         _ => {}
                     }
                     return ClickAction::None;
@@ -2077,6 +2368,19 @@ impl AppState {
                 self.canvas.draw_trail(&self.cam, &self.trail);
             }
             self.canvas.draw_custom_pins(&self.cam, &self.custom_pins);
+            let player_uv = self
+                .smooth_player
+                .or_else(|| self.live.player.as_ref().map(|p| (p.u, p.v)));
+            let active_route_len = self.waypoint.and_then(|(gx, gy)| {
+                let route = self.live.route.as_ref()?;
+                let d = (route.waypoint.0 - gx).hypot(route.waypoint.1 - gy);
+                if d <= 50.0 && route.points_uv.len() >= 2 {
+                    self.canvas.draw_gps_route(&self.cam, &route.points_uv, player_uv);
+                    Some(route.length_m)
+                } else {
+                    None
+                }
+            });
             if let Some((gx, gy)) = self.waypoint {
                 self.canvas
                     .draw_waypoint(&self.cam, gx, gy, self.scaled(9).max(6));
@@ -2133,17 +2437,45 @@ impl AppState {
             // 2. Sidebar toggle & Follow pills on top-left of map
             let map_btns = self.map_buttons();
             for b in map_btns {
+                if b.id == BTN_GITHUB_STAR {
+                    draw_star_button(mem_dc, b, self.github_starred);
+                    continue;
+                }
                 let active = (b.id == BTN_FOLLOW && self.follow_player)
                     || (b.id == BTN_TRAIL && self.show_trail)
                     || (b.id == BTN_AUTO_OPEN && self.auto_open)
-                    || (b.id == BTN_AIM_MODE && self.compass_rotate);
+                    || (b.id == BTN_AIM_MODE && self.compass_rotate)
+                    || (b.id == BTN_FASTEST_GPS && self.fastest_game_gps);
                 let font = if b.id == BTN_TOGGLE_SIDEBAR { self.font_bold } else { self.font_small };
                 draw_button(mem_dc, b, active, font);
             }
             let fb = map_btns[1];
+            let first_row_right = map_btns
+                .iter()
+                .filter(|b| b.y == fb.y)
+                .map(|b| b.x + b.w)
+                .max()
+                .unwrap_or(mx);
+            let all_btns_bottom = map_btns
+                .iter()
+                .map(|b| b.y + b.h)
+                .max()
+                .unwrap_or(self.scaled(8));
+            let top_badge_w = if self.custom_pins.len() >= 2 {
+                self.scaled(204)
+            } else {
+                self.scaled(180)
+            }
+            .min((mw - self.scaled(16)).max(120));
+            let top_badge_x = mx + mw - top_badge_w - self.scaled(8);
+            let mut badge_y = if top_badge_x < first_row_right + self.scaled(8) {
+                all_btns_bottom + self.scaled(8)
+            } else {
+                self.scaled(8)
+            };
             if self.custom_pins.len() >= 2 {
                 let rw = self.scaled(204).min((mw - self.scaled(16)).max(120));
-                let ry = self.scaled(8);
+                let ry = badge_y;
                 let rh = self.scaled(28);
                 let rx = mx + mw - rw - self.scaled(8);
                 fill_rect_rgb(mem_dc, rx, ry, rx + rw, ry + rh, COL_PANEL);
@@ -2156,26 +2488,57 @@ impl AppState {
                     self.custom_pins.len()
                 );
                 draw_text_line(mem_dc, &route_txt, rx + self.scaled(6), ry, rx + rw - self.scaled(6), ry + rh, DT_CENTER);
+                badge_y = ry + rh + self.scaled(6);
             }
-            if self.show_follow_tip {
+            if let Some(len_m) = active_route_len {
+                let rw = self.scaled(180).min((mw - self.scaled(16)).max(120));
+                let ry = badge_y;
+                let rh = self.scaled(28);
+                let rx = mx + mw - rw - self.scaled(8);
+                fill_rect_rgb(mem_dc, rx, ry, rx + rw, ry + rh, COL_PANEL);
+                frame_rect_rgb(mem_dc, rx, ry, rx + rw, ry + rh, 0x2EE6C8);
+                SelectObject(mem_dc, self.font_small);
+                SetTextColor(mem_dc, rgb_to_colorref(COL_TEXT));
+                let txt = format!("Fastest route · {}", format_distance(len_m));
+                draw_text_line(mem_dc, &txt, rx + self.scaled(6), ry, rx + rw - self.scaled(6), ry + rh, DT_CENTER);
+            }
+            if let Some(step) = self.active_tip_step() {
                 let pad = self.scaled(10);
-                let tx = fb.x;
-                let ty = fb.y + fb.h + self.scaled(6);
-                let max_tw = (mx + mw - tx - self.scaled(8)).max(self.scaled(180));
-                let tw = self.scaled(310).min(max_tw);
+                let arrow_h = self.scaled(7).max(5);
+                let anchor = match step {
+                    TIP_FASTEST_GPS => map_btns[6],
+                    TIP_STAR | TIP_STAR_REMINDER | TIP_STAR_THANKS | TIP_STAR_THANKS_2ND => map_btns[7],
+                    _ => fb,
+                };
+                let max_tw = (mw - self.scaled(16)).max(self.scaled(180));
+                let tw = self.scaled(330).min(max_tw);
+                let tx = anchor.x.min(mx + mw - tw - self.scaled(8)).max(mx + self.scaled(8));
+                let ty = anchor.y + anchor.h + arrow_h + self.scaled(3);
                 let inner_w = (tw - pad * 2).max(self.scaled(120));
-                let title = "Follow (G) — Live Player Tracking";
-                let body = "Launch GTA via VODKA or LarpCity to auto-track your live position & arrow. Click to dismiss.";
+                let (title, body) = tip_content(step);
                 SelectObject(mem_dc, self.font_bold);
                 let title_h = measure_wrapped_height(mem_dc, title, inner_w).max(self.scaled(18));
                 SelectObject(mem_dc, self.font_small);
                 let body_h = measure_wrapped_height(mem_dc, body, inner_w).max(self.scaled(28));
                 let gap = self.scaled(4);
                 let th = pad + title_h + gap + body_h + pad;
+                let is_star_tip = matches!(
+                    step,
+                    TIP_STAR | TIP_STAR_REMINDER | TIP_STAR_THANKS | TIP_STAR_THANKS_2ND
+                );
+                let border = if is_star_tip { COL_GITHUB_STAR_FILLED } else { COL_BTN_ACTIVE };
+                self.tip_rect = Some((tx, ty, tx + tw, ty + th));
                 fill_rect_rgb(mem_dc, tx, ty, tx + tw, ty + th, 0x111622);
-                frame_rect_rgb(mem_dc, tx, ty, tx + tw, ty + th, COL_BTN_ACTIVE);
+                frame_rect_rgb(mem_dc, tx, ty, tx + tw, ty + th, border);
+                if step != TIP_WAYPOINT {
+                    let tip_x = (anchor.x + anchor.w / 2).clamp(tx + pad + arrow_h, tx + tw - pad - arrow_h);
+                    draw_up_pointer(mem_dc, tip_x, ty, arrow_h, 0x111622, border);
+                }
                 SelectObject(mem_dc, self.font_bold);
-                SetTextColor(mem_dc, rgb_to_colorref(COL_TEXT));
+                SetTextColor(
+                    mem_dc,
+                    rgb_to_colorref(if is_star_tip { COL_GITHUB_STAR_FILLED } else { COL_TEXT }),
+                );
                 draw_text_wrapped(mem_dc, title, tx + pad, ty + pad, tx + tw - pad, ty + pad + title_h);
                 SelectObject(mem_dc, self.font_small);
                 SetTextColor(mem_dc, rgb_to_colorref(COL_MUTED));
@@ -2187,6 +2550,91 @@ impl AppState {
                     tx + tw - pad,
                     ty + th - pad,
                 );
+            } else {
+                self.tip_rect = None;
+            }
+
+            // 2b. One-click Yes / No mod installer card at bottom-left of map (when runner lacks live mods).
+            if !self.install_targets.is_empty() {
+                let pad = self.scaled(10);
+                let btn_h = self.scaled(26);
+                let gap = self.scaled(6);
+                let max_cw = (mw - self.scaled(16)).max(self.scaled(200));
+                let cw = self.scaled(370).min(max_cw);
+                let inner_w = (cw - pad * 2).max(self.scaled(140));
+                let title = "Install Live Mods Automatically?";
+                let places: Vec<String> = self
+                    .install_targets
+                    .iter()
+                    .map(|p| p.parent().unwrap_or(p).display().to_string())
+                    .collect();
+                let need_sync = self
+                    .install_targets
+                    .iter()
+                    .any(|s| !s.join("gtavimap_sync.luau").is_file());
+                let need_asi = !EMBEDDED_ROUTE_ASI.is_empty()
+                    && self.install_targets.iter().any(|s| {
+                        s.parent().is_some_and(|p| {
+                            let pl = p.join("plugins");
+                            pl.is_dir() && !pl.join("gtavimap_route.asi").is_file()
+                        })
+                    });
+                let what = match (need_sync, need_asi) {
+                    (true, true) => "gtavimap_sync.luau & gtavimap_route.asi",
+                    (true, false) => "gtavimap_sync.luau",
+                    (false, true) => "gtavimap_route.asi",
+                    (false, false) => "live mod files",
+                };
+                let body = format!(
+                    "Create {what} in {} for live tracking, double-click waypoints, and Fastest GPS.",
+                    places.join(", ")
+                );
+                SelectObject(mem_dc, self.font_bold);
+                let title_h = measure_wrapped_height(mem_dc, title, inner_w).max(self.scaled(18));
+                SelectObject(mem_dc, self.font_small);
+                let body_h = measure_wrapped_height(mem_dc, &body, inner_w).max(self.scaled(28));
+                let ch = pad + title_h + gap + body_h + gap + btn_h + pad;
+                let cx = mx + self.scaled(8);
+                let cy = (my + mh - ch - self.scaled(8)).max(my + self.scaled(48));
+                fill_rect_rgb(mem_dc, cx, cy, cx + cw, cy + ch, 0x111622);
+                frame_rect_rgb(mem_dc, cx, cy, cx + cw, cy + ch, COL_BTN_ACTIVE);
+                SelectObject(mem_dc, self.font_bold);
+                SetTextColor(mem_dc, rgb_to_colorref(COL_TEXT));
+                draw_text_wrapped(mem_dc, title, cx + pad, cy + pad, cx + cw - pad, cy + pad + title_h);
+                SelectObject(mem_dc, self.font_small);
+                SetTextColor(mem_dc, rgb_to_colorref(COL_MUTED));
+                draw_text_wrapped(
+                    mem_dc,
+                    &body,
+                    cx + pad,
+                    cy + pad + title_h + gap,
+                    cx + cw - pad,
+                    cy + pad + title_h + gap + body_h,
+                );
+                let by = cy + ch - pad - btn_h;
+                let yes_btn = BtnRect {
+                    id: 0,
+                    x: cx + pad,
+                    y: by,
+                    w: self.scaled(96),
+                    h: btn_h,
+                    label: "Yes, Install",
+                };
+                let no_btn = BtnRect {
+                    id: 0,
+                    x: yes_btn.x + yes_btn.w + self.scaled(8),
+                    y: by,
+                    w: self.scaled(56),
+                    h: btn_h,
+                    label: "No",
+                };
+                draw_button(mem_dc, yes_btn, true, self.font_small);
+                draw_button(mem_dc, no_btn, false, self.font_small);
+                self.install_yes_btn = Some(yes_btn);
+                self.install_no_btn = Some(no_btn);
+            } else {
+                self.install_yes_btn = None;
+                self.install_no_btn = None;
             }
 
             // 3. Hover tooltip card over map
@@ -2748,6 +3196,80 @@ unsafe fn draw_button(hdc: HDC, b: BtnRect, active: bool, font: HFONT) {
     draw_text_line(hdc, b.label, b.x, b.y, b.x + b.w, b.y + b.h, DT_CENTER);
 }
 
+/// Draw the GitHub star toolbar button: muted `#8b949e` outline when unstarred,
+/// filled Primer Dark `#eac54f` yellow when starred.
+unsafe fn draw_star_button(hdc: HDC, b: BtnRect, starred: bool) {
+    fill_rect_rgb(hdc, b.x, b.y, b.x + b.w, b.y + b.h, COL_BTN);
+    frame_rect_rgb(
+        hdc,
+        b.x,
+        b.y,
+        b.x + b.w,
+        b.y + b.h,
+        if starred { COL_GITHUB_STAR_FILLED } else { COL_BORDER },
+    );
+    let cx = b.x as f64 + b.w as f64 * 0.5;
+    let cy = b.y as f64 + b.h as f64 * 0.52;
+    let outer_r = (b.w.min(b.h) as f64 * 0.34).max(5.0);
+    let inner_r = outer_r * 0.44;
+    let mut pts = [POINT { x: 0, y: 0 }; 10];
+    for (i, pt) in pts.iter_mut().enumerate() {
+        let angle = -std::f64::consts::FRAC_PI_2 + (i as f64) * (std::f64::consts::PI / 5.0);
+        let r = if i % 2 == 0 { outer_r } else { inner_r };
+        pt.x = (cx + r * angle.cos()).round() as i32;
+        pt.y = (cy + r * angle.sin()).round() as i32;
+    }
+    let color = rgb_to_colorref(if starred {
+        COL_GITHUB_STAR_FILLED
+    } else {
+        COL_GITHUB_STAR_OUTLINE
+    });
+    let pen = CreatePen(PS_SOLID as i32, if starred { 1 } else { 2 }, color);
+    let old_pen = SelectObject(hdc, pen as HGDIOBJ);
+    if starred {
+        let brush = CreateSolidBrush(color);
+        let old_brush = SelectObject(hdc, brush as HGDIOBJ);
+        Polygon(hdc, pts.as_ptr(), pts.len() as i32);
+        SelectObject(hdc, old_brush);
+        DeleteObject(brush as HGDIOBJ);
+    } else {
+        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        Polygon(hdc, pts.as_ptr(), pts.len() as i32);
+        SelectObject(hdc, old_brush);
+    }
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen as HGDIOBJ);
+}
+
+/// Upward callout triangle anchored on the top border of a tip card at `(tip_x, card_y)`.
+unsafe fn draw_up_pointer(hdc: HDC, tip_x: i32, card_y: i32, h: i32, fill_rgb: u32, border_rgb: u32) {
+    let fill_pts = [
+        POINT { x: tip_x, y: card_y - h },
+        POINT { x: tip_x - h, y: card_y + 1 },
+        POINT { x: tip_x + h, y: card_y + 1 },
+    ];
+    let fill_pen = CreatePen(PS_SOLID as i32, 1, rgb_to_colorref(fill_rgb));
+    let fill_brush = CreateSolidBrush(rgb_to_colorref(fill_rgb));
+    let old_pen = SelectObject(hdc, fill_pen as HGDIOBJ);
+    let old_brush = SelectObject(hdc, fill_brush as HGDIOBJ);
+    Polygon(hdc, fill_pts.as_ptr(), 3);
+    SelectObject(hdc, old_brush);
+    DeleteObject(fill_brush as HGDIOBJ);
+    SelectObject(hdc, old_pen);
+    DeleteObject(fill_pen as HGDIOBJ);
+
+    let border_pen = CreatePen(PS_SOLID as i32, 1, rgb_to_colorref(border_rgb));
+    let old_pen = SelectObject(hdc, border_pen as HGDIOBJ);
+    let outline = [
+        POINT { x: tip_x - h, y: card_y },
+        POINT { x: tip_x, y: card_y - h },
+        POINT { x: tip_x + h, y: card_y },
+    ];
+    Polyline(hdc, outline.as_ptr(), 3);
+    SelectObject(hdc, old_pen);
+    DeleteObject(border_pen as HGDIOBJ);
+}
+
 unsafe fn draw_text_line(hdc: HDC, s: &str, l: i32, t: i32, r: i32, b: i32, flags: u32) {
     let mut rc = RECT { left: l, top: t, right: r, bottom: b };
     let w = to_wide(s);
@@ -2803,6 +3325,45 @@ fn waypoint_script(gx: f64, gy: f64, clear: bool) -> String {
             &format!("local WAYPOINT_Y = {gy:.1}"),
             1,
         )
+}
+
+/// Write missing `gtavimap_sync.luau` (and embedded `gtavimap_route.asi` when non-empty)
+/// into each detected runner's `scripts\` / sibling `plugins\` folder without overwriting existing files.
+fn install_mods_to_targets(targets: &[PathBuf], asi_bytes: &[u8]) -> Result<(usize, usize), String> {
+    let mut written = 0usize;
+    let mut asi_written = 0usize;
+    for scripts in targets {
+        let sync_dst = scripts.join("gtavimap_sync.luau");
+        if !sync_dst.is_file() {
+            let tmp = scripts.join("gtavimap_sync.luau.tmp");
+            std::fs::write(&tmp, EMBEDDED_SYNC_LUAU)
+                .map_err(|e| format!("{}: {e}", sync_dst.display()))?;
+            if let Err(e) = std::fs::rename(&tmp, &sync_dst) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("{}: {e}", sync_dst.display()));
+            }
+            written += 1;
+        }
+        if !asi_bytes.is_empty() {
+            if let Some(plugins) = scripts.parent().map(|p| p.join("plugins")) {
+                if plugins.is_dir() {
+                    let asi_dst = plugins.join("gtavimap_route.asi");
+                    if !asi_dst.is_file() {
+                        let tmp = plugins.join("gtavimap_route.asi.tmp");
+                        std::fs::write(&tmp, asi_bytes)
+                            .map_err(|e| format!("{}: {e}", asi_dst.display()))?;
+                        if let Err(e) = std::fs::rename(&tmp, &asi_dst) {
+                            let _ = std::fs::remove_file(&tmp);
+                            return Err(format!("{}: {e}", asi_dst.display()));
+                        }
+                        written += 1;
+                        asi_written += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok((written, asi_written))
 }
 
 /// Atomically replace the bridge script (temp file plus rename in the same
@@ -3101,6 +3662,11 @@ unsafe fn prompt_preset_name(
 unsafe fn run_click_action(hwnd: HWND, cell: &RefCell<AppState>, action: ClickAction) {
     match action {
         ClickAction::None => {}
+        ClickAction::OpenUrl(url) => {
+            let op = to_wide("open");
+            let target = to_wide(url);
+            ShellExecuteW(hwnd, op.as_ptr(), target.as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL);
+        }
         ClickAction::AimMenu { x, y, aim_camera, compass_rotate } => {
             let mut pt = POINT { x, y };
             let cam_txt = to_wide("Track camera");
@@ -3456,8 +4022,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             KillTimer(hwnd, IDT_LIVE_POLL);
             {
                 if let Ok(mut state) = cell.try_borrow_mut() {
-                    if state.show_follow_tip {
+                    if state.show_follow_tip || state.tip_step.is_some() {
                         state.seen_follow_tip = true;
+                        state.seen_tips_v2 = true;
+                        if matches!(state.tip_step, Some(TIP_STAR_REMINDER | TIP_STAR_THANKS_2ND)) {
+                            state.seen_star_reminder = true;
+                        }
                     }
                     state.save_progress();
                     state.tiles.shutdown();
@@ -3536,6 +4106,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_TIMER => {
             if wparam == IDT_LIVE_POLL {
                 let mut dirty = state.live.poll();
+                if state.live.game_running && !state.was_game_running {
+                    state.was_game_running = true;
+                    state.refresh_install_prompt();
+                    dirty = true;
+                } else if !state.live.game_running {
+                    state.was_game_running = false;
+                }
                 // The game's own destination wins over the pin we last sent:
                 // adopt whatever the mod reports (within a metre of rounding),
                 // including a cleared destination set inside the game.
@@ -3548,8 +4125,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     if state.trail.record(pu, pv) {
                         dirty = true;
                     }
-                    if state.show_follow_tip {
-                        state.dismiss_follow_tip();
+                    if state.active_tip_step() == Some(TIP_FOLLOW) {
+                        state.show_follow_tip = false;
+                        state.seen_follow_tip = true;
+                        state.tip_step = if state.seen_tips_v2 { None } else { Some(TIP_WAYPOINT) };
+                        state.tip_rect = None;
+                        state.save_progress();
+                        dirty = true;
                     }
                     // Auto-enable Follow once per live gameplay session (startup or game launch).
                     if !state.auto_followed_session {
@@ -3829,7 +4411,8 @@ fn main() {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
     let progress_path = exe_dir.join("progress.json");
-    let (progress, load_warning) = UserProgress::load(&progress_path);
+    let (mut progress, load_warning) = UserProgress::load(&progress_path);
+    apply_one_time_onboarding_reset(&mut progress);
     icons::set_new_icons(progress.new_icons);
 
     let client = Arc::new(HttpClient::new().expect("WinHTTP init failed"));
@@ -4035,6 +4618,18 @@ fn main() {
         auto_followed_session: false,
         show_follow_tip: false,
         seen_follow_tip: progress.seen_follow_tip,
+        seen_tips_v2: progress.seen_tips_v2,
+        open_count: progress.open_count.saturating_add(1),
+        github_starred: progress.github_starred,
+        seen_star_reminder: progress.seen_star_reminder,
+        declined_mod_install: progress.declined_mod_install,
+        onboarding_rev: progress.onboarding_rev,
+        install_targets: Vec::new(),
+        install_yes_btn: None,
+        install_no_btn: None,
+        was_game_running: false,
+        tip_step: None,
+        tip_rect: None,
         save_bridge: Arc::new(Mutex::new(None)),
         save_crypto: Arc::new(Mutex::new(None)),
         pending_save_sync: Arc::new(Mutex::new(None)),
@@ -4053,6 +4648,7 @@ fn main() {
         custom_pins: progress.custom_pins.clone(),
         auto_open: progress.auto_open,
         compass_rotate: progress.compass_rotate,
+        fastest_game_gps: progress.fastest_game_gps,
         new_icons: progress.new_icons,
         compass_tween: None,
         compass_last_tick: None,
@@ -4074,10 +4670,12 @@ fn main() {
         rows_cache: None,
     });
 
+    let _ = state.live.write_fastest_gps_setting(state.fastest_game_gps);
     state.live.poll();
     if let Some(ref p) = state.live.player.clone() {
         state.trail.record(p.u, p.v);
     }
+    let player_live = state.live.player.is_some();
     if let Some(ref p) = state.live.player {
         state.auto_followed_session = true;
         state.follow_player = true;
@@ -4087,9 +4685,19 @@ fn main() {
             state.cam.zoom = 13.5;
         }
         state.cam.clamp();
-    } else if !state.seen_follow_tip {
-        state.show_follow_tip = true;
     }
+    state.tip_step = startup_tip_step(
+        player_live,
+        state.seen_follow_tip,
+        state.seen_tips_v2,
+        state.open_count,
+        state.github_starred,
+        state.seen_star_reminder,
+    );
+    state.show_follow_tip = state.tip_step == Some(TIP_FOLLOW);
+    state.was_game_running = state.live.game_running;
+    state.refresh_install_prompt();
+    state.save_progress();
     state.update_compass_rotation(None);
     state.layout_controls();
     state.start_data_load(false);
@@ -4157,6 +4765,10 @@ fn main() {
                     {
                         state.idle_trimmed = true;
                         state.last_idle_trim = Some(now);
+                        // Release transient render buffers while idle in the background; WM_PAINT rebuilds them on return.
+                        state.frame_buffer = None;
+                        state.rows_cache = None;
+                        state.canvas.release_scratch();
                         trim_now = true;
                     }
                 }
@@ -4490,8 +5102,10 @@ mod font_scale_tests {
             BTN_NEAREST,
             BTN_AUTO_OPEN,
             BTN_AIM_MODE,
+            BTN_FASTEST_GPS,
+            BTN_GITHUB_STAR,
         ]);
-        // All 6 fit on the first row at 1280px with a 336px sidebar.
+        // All 8 fit on the first row at 1280px with a 336px sidebar.
         assert!(wide.iter().all(|b| b.y == 8));
         assert_eq!(wide[0].x, 344);
         assert_eq!(wide[1].x, 344 + 28 + 6);
@@ -4574,6 +5188,8 @@ mod font_scale_tests {
             "Nearest (N)",
             "Auto-open (A)",
             "Player \u{25BE}",
+            "Fastest GPS",
+            "",
         ]);
         let ids: HashSet<u32> = btns.iter().map(|b| b.id).collect();
         assert_eq!(ids.len(), btns.len());
@@ -4717,6 +5333,18 @@ mod state_tests {
             auto_followed_session: false,
             show_follow_tip: false,
             seen_follow_tip: false,
+            seen_tips_v2: true,
+            open_count: 1,
+            github_starred: false,
+            seen_star_reminder: false,
+            declined_mod_install: true,
+            onboarding_rev: ONBOARDING_REV,
+            install_targets: Vec::new(),
+            install_yes_btn: None,
+            install_no_btn: None,
+            was_game_running: false,
+            tip_step: None,
+            tip_rect: None,
             save_bridge: Arc::new(Mutex::new(None)),
             save_crypto: Arc::new(Mutex::new(None)),
             pending_save_sync: Arc::new(Mutex::new(None)),
@@ -4736,6 +5364,7 @@ mod state_tests {
             custom_pins: Vec::new(),
             auto_open: false,
             compass_rotate: false,
+            fastest_game_gps: false,
             new_icons: false,
             compass_tween: None,
             compass_last_tick: None,
@@ -5514,11 +6143,11 @@ mod state_tests {
         st.set_waypoint(1.0, 2.0);
         assert_eq!(st.waypoint, None);
         assert!(st.pending_waypoint.is_none());
-        assert!(st.loading_msg.contains("needs the GTAVIMap VISE mod"), "{}", st.loading_msg);
+        assert!(st.loading_msg.contains("needs gtavimap_route.asi"), "{}", st.loading_msg);
         st.waypoint = Some((5.0, 6.0));
         st.clear_waypoint();
         assert_eq!(st.waypoint, None);
-        assert!(st.loading_msg.contains("needs the GTAVIMap VISE mod"));
+        assert!(st.loading_msg.contains("needs gtavimap_route.asi"));
 
         // Compass toggle snaps to the direct camera while following and saves state.
         st.follow_player = true;
@@ -5548,6 +6177,19 @@ mod state_tests {
         assert_eq!(st.loading_msg, "Compass off: north up");
         let (prog, _) = UserProgress::load(&st.progress_path);
         assert!(!prog.compass_rotate);
+
+        // Fastest GPS toggle writes the plugin config file and persists in progress.json.
+        let cfg_path = st.exe_dir.join("route_cfg.txt");
+        st.live.test_set_route_cfg_path(cfg_path.clone());
+        let fastest_btn = *st.map_buttons().iter().find(|b| b.id == BTN_FASTEST_GPS).unwrap();
+        st.handle_click(fastest_btn.x + 4, fastest_btn.y + 4, false);
+        assert!(st.fastest_game_gps);
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap().trim(), "1");
+        let (prog, _) = UserProgress::load(&st.progress_path);
+        assert!(prog.fastest_game_gps);
+        st.handle_click(fastest_btn.x + 4, fastest_btn.y + 4, false);
+        assert!(!st.fastest_game_gps);
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap().trim(), "0");
 
         // Full progress round-trip through save_progress.
         st.collected = ["a", "b"].into_iter().map(String::from).collect();
@@ -5602,6 +6244,107 @@ mod state_tests {
         assert!(!st.show_follow_tip && st.seen_follow_tip);
         let (p, _) = UserProgress::load(&st.progress_path);
         assert!(p.seen_follow_tip);
+
+        // Multi-step onboarding tour: Follow -> Waypoint -> Fastest GPS -> Star -> Thanks.
+        st.show_follow_tip = true;
+        st.seen_follow_tip = false;
+        st.seen_tips_v2 = false;
+        st.github_starred = false;
+        st.seen_star_reminder = false;
+        st.open_count = 1;
+        st.tip_step = Some(TIP_FOLLOW);
+        st.tip_rect = Some((100, 100, 400, 200));
+        assert!(matches!(st.handle_click(150, 150, false), ClickAction::None));
+        assert_eq!(st.tip_step, Some(TIP_WAYPOINT));
+        st.tip_rect = Some((100, 100, 400, 200));
+        assert!(matches!(st.handle_click(150, 150, false), ClickAction::None));
+        assert_eq!(st.tip_step, Some(TIP_FASTEST_GPS));
+        st.tip_rect = Some((100, 100, 400, 200));
+        assert!(matches!(st.handle_click(150, 150, false), ClickAction::None));
+        assert_eq!(st.tip_step, Some(TIP_STAR));
+        st.tip_rect = Some((100, 100, 400, 200));
+        assert!(matches!(st.handle_click(150, 150, false), ClickAction::OpenUrl(GITHUB_REPO_URL)));
+        assert!(st.github_starred);
+        assert_eq!(st.tip_step, Some(TIP_STAR_THANKS));
+        assert!(st.seen_tips_v2);
+        // Clicking anywhere dismisses the thank-you card.
+        assert!(matches!(st.handle_click(50, 50, false), ClickAction::None));
+        assert_eq!(st.tip_step, None);
+        // Second open: unstarred shows one-time reminder; starred shows 2nd thank-you; 3rd open shows nothing.
+        assert_eq!(startup_tip_step(true, true, true, 2, false, false), Some(TIP_STAR_REMINDER));
+        assert_eq!(startup_tip_step(true, true, true, 2, true, false), Some(TIP_STAR_THANKS_2ND));
+        assert_eq!(startup_tip_step(true, true, true, 2, false, true), None);
+        assert_eq!(startup_tip_step(true, true, true, 3, false, false), None);
+
+        // One-time upgrade reset keyed by ONBOARDING_REV: resets legacy/dev users once
+        // while keeping collected pins; future versions with same rev are unaffected.
+        let mut legacy: UserProgress = serde_json::from_str(
+            r#"{"collected":["card-1"],"seen_follow_tip":true,"open_count":5}"#,
+        )
+        .unwrap();
+        apply_one_time_onboarding_reset(&mut legacy);
+        assert_eq!(legacy.onboarding_rev, ONBOARDING_REV);
+        assert_eq!(legacy.open_count, 0);
+        assert!(!legacy.seen_follow_tip && !legacy.seen_tips_v2 && !legacy.seen_star_reminder);
+        assert!(legacy.collected.contains("card-1"));
+        legacy.open_count = 1;
+        legacy.seen_follow_tip = true;
+        legacy.seen_tips_v2 = true;
+        legacy.seen_star_reminder = true;
+        apply_one_time_onboarding_reset(&mut legacy);
+        assert_eq!(legacy.open_count, 1);
+        assert!(legacy.seen_follow_tip && legacy.seen_tips_v2 && legacy.seen_star_reminder);
+        // Clicking the star toolbar button directly during the 2nd-open reminder lights it up and thanks them.
+        st.open_count = 2;
+        st.github_starred = false;
+        st.seen_star_reminder = false;
+        st.tip_step = Some(TIP_STAR_REMINDER);
+        st.tip_rect = Some((100, 100, 400, 200));
+        let star_btn = st.map_buttons()[7];
+        assert!(matches!(
+            st.handle_click(star_btn.x + 4, star_btn.y + 4, false),
+            ClickAction::OpenUrl(GITHUB_REPO_URL)
+        ));
+        assert!(st.github_starred && st.seen_star_reminder);
+        assert_eq!(st.tip_step, Some(TIP_STAR_THANKS_2ND));
+
+        // One-click Yes / No mod installer card: Yes installs sync + embedded asi without overwriting;
+        // No dismisses permanently in progress.json.
+        let runner = st.exe_dir.join("RunnerTest");
+        std::fs::create_dir_all(runner.join("scripts")).unwrap();
+        std::fs::create_dir_all(runner.join("plugins")).unwrap();
+        st.declined_mod_install = false;
+        st.install_targets = vec![runner.join("scripts")];
+        st.accept_mod_install(b"FAKEASI");
+        assert!(st.install_targets.is_empty());
+        assert!(runner.join("scripts").join("gtavimap_sync.luau").is_file());
+        assert_eq!(
+            std::fs::read(runner.join("plugins").join("gtavimap_route.asi")).unwrap(),
+            b"FAKEASI"
+        );
+        // Existing files are never overwritten.
+        std::fs::write(runner.join("plugins").join("gtavimap_route.asi"), b"KEEP").unwrap();
+        assert_eq!(install_mods_to_targets(&[runner.join("scripts")], b"NEW").unwrap(), (0, 0));
+        assert_eq!(
+            std::fs::read(runner.join("plugins").join("gtavimap_route.asi")).unwrap(),
+            b"KEEP"
+        );
+        // Direct waypoint command path when route plugin is installed.
+        let wp_cmd = st.exe_dir.join("wp_cmd.txt");
+        st.live.test_set_waypoint_cmd_path(wp_cmd.clone());
+        st.live.test_set_mod_roots(None, Some(runner.clone()));
+        st.set_waypoint(321.5, -654.2);
+        assert!(std::fs::read_to_string(&wp_cmd).unwrap().contains(" set 321.5 -654.2"));
+        st.clear_waypoint();
+        assert!(std::fs::read_to_string(&wp_cmd).unwrap().contains(" clear"));
+        // Clicking No persists declined_mod_install.
+        st.install_targets = vec![runner.join("scripts")];
+        st.install_no_btn = Some(BtnRect { id: 0, x: 400, y: 400, w: 56, h: 26, label: "No" });
+        st.tip_step = None;
+        st.handle_click(410, 410, false);
+        assert!(st.declined_mod_install && st.install_targets.is_empty());
+        let (p, _) = UserProgress::load(&st.progress_path);
+        assert!(p.declined_mod_install);
         st.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&st.exe_dir);
 
