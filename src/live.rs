@@ -506,9 +506,9 @@ impl LiveTracker {
     }
 
     /// Existing VISE `scripts\` folders (across detected LarpCity & VODKA installs)
-    /// that are missing `gtavimap_sync.luau`, or (when `has_route_asi` is true)
-    /// missing the sibling `plugins\gtavimap_route.asi`.
-    pub fn missing_script_targets(&self, has_route_asi: bool) -> Vec<PathBuf> {
+    /// that are missing `gtavimap_sync.luau`, or (when `expected_asi` is non-empty)
+    /// have a missing or outdated sibling `plugins\gtavimap_route.asi`.
+    pub fn missing_script_targets(&self, expected_asi: &[u8]) -> Vec<PathBuf> {
         let mut roots: Vec<PathBuf> = Vec::new();
         if let Some(r) = self.larp_root.as_ref() {
             roots.push(r.clone());
@@ -521,7 +521,7 @@ impl LiveTracker {
             roots.push(l.join("larp"));
             roots.push(l.join("vodka"));
         }
-        find_missing_script_targets(&roots, has_route_asi)
+        find_missing_script_targets(&roots, expected_asi)
     }
 
     /// Where the installed waypoint bridge script lives, beside the sync mod's storage.
@@ -855,8 +855,9 @@ fn parse_mod_cam_yaw_value(v: &serde_json::Value) -> Option<f64> {
 }
 
 /// Scan candidate runner roots for existing VISE `scripts\` directories missing
-/// `gtavimap_sync.luau` or (when `has_route_asi` is true) sibling `plugins\gtavimap_route.asi`.
-pub(crate) fn find_missing_script_targets(roots: &[PathBuf], has_route_asi: bool) -> Vec<PathBuf> {
+/// `gtavimap_sync.luau` or (when `expected_asi` is non-empty) a missing or outdated
+/// sibling `plugins\gtavimap_route.asi`.
+pub(crate) fn find_missing_script_targets(roots: &[PathBuf], expected_asi: &[u8]) -> Vec<PathBuf> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for root in roots {
@@ -873,12 +874,15 @@ pub(crate) fn find_missing_script_targets(roots: &[PathBuf], has_route_asi: bool
                 continue;
             }
             let missing_sync = !scripts.join("gtavimap_sync.luau").is_file();
-            let missing_asi = has_route_asi
+            let needs_asi = !expected_asi.is_empty()
                 && scripts.parent().is_some_and(|p| {
                     let plugins = p.join("plugins");
-                    plugins.is_dir() && !plugins.join("gtavimap_route.asi").is_file()
+                    if !plugins.is_dir() {
+                        return false;
+                    }
+                    fs::read(plugins.join("gtavimap_route.asi")).ok().as_deref() != Some(expected_asi)
                 });
-            if missing_sync || missing_asi {
+            if missing_sync || needs_asi {
                 out.push(scripts);
             }
         }
@@ -2001,12 +2005,16 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         fs::create_dir_all(larp.join("bin").join("scripts")).unwrap();
         // Larp already has sync script; Vodka is missing it.
         fs::write(larp.join("bin").join("scripts").join("gtavimap_sync.luau"), b"--").unwrap();
-        let found = find_missing_script_targets(&[vodka.clone(), vodka.clone(), larp.clone()], false);
+        let found = find_missing_script_targets(&[vodka.clone(), vodka.clone(), larp.clone()], &[]);
         assert_eq!(found, vec![vodka.join("scripts")]);
-        // Once Vodka has gtavimap_sync.luau, it is only flagged if has_route_asi is true and plugins lacks it.
+        // Once Vodka has gtavimap_sync.luau, it is flagged when plugins lacks gtavimap_route.asi or has an older build.
         fs::write(vodka.join("scripts").join("gtavimap_sync.luau"), b"--").unwrap();
-        assert!(find_missing_script_targets(&[vodka.clone()], false).is_empty());
-        assert_eq!(find_missing_script_targets(&[vodka.clone()], true), vec![vodka.join("scripts")]);
+        assert!(find_missing_script_targets(&[vodka.clone()], &[]).is_empty());
+        assert_eq!(find_missing_script_targets(&[vodka.clone()], b"ASI_V2"), vec![vodka.join("scripts")]);
+        fs::write(vodka.join("plugins").join("gtavimap_route.asi"), b"ASI_V1").unwrap();
+        assert_eq!(find_missing_script_targets(&[vodka.clone()], b"ASI_V2"), vec![vodka.join("scripts")]);
+        fs::write(vodka.join("plugins").join("gtavimap_route.asi"), b"ASI_V2").unwrap();
+        assert!(find_missing_script_targets(&[vodka.clone()], b"ASI_V2").is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

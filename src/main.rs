@@ -1410,7 +1410,7 @@ impl AppState {
             self.install_no_btn = None;
             return;
         }
-        self.install_targets = self.live.missing_script_targets(!EMBEDDED_ROUTE_ASI.is_empty());
+        self.install_targets = self.live.missing_script_targets(EMBEDDED_ROUTE_ASI);
         if self.install_targets.is_empty() {
             self.install_yes_btn = None;
             self.install_no_btn = None;
@@ -2576,7 +2576,9 @@ impl AppState {
                     && self.install_targets.iter().any(|s| {
                         s.parent().is_some_and(|p| {
                             let pl = p.join("plugins");
-                            pl.is_dir() && !pl.join("gtavimap_route.asi").is_file()
+                            pl.is_dir()
+                                && std::fs::read(pl.join("gtavimap_route.asi")).ok().as_deref()
+                                    != Some(EMBEDDED_ROUTE_ASI)
                         })
                     });
                 let what = match (need_sync, need_asi) {
@@ -2586,7 +2588,7 @@ impl AppState {
                     (false, false) => "live mod files",
                 };
                 let body = format!(
-                    "Create {what} in {} for live tracking, double-click waypoints, and Fastest GPS.",
+                    "Install or update {what} in {} for live tracking, double-click waypoints, and Fastest GPS.",
                     places.join(", ")
                 );
                 SelectObject(mem_dc, self.font_bold);
@@ -3327,8 +3329,8 @@ fn waypoint_script(gx: f64, gy: f64, clear: bool) -> String {
         )
 }
 
-/// Write missing `gtavimap_sync.luau` (and embedded `gtavimap_route.asi` when non-empty)
-/// into each detected runner's `scripts\` / sibling `plugins\` folder without overwriting existing files.
+/// Write missing `gtavimap_sync.luau` (never overwriting an existing script) and
+/// install or update `gtavimap_route.asi` when embedded bytes differ from disk.
 fn install_mods_to_targets(targets: &[PathBuf], asi_bytes: &[u8]) -> Result<(usize, usize), String> {
     let mut written = 0usize;
     let mut asi_written = 0usize;
@@ -3348,13 +3350,14 @@ fn install_mods_to_targets(targets: &[PathBuf], asi_bytes: &[u8]) -> Result<(usi
             if let Some(plugins) = scripts.parent().map(|p| p.join("plugins")) {
                 if plugins.is_dir() {
                     let asi_dst = plugins.join("gtavimap_route.asi");
-                    if !asi_dst.is_file() {
+                    let up_to_date = std::fs::read(&asi_dst).ok().as_deref() == Some(asi_bytes);
+                    if !up_to_date {
                         let tmp = plugins.join("gtavimap_route.asi.tmp");
                         std::fs::write(&tmp, asi_bytes)
                             .map_err(|e| format!("{}: {e}", asi_dst.display()))?;
                         if let Err(e) = std::fs::rename(&tmp, &asi_dst) {
                             let _ = std::fs::remove_file(&tmp);
-                            return Err(format!("{}: {e}", asi_dst.display()));
+                            return Err(format!("Close the game first to update {}: {e}", asi_dst.display()));
                         }
                         written += 1;
                         asi_written += 1;
@@ -6322,13 +6325,19 @@ mod state_tests {
             std::fs::read(runner.join("plugins").join("gtavimap_route.asi")).unwrap(),
             b"FAKEASI"
         );
-        // Existing files are never overwritten.
-        std::fs::write(runner.join("plugins").join("gtavimap_route.asi"), b"KEEP").unwrap();
-        assert_eq!(install_mods_to_targets(&[runner.join("scripts")], b"NEW").unwrap(), (0, 0));
+        // Existing gtavimap_sync.luau is never overwritten; outdated gtavimap_route.asi updates in place.
+        std::fs::write(runner.join("scripts").join("gtavimap_sync.luau"), b"KEEP_SYNC").unwrap();
+        assert_eq!(install_mods_to_targets(&[runner.join("scripts")], b"NEW_ASI").unwrap(), (1, 1));
+        assert_eq!(
+            std::fs::read(runner.join("scripts").join("gtavimap_sync.luau")).unwrap(),
+            b"KEEP_SYNC"
+        );
         assert_eq!(
             std::fs::read(runner.join("plugins").join("gtavimap_route.asi")).unwrap(),
-            b"KEEP"
+            b"NEW_ASI"
         );
+        // Identical gtavimap_route.asi is a no-op.
+        assert_eq!(install_mods_to_targets(&[runner.join("scripts")], b"NEW_ASI").unwrap(), (0, 0));
         // Direct waypoint command path when route plugin is installed.
         let wp_cmd = st.exe_dir.join("wp_cmd.txt");
         st.live.test_set_waypoint_cmd_path(wp_cmd.clone());
