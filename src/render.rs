@@ -1205,13 +1205,14 @@ pub const fn rgb_to_colorref(rgb: u32) -> u32 {
     (b << 16) | (g << 8) | r
 }
 
-/// Project `player_uv` onto the closest route segment; if within ~45 m (`0.0028` UV),
+/// Project `player_uv` onto the closest route segment; if within 45 m,
 /// returns `(seg_idx, projected_point)` so `draw_gps_route` can start there with zero allocations.
 fn route_start_from_player(
     points_uv: &[(f64, f64)],
     player_uv: Option<(f64, f64)>,
 ) -> Option<(usize, (f64, f64))> {
-    const MAX_SNAP_UV2: f64 = 0.0028 * 0.0028; // ~45 m on 16384 m world
+    const MAX_SNAP_UV: f64 = 45.0 / crate::coords::WORLD_SIZE;
+    const MAX_SNAP_UV2: f64 = MAX_SNAP_UV * MAX_SNAP_UV;
     let (pu, pv) = player_uv?;
     let mut best: Option<(usize, f64, (f64, f64))> = None;
     for (i, seg) in points_uv.windows(2).enumerate() {
@@ -1940,6 +1941,24 @@ mod tests {
         assert_eq!(c.pixels[16 * 64 + 48], B, "top-right child samples parent top-right");
         assert_eq!(c.pixels[48 * 64 + 16], C, "bottom-left child samples parent bottom-left");
         assert_eq!(c.pixels[48 * 64 + 48], D, "bottom-right child samples parent bottom-right");
+    }
+
+    #[test]
+    fn gps_trim_radius_uses_world_metres() {
+        let (x, y) = crate::coords::uv_to_game(0.5, 0.5);
+        let route = [game_to_uv(x - 72.0, y), game_to_uv(x + 72.0, y)];
+        let cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 13.0, rotation: 0.0 };
+        let mut canvas = PixelCanvas::new();
+        canvas.resize(64, 64);
+
+        // At this zoom the route spans x=8..56. Only trim its left half when
+        // the player is within 45 metres, not when driving on a parallel road.
+        for (offset, trim) in [(44.0, true), (45.0, true), (46.0, false), (60.0, false)] {
+            canvas.fill(DAY_BG);
+            canvas.draw_gps_route(&cam, &route, Some(game_to_uv(x, y + offset)));
+            assert_eq!(canvas.pixels[32 * 64 + 16] == DAY_BG, trim, "{offset} m");
+            assert_eq!(canvas.pixels[32 * 64 + 48], 0x002E_E6C8);
+        }
     }
 
     #[test]
