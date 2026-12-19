@@ -761,6 +761,37 @@ impl PixelCanvas {
         }
     }
 
+    /// Draw highlighted gold markers for live spawned Randy's Wish List cars in the loaded area.
+    pub fn draw_wishlist_cars(&mut self, cam: &Camera, cars_xy: &[(f64, f64)]) {
+        if cars_xy.is_empty() {
+            return;
+        }
+        let w = self.width as f64;
+        let h = self.height as f64;
+        for &(gx, gy) in cars_xy {
+            let (u, v) = game_to_uv(gx, gy);
+            let (sx, sy) = cam.uv_to_viewport(u, v, w, h);
+            if sx < -16.0 || sy < -16.0 || sx > w + 16.0 || sy > h + 16.0 {
+                continue;
+            }
+            let cx = sx.round() as i32;
+            let cy = sy.round() as i32;
+            for dy in -11i32..=11 {
+                for dx in -11i32..=11 {
+                    let r2 = dx * dx + dy * dy;
+                    if r2 <= 49 {
+                        self.set_px(cx + dx, cy + dy, 0x00F5_B82E);
+                    } else if r2 <= 81 {
+                        self.set_px(cx + dx, cy + dy, 0x000F_172A);
+                    } else if r2 <= 121 {
+                        self.set_px(cx + dx, cy + dy, 0x00F5_B82E);
+                    }
+                }
+            }
+            icons::blit(&mut self.pixels, self.width, self.height, icons::icon_row("vehicle-request-randy"), 0, cx, cy);
+        }
+    }
+
     /// Draw live player position dot + directional facing arrow on top of map markers.
     pub fn draw_player(&mut self, cam: &Camera, p: &LivePlayer) {
         let w = self.width as f64;

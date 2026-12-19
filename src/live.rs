@@ -88,6 +88,25 @@ pub struct LivePickup {
     pub y: f64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveWishlistCar {
+    pub model: String,
+    pub name: String,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub dist_m: i32,
+    pub dir: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct LiveWishlistState {
+    pub unlocked: bool,
+    pub completed: bool,
+    pub delivered_models: HashSet<String>,
+    pub cars: Vec<LiveWishlistCar>,
+}
+
 pub struct LiveTracker {
     proc_handle: HANDLE,
     pid: u32,
@@ -115,6 +134,8 @@ pub struct LiveTracker {
     /// Ids the `gtavimap_sync.luau` VISE mod reports as done (robberies, stunts, gang ops, owned unique weapons).
     pub mod_done: HashSet<u32>,
     pub mod_done_dirty: bool,
+    /// Randy's Wish List live status and currently loaded cars reported by `gtavimap_sync.luau`.
+    pub mod_wishlist: Option<LiveWishlistState>,
     route_file: PathBuf,
     route_file_mtime: Option<SystemTime>,
     last_route_scan: Option<Instant>,
@@ -191,6 +212,7 @@ impl LiveTracker {
             mod_waypoint: None,
             mod_done: HashSet::new(),
             mod_done_dirty: false,
+            mod_wishlist: None,
             route_file: std::env::temp_dir().join("gtavimap_route_path.txt"),
             route_file_mtime: None,
             last_route_scan: None,
@@ -224,6 +246,7 @@ impl LiveTracker {
         self.cam_fwd_direct = false;
         self.mod_waypoint = None;
         self.mod_done.clear();
+        self.mod_wishlist = None;
         self.mod_file_mtime = None;
         self.route = None;
         self.route_file_mtime = None;
@@ -367,10 +390,20 @@ impl LiveTracker {
                                     }
                                 }
                             }
+                            let wl_next = if fresh { parse_mod_wishlist_value(&v) } else { None };
+                            if self.mod_wishlist != wl_next {
+                                self.mod_wishlist = wl_next;
+                                changed = true;
+                            }
                         }
                     }
                 }
+            } else if self.mod_wishlist.take().is_some() {
+                self.mod_file_mtime = None;
+                changed = true;
             }
+        } else if self.mod_wishlist.take().is_some() {
+            changed = true;
         }
 
         // 4. Fastest route polyline exported by gtavimap_route.asi (stat-checked at ~7 Hz).
@@ -506,9 +539,14 @@ impl LiveTracker {
     }
 
     /// Existing VISE `scripts\` folders (across detected LarpCity & VODKA installs)
-    /// that are missing `gtavimap_sync.luau`, or (when `expected_asi` is non-empty)
-    /// have a missing or outdated sibling `plugins\gtavimap_route.asi`.
-    pub fn missing_script_targets(&self, expected_asi: &[u8]) -> Vec<PathBuf> {
+    /// that have a missing or outdated `gtavimap_sync.luau`, or (when `expected_asi`
+    /// is non-empty) a missing or outdated sibling `plugins\gtavimap_route.asi`.
+    pub fn missing_script_targets(&self, expected_sync: &[u8], expected_asi: &[u8]) -> Vec<PathBuf> {
+        let roots = self.candidate_runner_roots();
+        find_missing_script_targets(&roots, expected_sync, expected_asi)
+    }
+
+    fn candidate_runner_roots(&self) -> Vec<PathBuf> {
         let mut roots: Vec<PathBuf> = Vec::new();
         if let Some(r) = self.larp_root.as_ref() {
             roots.push(r.clone());
@@ -521,7 +559,67 @@ impl LiveTracker {
             roots.push(l.join("larp"));
             roots.push(l.join("vodka"));
         }
-        find_missing_script_targets(&roots, expected_asi)
+        roots
+    }
+
+    /// Push Randy's Wish List config to every installed VISE `scripts\` directory
+    /// that already has `gtavimap_sync.luau` (never drops scripts into folders where
+    /// the user has not installed the sync mod).
+    pub fn write_wishlist_cfg(
+        &self,
+        enabled: bool,
+        unlocked: bool,
+        completed: bool,
+        snooze_seq: u32,
+        delivered: &[String],
+    ) {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        if let Some(scripts) = self
+            .mod_file
+            .as_ref()
+            .and_then(|f| f.parent())
+            .and_then(|d| d.parent())
+        {
+            if scripts.join("gtavimap_sync.luau").is_file() {
+                let key = scripts.to_string_lossy().to_ascii_lowercase();
+                if seen.insert(key) {
+                    dirs.push(scripts.to_path_buf());
+                }
+            }
+        }
+        for root in self.candidate_runner_roots() {
+            for scripts in [root.join("scripts"), root.join("bin").join("scripts")] {
+                if !scripts.join("gtavimap_sync.luau").is_file() {
+                    continue;
+                }
+                let key = scripts
+                    .canonicalize()
+                    .unwrap_or_else(|_| scripts.clone())
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                if seen.insert(key) {
+                    dirs.push(scripts);
+                }
+            }
+        }
+        if dirs.is_empty() {
+            return;
+        }
+        let body = format_wishlist_cfg_luau(enabled, unlocked, completed, snooze_seq, delivered);
+        for dir in dirs {
+            let path = dir.join("gtavimap_wishlist_cfg.luau");
+            if fs::read_to_string(&path).ok().as_deref() == Some(body.as_str()) {
+                continue;
+            }
+            let tmp = path.with_extension("tmp");
+            if fs::write(&tmp, &body).is_ok() {
+                if fs::rename(&tmp, &path).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                    let _ = fs::write(&path, &body);
+                }
+            }
+        }
     }
 
     /// Where the installed waypoint bridge script lives, beside the sync mod's storage.
@@ -854,10 +952,97 @@ fn parse_mod_cam_yaw_value(v: &serde_json::Value) -> Option<f64> {
     v.get("cam_yaw")?.as_str()?.parse::<f64>().ok().filter(|y| y.is_finite())
 }
 
+/// Parse Randy's Wish List live status + nearby spawned cars from `gtavimap_sync.json` `"wishlist_json"`.
+pub(crate) fn parse_mod_wishlist_value(v: &serde_json::Value) -> Option<LiveWishlistState> {
+    let raw = v.get("wishlist_json")?.as_str()?;
+    let doc: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let unlocked = doc.get("unlocked").and_then(|b| b.as_bool()).unwrap_or(false);
+    let completed = doc.get("completed").and_then(|b| b.as_bool()).unwrap_or(false);
+    let mut delivered_models = HashSet::new();
+    if let Some(arr) = doc.get("delivered").and_then(|a| a.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if !s.is_empty() {
+                    delivered_models.insert(s.to_string());
+                }
+            }
+        }
+    }
+    let mut cars = Vec::new();
+    if let Some(arr) = doc.get("cars").and_then(|a| a.as_array()) {
+        for c in arr {
+            let Some(model) = c.get("model").and_then(|s| s.as_str()) else { continue };
+            let Some(name) = c.get("name").and_then(|s| s.as_str()) else { continue };
+            let Some(x) = c.get("x").and_then(|n| n.as_f64()).filter(|n| n.is_finite()) else { continue };
+            let Some(y) = c.get("y").and_then(|n| n.as_f64()).filter(|n| n.is_finite()) else { continue };
+            let z = c.get("z").and_then(|n| n.as_f64()).filter(|n| n.is_finite()).unwrap_or(0.0);
+            let dist_m = c.get("dist").and_then(|n| n.as_i64()).unwrap_or(0).clamp(0, 99_999) as i32;
+            let dir = c.get("dir").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            cars.push(LiveWishlistCar {
+                model: model.to_string(),
+                name: name.to_string(),
+                x,
+                y,
+                z,
+                dist_m,
+                dir,
+            });
+        }
+    }
+    Some(LiveWishlistState {
+        unlocked,
+        completed,
+        delivered_models,
+        cars,
+    })
+}
+
+pub(crate) fn format_wishlist_cfg_luau(
+    enabled: bool,
+    unlocked: bool,
+    completed: bool,
+    snooze_seq: u32,
+    delivered: &[String],
+) -> String {
+    let mut sorted: Vec<&str> = delivered
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let del_lua = sorted
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "-- Auto-written by GTAVIMap.exe to sync Randy's Wish List radar settings.\n\
+         local CFG = {{ enabled = {}, unlocked = {}, completed = {}, snooze = {}, delivered = {{ {} }} }}\n\
+         if vise.events ~= nil and type(vise.events.emit) == \"function\" then\n\
+             vise.events.emit(\"gtavimap:wishlist_cfg\", CFG)\n\
+             if type(vise.events.on) == \"function\" then\n\
+                 vise.events.on(\"gtavimap:wishlist_sync_ready\", function()\n\
+                     vise.events.emit(\"gtavimap:wishlist_cfg\", CFG)\n\
+                 end)\n\
+             end\n\
+         end\n",
+        if enabled { "true" } else { "false" },
+        if unlocked { "true" } else { "false" },
+        if completed { "true" } else { "false" },
+        snooze_seq,
+        del_lua,
+    )
+}
+
 /// Scan candidate runner roots for existing VISE `scripts\` directories missing
-/// `gtavimap_sync.luau` or (when `expected_asi` is non-empty) a missing or outdated
-/// sibling `plugins\gtavimap_route.asi`.
-pub(crate) fn find_missing_script_targets(roots: &[PathBuf], expected_asi: &[u8]) -> Vec<PathBuf> {
+/// or running an outdated `gtavimap_sync.luau`, or (when `expected_asi` is non-empty)
+/// a missing or outdated sibling `plugins\gtavimap_route.asi`.
+pub(crate) fn find_missing_script_targets(
+    roots: &[PathBuf],
+    expected_sync: &[u8],
+    expected_asi: &[u8],
+) -> Vec<PathBuf> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for root in roots {
@@ -873,7 +1058,12 @@ pub(crate) fn find_missing_script_targets(roots: &[PathBuf], expected_asi: &[u8]
             if !seen.insert(key) {
                 continue;
             }
-            let missing_sync = !scripts.join("gtavimap_sync.luau").is_file();
+            let sync_path = scripts.join("gtavimap_sync.luau");
+            let needs_sync = if expected_sync.is_empty() {
+                !sync_path.is_file()
+            } else {
+                fs::read(&sync_path).ok().as_deref() != Some(expected_sync)
+            };
             let needs_asi = !expected_asi.is_empty()
                 && scripts.parent().is_some_and(|p| {
                     let plugins = p.join("plugins");
@@ -882,7 +1072,7 @@ pub(crate) fn find_missing_script_targets(roots: &[PathBuf], expected_asi: &[u8]
                     }
                     fs::read(plugins.join("gtavimap_route.asi")).ok().as_deref() != Some(expected_asi)
                 });
-            if missing_sync || needs_asi {
+            if needs_sync || needs_asi {
                 out.push(scripts);
             }
         }
@@ -1895,6 +2085,47 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
     }
 
     #[test]
+    fn poll_clears_stale_wishlist_mod_state_and_missing_key() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_poll_wishlist_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gtavimap_sync.json");
+        let wl_json = r#"{"unlocked":true,"completed":true,"delivered":["dubsta"],"cars":[{"model":"dubsta","name":"Benefactor Dubsta","x":1.0,"y":2.0,"z":3.0,"dist":4,"dir":"N"}]}"#;
+        fs::write(&path, serde_json::json!({"wishlist_json": wl_json}).to_string()).unwrap();
+        let mut t = LiveTracker::new();
+        t.last_proc_scan = Some(Instant::now());
+        t.last_save_scan = Some(Instant::now());
+        t.mod_file = Some(path.clone());
+        t.session_started_at = Some(SystemTime::now() + Duration::from_secs(3600));
+        t.poll();
+        assert!(t.mod_wishlist.is_none(), "stale wishlist state must be ignored");
+
+        t.session_started_at = Some(SystemTime::UNIX_EPOCH);
+        t.mod_file_mtime = None;
+        assert!(t.poll());
+        let wl = t.mod_wishlist.clone().expect("fresh wishlist parsed");
+        assert!(wl.unlocked && wl.completed);
+        assert!(wl.delivered_models.contains("dubsta"));
+        assert_eq!(wl.cars.len(), 1);
+
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&path, r#"{"cam_yaw":"1.0"}"#).unwrap();
+        assert!(t.poll());
+        assert!(t.mod_wishlist.is_none(), "missing wishlist_json clears old state");
+
+        std::thread::sleep(Duration::from_millis(20));
+        t.mod_file_mtime = None;
+        fs::write(&path, serde_json::json!({"wishlist_json": wl_json}).to_string()).unwrap();
+        t.session_started_at = Some(SystemTime::UNIX_EPOCH);
+        assert!(t.poll());
+        assert!(t.mod_wishlist.is_some());
+        fs::remove_file(&path).unwrap();
+        assert!(t.poll());
+        assert!(t.mod_wishlist.is_none(), "missing mod storage clears old state");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn unattached_tracker_has_no_motion_sample() {
         assert!(LiveTracker::new().sample_motion().is_none());
     }
@@ -2005,16 +2236,45 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         fs::create_dir_all(larp.join("bin").join("scripts")).unwrap();
         // Larp already has sync script; Vodka is missing it.
         fs::write(larp.join("bin").join("scripts").join("gtavimap_sync.luau"), b"--").unwrap();
-        let found = find_missing_script_targets(&[vodka.clone(), vodka.clone(), larp.clone()], &[]);
+        let found = find_missing_script_targets(&[vodka.clone(), vodka.clone(), larp.clone()], &[], &[]);
         assert_eq!(found, vec![vodka.join("scripts")]);
-        // Once Vodka has gtavimap_sync.luau, it is flagged when plugins lacks gtavimap_route.asi or has an older build.
+        // Once Vodka has gtavimap_sync.luau, it is flagged when sync or plugins\gtavimap_route.asi is outdated.
         fs::write(vodka.join("scripts").join("gtavimap_sync.luau"), b"--").unwrap();
-        assert!(find_missing_script_targets(&[vodka.clone()], &[]).is_empty());
-        assert_eq!(find_missing_script_targets(&[vodka.clone()], b"ASI_V2"), vec![vodka.join("scripts")]);
+        assert!(find_missing_script_targets(&[vodka.clone()], &[], &[]).is_empty());
+        assert_eq!(find_missing_script_targets(&[vodka.clone()], b"--v2", &[]), vec![vodka.join("scripts")]);
+        fs::write(vodka.join("scripts").join("gtavimap_sync.luau"), b"--v2").unwrap();
+        assert!(find_missing_script_targets(&[vodka.clone()], b"--v2", &[]).is_empty());
+        assert_eq!(find_missing_script_targets(&[vodka.clone()], b"--v2", b"ASI_V2"), vec![vodka.join("scripts")]);
         fs::write(vodka.join("plugins").join("gtavimap_route.asi"), b"ASI_V1").unwrap();
-        assert_eq!(find_missing_script_targets(&[vodka.clone()], b"ASI_V2"), vec![vodka.join("scripts")]);
+        assert_eq!(find_missing_script_targets(&[vodka.clone()], b"--v2", b"ASI_V2"), vec![vodka.join("scripts")]);
         fs::write(vodka.join("plugins").join("gtavimap_route.asi"), b"ASI_V2").unwrap();
-        assert!(find_missing_script_targets(&[vodka.clone()], b"ASI_V2").is_empty());
+        assert!(find_missing_script_targets(&[vodka.clone()], b"--v2", b"ASI_V2").is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wishlist_mod_json_and_cfg_formatter_roundtrip() {
+        let v: serde_json::Value = serde_json::json!({
+            "wishlist_json": r#"{"unlocked":true,"completed":false,"delivered":["zorrusso"],"cars":[{"model":"italirsx","name":"Grotti Itali RSX","x":120.5,"y":-45.0,"z":12.0,"dist":140,"dir":"NE"}]}"#
+        });
+        let wl = parse_mod_wishlist_value(&v).expect("parsed wishlist");
+        assert!(wl.unlocked && !wl.completed);
+        assert!(wl.delivered_models.contains("zorrusso"));
+        assert_eq!(wl.cars.len(), 1);
+        assert_eq!(wl.cars[0].name, "Grotti Itali RSX");
+        assert_eq!(wl.cars[0].dist_m, 140);
+        assert_eq!(wl.cars[0].dir, "NE");
+
+        let lua = format_wishlist_cfg_luau(
+            true,
+            true,
+            false,
+            3,
+            &["dubsta".into(), "bad\"inj".into(), "zorrusso".into()],
+        );
+        assert!(lua.contains("enabled = true"));
+        assert!(lua.contains("snooze = 3"));
+        assert!(lua.contains("\"dubsta\",\"zorrusso\""));
+        assert!(!lua.contains("bad"));
     }
 }

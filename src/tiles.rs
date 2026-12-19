@@ -41,7 +41,9 @@ const MAX_MEM_SHOTS: usize = 32;
 /// shots re-decode from the disk WebP cache on the next hover.
 const MAX_SHOT_BYTES: usize = 4 * 1024 * 1024;
 const WORKER_THREADS: usize = 4;
-const SHOT_WORKERS: usize = 4;
+// Two screenshot workers cap transient decoded-image buffers (up to 4x RGBA each)
+// while hover/prefetch still loads quickly from the disk cache.
+const SHOT_WORKERS: usize = 2;
 /// Tooltip previews render <= 360px wide; downscaling on decode plus the
 /// byte budget above keeps screenshot RAM bounded.
 const MAX_SHOT_PREVIEW_W: u32 = 360;
@@ -193,6 +195,16 @@ impl TileManager {
         let mut st = lock.lock().unwrap();
         st.tile_budget = budget;
         trim_tiles(&mut st.cache, budget);
+    }
+
+    /// Release most cached tiles while the map is idle in the background.
+    /// The next foreground paint restores the view budget and reloads from disk.
+    pub fn trim_idle(&self) {
+        let (lock, _) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        st.tile_budget = MIN_MEM_TILES;
+        trim_tiles(&mut st.cache, MIN_MEM_TILES);
+        st.failed.retain(|_, t| t.elapsed() < RETRY_COOLDOWN);
     }
 
     pub fn shutdown(&self) {
@@ -536,6 +548,15 @@ impl ScreenshotCache {
             .failed
             .get(rel_path)
             .is_some_and(|t| t.elapsed() < RETRY_COOLDOWN)
+    }
+
+    /// Drop decoded previews while the map is idle in the background; disk cache keeps them.
+    pub fn release_cached(&self) {
+        let (lock, _) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        st.cache.clear();
+        st.cache_bytes = 0;
+        st.failed.retain(|_, t| t.elapsed() < RETRY_COOLDOWN);
     }
 
     pub fn shutdown(&self) {
@@ -1039,6 +1060,27 @@ mod tests {
         assert_eq!(st.in_flight.len(), TILE_QUEUE_MAX);
         assert_eq!(st.queue.front().copied(), Some(key(TILE_QUEUE_MAX as i32)));
         assert!(!st.queue.contains(&key(0)) && !st.in_flight.contains(&key(0)));
+    }
+
+    #[test]
+    fn idle_trim_releases_tile_and_screenshot_cache_memory() {
+        let tile = || Arc::new(DecodedTile { width: 1, height: 1, pixels: vec![0] });
+        let tiles: Vec<(TileKey, Arc<DecodedTile>)> = (0..40)
+            .map(|i| (TileKey { night: false, z: 12, x: i, y: 0 }, tile()))
+            .collect();
+        let mgr = TileManager::test_new_with_tiles(tiles);
+        mgr.trim_idle();
+        assert!(mgr.state.0.lock().unwrap().cache.len() <= MIN_MEM_TILES);
+
+        let sc = ScreenshotCache::test_new_with_shots(vec![
+            ("a.webp".into(), Arc::new(DecodedTile { width: 2, height: 1, pixels: vec![1, 2] })),
+            ("b.webp".into(), Arc::new(DecodedTile { width: 2, height: 1, pixels: vec![3, 4] })),
+        ]);
+        assert_eq!(sc.state.0.lock().unwrap().cache.len(), 2);
+        sc.release_cached();
+        let st = sc.state.0.lock().unwrap();
+        assert!(st.cache.is_empty());
+        assert_eq!(st.cache_bytes, 0);
     }
 
     #[test]

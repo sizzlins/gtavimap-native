@@ -10,10 +10,12 @@ use crate::data::{cache_is_fresh, write_cache_atomic, Category, Marker};
 use crate::http::HttpClient;
 use aes::Aes256;
 use ctr::cipher::{KeyIvInit, StreamCipher};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::path::Path;
 
@@ -63,7 +65,17 @@ const STATS_COL_SCOPE: &str = "$0x46be9d78"; // scopes
 const STATS_COL_VALUE: &str = "$0x450ce2f0"; // DataValues
 const STAT_ROBBED: u32 = 0x3CC7_FBB1;
 const STAT_COMPLETION_STATE: u32 = 0x9164_BFEF;
+const STAT_HIGHEST_MEDAL: u32 = 0x88B7_A27F;
+const STAT_FENCED: u32 = 0x3A94_37FC;
+const ITEM_VEHICLE: u32 = 0xDD24_5B9C;
 const SCOPE_STORY: u32 = 0x5B5E_EFFE; // story000
+const SCOPE_RANDY: u32 = 0xC71D_BE0E; // randy
+const SCOPE_CLONIN: u32 = 0xDCF9_647D; // Clonin' Keys, Makin' Gs (unlocks Randy's Wish List)
+const SCOPE_WISHLIST: u32 = 0x17A0_E182; // ao_show_l_exp (Randy's Wish List)
+const SCOPE_DELIVERY_DAY: u32 = 0x6980_4B7D; // com_show_trailer (Delivery Day)
+const SEC_SCRIPT_FENCE: &str = "$0xdd2f5bec";
+const FENCE_SOLD_VEHICLES: &str = "$0x46223446";
+const FENCE_VEHICLE_MODEL: &str = "$0xd2a6db1e";
 
 const HASH_DB_HOST: &str = "raw.githubusercontent.com";
 const HASH_DB_ROBBERIES: (&str, &str) = ("hashdb/robbery_locations.tsv", "/NotHGM/gta6-hash-database/main/data/save/robbery_locations.tsv");
@@ -93,6 +105,13 @@ pub struct CryptoParams {
     pub outer_state: [u32; 8],
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WishlistSaveState {
+    pub unlocked: bool,
+    pub completed: bool,
+    pub delivered_models: HashSet<String>,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct DecodedSaveCollectibles {
     /// JOAAT hashes (unsigned u32) with non-zero stateFlags in UniqueCollectibles.
@@ -111,6 +130,8 @@ pub struct DecodedSaveCollectibles {
     pub gang_cleared: HashSet<u32>,
     /// Discovered vehicle hashes (DiscoverableType 3, `Flags & 1`).
     pub discovered_vehicles: HashSet<u32>,
+    /// Randy's Wish List progress decoded from mission stats and ScriptFence sold vehicles.
+    pub wishlist: WishlistSaveState,
 }
 
 /// Counts surfaced in the UI even where a hash has no 1:1 map pin.
@@ -432,11 +453,27 @@ pub fn read_save_collectibles(
     params: &CryptoParams,
     raw: &[u8],
 ) -> Result<DecodedSaveCollectibles, String> {
-    let (doc, completion_pct) = decode_jsav_value(params, raw)?;
-    Ok(extract_save_sections(&doc, completion_pct))
+    let (mut out, completion_pct) = decode_jsav_into(params, raw, |body| {
+        let mut out = DecodedSaveCollectibles::default();
+        let mut de = serde_json::Deserializer::from_slice(body);
+        SaveRootSeed { out: &mut out }
+            .deserialize(&mut de)
+            .map_err(|e| e.to_string())?;
+        de.end().map_err(|e| e.to_string())?;
+        Ok(out)
+    })?;
+    out.completion_pct = completion_pct;
+    if out.wishlist.delivered_models.len() >= crate::data::RANDY_WISHLIST_MODELS.len() {
+        out.wishlist.completed = true;
+    }
+    Ok(out)
 }
 
-fn decode_jsav_value(params: &CryptoParams, raw: &[u8]) -> Result<(Value, f32), String> {
+fn decode_jsav_into<T>(
+    params: &CryptoParams,
+    raw: &[u8],
+    parse: impl FnOnce(&[u8]) -> Result<T, String>,
+) -> Result<(T, f32), String> {
     if raw.len() < HDR_LEN || &raw[..4] != b"ASAV" {
         return Err("not an ASAV file".into());
     }
@@ -466,23 +503,22 @@ fn decode_jsav_value(params: &CryptoParams, raw: &[u8]) -> Result<(Value, f32), 
         }
     }
     let ct = &raw[HDR_LEN..end - trailer];
-    let mut decrypted = Vec::new();
-    let comp: &[u8] = if flags & FLAG_ENCRYPTED != 0 {
+    let jsav = if flags & FLAG_ENCRYPTED != 0 {
         if ct.is_empty() || ct.len() % 16 != 0 {
             return Err("encrypted payload length is not a positive multiple of 16".into());
         }
-        decrypted.extend_from_slice(ct);
+        let mut decrypted = ct.to_vec();
         let mut cipher = ctr::Ctr128BE::<Aes256>::new_from_slices(&params.key, &params.counter)
             .map_err(|e| e.to_string())?;
         cipher.apply_keystream(&mut decrypted);
         let unpadded_len = pkcs7_unpad(&decrypted).ok_or("invalid PKCS#7 padding")?.len();
         decrypted.truncate(unpadded_len);
-        &decrypted
+        let jsav = lz4_decompress(&decrypted)?;
+        drop(decrypted);
+        jsav
     } else {
-        ct
+        lz4_decompress(ct)?
     };
-
-    let jsav = lz4_decompress(comp)?;
     let bs = jsav
         .windows(BODY_MAGIC.len())
         .position(|w| w == BODY_MAGIC)
@@ -492,19 +528,640 @@ fn decode_jsav_value(params: &CryptoParams, raw: &[u8]) -> Result<(Value, f32), 
         body = rest;
     }
 
-    let doc: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let value = parse(body)?;
     let completion_pct = if completion_pct.is_finite() { completion_pct } else { 0.0 };
-    Ok((doc, completion_pct))
+    Ok((value, completion_pct))
 }
 
 /// Extract collectibles plus discovery / gang-operation / discovered-vehicle
 /// sections from a decoded JSAV document. Pure function over JSON so it is
 /// unit-testable without a real save file.
+// --- Low-memory streaming save parser ---
+// A real JSAV save is ~2 MB of JSON and builds ~250k serde_json::Value nodes (~30 MB)
+// if parsed wholesale. Walk it once, keeping only the needed sections: the huge
+// stats table is decoded directly into compact columns, small sections stay as Value.
+
+fn key_eq(key: &str, want: &str) -> bool {
+    norm_key(key).eq_ignore_ascii_case(norm_key(want))
+}
+
+struct SaveRootSeed<'a> {
+    out: &'a mut DecodedSaveCollectibles,
+}
+
+impl<'de, 'a> DeserializeSeed<'de> for SaveRootSeed<'a> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(RootVisitor { out: self.out })
+    }
+}
+
+struct RootVisitor<'a> {
+    out: &'a mut DecodedSaveCollectibles,
+}
+
+impl<'de, 'a> Visitor<'de> for RootVisitor<'a> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a save JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let out = self.out;
+        while let Some(key) = map.next_key::<String>()? {
+            if key_eq(&key, "CodeSaveBlocks") || key_eq(&key, "ScriptSaveBlocks") {
+                map.next_value_seed(BlocksSeed { out: &mut *out })?;
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+    fn visit_none<E>(self) -> Result<(), E> { Ok(()) }
+}
+
+struct BlocksSeed<'a> {
+    out: &'a mut DecodedSaveCollectibles,
+}
+
+impl<'de, 'a> DeserializeSeed<'de> for BlocksSeed<'a> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(BlocksVisitor { out: self.out })
+    }
+}
+
+struct BlocksVisitor<'a> {
+    out: &'a mut DecodedSaveCollectibles,
+}
+
+impl<'de, 'a> Visitor<'de> for BlocksVisitor<'a> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a save block list")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let out = self.out;
+        while seq.next_element_seed(BlockSeed { out: &mut *out })?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+    fn visit_none<E>(self) -> Result<(), E> { Ok(()) }
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+}
+
+struct BlockSeed<'a> {
+    out: &'a mut DecodedSaveCollectibles,
+}
+
+impl<'de, 'a> DeserializeSeed<'de> for BlockSeed<'a> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(BlockVisitor { out: self.out })
+    }
+}
+
+struct BlockVisitor<'a> {
+    out: &'a mut DecodedSaveCollectibles,
+}
+
+impl<'de, 'a> Visitor<'de> for BlockVisitor<'a> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a save block")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let out = self.out;
+        while let Some(key) = map.next_key::<String>()? {
+            if key_eq(&key, SEC_STATS) {
+                map.next_value_seed(StatsSeed { out: &mut *out })?;
+            } else if key_eq(&key, SEC_COLLECTIBLES) {
+                let sec: Value = map.next_value()?;
+                extract_collectibles_section(&sec, out);
+            } else if key_eq(&key, SEC_DISCOVERY) {
+                let payload: Value = map.next_value()?;
+                extract_discovery_payload(&payload, &mut out.discovery_found);
+            } else if key_eq(&key, SEC_ENTERPRISES) {
+                let payload: Value = map.next_value()?;
+                extract_gang_cleared_payload(&payload, &mut out.gang_cleared);
+            } else if key_eq(&key, SEC_DISCOVERABLE) {
+                let payload: Value = map.next_value()?;
+                extract_discovered_vehicles_payload(&payload, &mut out.discovered_vehicles);
+            } else if key_eq(&key, SEC_SCRIPT_FENCE) {
+                let fence: Value = map.next_value()?;
+                extract_script_fence_payload(&fence, &mut out.wishlist);
+            } else if key_eq(&key, "7a47cb05") || key_eq(&key, "24d043f2") {
+                map.next_value_seed(WrapperSeed { out: &mut *out })?;
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+    fn visit_none<E>(self) -> Result<(), E> { Ok(()) }
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+}
+
+struct WrapperSeed<'a> {
+    out: &'a mut DecodedSaveCollectibles,
+}
+
+impl<'de, 'a> DeserializeSeed<'de> for WrapperSeed<'a> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(WrapperVisitor { out: self.out })
+    }
+}
+
+struct WrapperVisitor<'a> {
+    out: &'a mut DecodedSaveCollectibles,
+}
+
+impl<'de, 'a> Visitor<'de> for WrapperVisitor<'a> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a save section wrapper")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let out = self.out;
+        while let Some(key) = map.next_key::<String>()? {
+            if key_eq(&key, SEC_STATS) {
+                map.next_value_seed(StatsSeed { out: &mut *out })?;
+            } else if key_eq(&key, SEC_COLLECTIBLES) {
+                let sec: Value = map.next_value()?;
+                extract_collectibles_section(&sec, out);
+            } else if key_eq(&key, SEC_DISCOVERY) {
+                let payload: Value = map.next_value()?;
+                extract_discovery_payload(&payload, &mut out.discovery_found);
+            } else if key_eq(&key, SEC_ENTERPRISES) {
+                let payload: Value = map.next_value()?;
+                extract_gang_cleared_payload(&payload, &mut out.gang_cleared);
+            } else if key_eq(&key, SEC_DISCOVERABLE) {
+                let payload: Value = map.next_value()?;
+                extract_discovered_vehicles_payload(&payload, &mut out.discovered_vehicles);
+            } else if key_eq(&key, SEC_SCRIPT_FENCE) {
+                let fence: Value = map.next_value()?;
+                extract_script_fence_payload(&fence, &mut out.wishlist);
+            } else if key_eq(&key, "7a47cb05") || key_eq(&key, "24d043f2") {
+                map.next_value_seed(WrapperSeed { out: &mut *out })?;
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(IgnoredAny) = seq.next_element()? {}
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+    fn visit_none<E>(self) -> Result<(), E> { Ok(()) }
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+}
+
+#[derive(Default)]
+struct StatsTable {
+    base: Vec<u64>,
+    item: Vec<u64>,
+    scope: Vec<u64>,
+    value: Vec<bool>,
+}
+
+#[derive(Default)]
+struct StatsAccum {
+    bases: Vec<u32>,
+    items: Vec<u32>,
+    scopes: Vec<u32>,
+    tables: Vec<StatsTable>,
+}
+
+impl StatsAccum {
+    fn apply(self, out: &mut DecodedSaveCollectibles) {
+        let lookup = |ids: &[u32], idx: u64| -> Option<u32> {
+            usize::try_from(idx).ok().and_then(|i| ids.get(i).copied())
+        };
+        for table in &self.tables {
+            let n = table
+                .base
+                .len()
+                .min(table.item.len())
+                .min(table.scope.len())
+                .min(table.value.len());
+            for r in 0..n {
+                if !table.value[r] {
+                    continue;
+                }
+                let (Some(base), Some(item), Some(scope)) = (
+                    lookup(&self.bases, table.base[r]),
+                    lookup(&self.items, table.item[r]),
+                    lookup(&self.scopes, table.scope[r]),
+                ) else {
+                    continue;
+                };
+                apply_stat_row(base, item, scope, out);
+            }
+        }
+    }
+}
+
+struct StatsSeed<'a> {
+    out: &'a mut DecodedSaveCollectibles,
+}
+
+impl<'de, 'a> DeserializeSeed<'de> for StatsSeed<'a> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(StatsVisitor { out: self.out })
+    }
+}
+
+struct StatsVisitor<'a> {
+    out: &'a mut DecodedSaveCollectibles,
+}
+
+impl<'de, 'a> Visitor<'de> for StatsVisitor<'a> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("the stats save section")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut acc = StatsAccum::default();
+        while let Some(key) = map.next_key::<String>()? {
+            if key_eq(&key, STATS_BASES) {
+                acc.bases = map.next_value_seed(HashVecSeed)?;
+            } else if key_eq(&key, STATS_ITEMS) {
+                acc.items = map.next_value_seed(HashVecSeed)?;
+            } else if key_eq(&key, STATS_SCOPES) {
+                acc.scopes = map.next_value_seed(HashVecSeed)?;
+            } else {
+                acc.tables.push(map.next_value_seed(StatsTableSeed)?);
+            }
+        }
+        acc.apply(self.out);
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+    fn visit_none<E>(self) -> Result<(), E> { Ok(()) }
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+}
+
+struct StatsTableSeed;
+
+impl<'de> DeserializeSeed<'de> for StatsTableSeed {
+    type Value = StatsTable;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<StatsTable, D::Error> {
+        deserializer.deserialize_any(StatsTableVisitor)
+    }
+}
+
+struct StatsTableVisitor;
+
+impl<'de> Visitor<'de> for StatsTableVisitor {
+    type Value = StatsTable;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a stats table")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<StatsTable, A::Error> {
+        let mut table = StatsTable::default();
+        while let Some(key) = map.next_key::<String>()? {
+            if key_eq(&key, STATS_COL_BASE) {
+                table.base = map.next_value_seed(IndexVecSeed)?;
+            } else if key_eq(&key, STATS_COL_ITEM) {
+                table.item = map.next_value_seed(IndexVecSeed)?;
+            } else if key_eq(&key, STATS_COL_SCOPE) {
+                table.scope = map.next_value_seed(IndexVecSeed)?;
+            } else if key_eq(&key, STATS_COL_VALUE) {
+                table.value = map.next_value_seed(NonzeroVecSeed)?;
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(table)
+    }
+
+    fn visit_unit<E>(self) -> Result<StatsTable, E> { Ok(StatsTable::default()) }
+    fn visit_none<E>(self) -> Result<StatsTable, E> { Ok(StatsTable::default()) }
+    fn visit_bool<E>(self, _: bool) -> Result<StatsTable, E> { Ok(StatsTable::default()) }
+    fn visit_i64<E>(self, _: i64) -> Result<StatsTable, E> { Ok(StatsTable::default()) }
+    fn visit_u64<E>(self, _: u64) -> Result<StatsTable, E> { Ok(StatsTable::default()) }
+    fn visit_f64<E>(self, _: f64) -> Result<StatsTable, E> { Ok(StatsTable::default()) }
+    fn visit_str<E>(self, _: &str) -> Result<StatsTable, E> { Ok(StatsTable::default()) }
+}
+
+struct HashVecSeed;
+
+impl<'de> DeserializeSeed<'de> for HashVecSeed {
+    type Value = Vec<u32>;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Vec<u32>, D::Error> {
+        deserializer.deserialize_any(HashVecVisitor)
+    }
+}
+
+struct HashVecVisitor;
+
+impl<'de> Visitor<'de> for HashVecVisitor {
+    type Value = Vec<u32>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a hash array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u32>, A::Error> {
+        let mut out = Vec::new();
+        while let Some(v) = seq.next_element_seed(HashValSeed)? {
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Vec<u32>, A::Error> {
+        let mut out = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if key_eq(&key, "data") {
+                out = map.next_value_seed(HashVecSeed)?;
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn visit_unit<E>(self) -> Result<Vec<u32>, E> { Ok(Vec::new()) }
+    fn visit_none<E>(self) -> Result<Vec<u32>, E> { Ok(Vec::new()) }
+    fn visit_bool<E>(self, _: bool) -> Result<Vec<u32>, E> { Ok(Vec::new()) }
+    fn visit_i64<E>(self, _: i64) -> Result<Vec<u32>, E> { Ok(Vec::new()) }
+    fn visit_u64<E>(self, _: u64) -> Result<Vec<u32>, E> { Ok(Vec::new()) }
+    fn visit_f64<E>(self, _: f64) -> Result<Vec<u32>, E> { Ok(Vec::new()) }
+    fn visit_str<E>(self, _: &str) -> Result<Vec<u32>, E> { Ok(Vec::new()) }
+}
+
+struct HashValSeed;
+
+impl<'de> DeserializeSeed<'de> for HashValSeed {
+    type Value = u32;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<u32, D::Error> {
+        deserializer.deserialize_any(HashValVisitor)
+    }
+}
+
+struct HashValVisitor;
+
+impl<'de> Visitor<'de> for HashValVisitor {
+    type Value = u32;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a hash value")
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<u32, E> { Ok(v as u32) }
+    fn visit_i64<E>(self, v: i64) -> Result<u32, E> { Ok(v as u32) }
+    fn visit_f64<E>(self, v: f64) -> Result<u32, E> { Ok(v as u32) }
+    fn visit_str<E>(self, v: &str) -> Result<u32, E> { Ok(parse_hex_u32(v).unwrap_or(0)) }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<u32, A::Error> {
+        let mut out = 0;
+        while let Some(key) = map.next_key::<String>()? {
+            if key_eq(&key, "data") {
+                out = map.next_value_seed(HashValSeed)?;
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(out)
+    }
+    fn visit_unit<E>(self) -> Result<u32, E> { Ok(0) }
+    fn visit_none<E>(self) -> Result<u32, E> { Ok(0) }
+    fn visit_bool<E>(self, _: bool) -> Result<u32, E> { Ok(0) }
+}
+
+struct IndexVecSeed;
+
+impl<'de> DeserializeSeed<'de> for IndexVecSeed {
+    type Value = Vec<u64>;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Vec<u64>, D::Error> {
+        deserializer.deserialize_any(IndexVecVisitor)
+    }
+}
+
+struct IndexVecVisitor;
+
+impl<'de> Visitor<'de> for IndexVecVisitor {
+    type Value = Vec<u64>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an index array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u64>, A::Error> {
+        let mut out = Vec::new();
+        while let Some(v) = seq.next_element_seed(IndexElemSeed)? {
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Vec<u64>, A::Error> {
+        let mut out = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if key_eq(&key, "data") {
+                out = map.next_value_seed(IndexVecSeed)?;
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn visit_unit<E>(self) -> Result<Vec<u64>, E> { Ok(Vec::new()) }
+    fn visit_none<E>(self) -> Result<Vec<u64>, E> { Ok(Vec::new()) }
+    fn visit_bool<E>(self, _: bool) -> Result<Vec<u64>, E> { Ok(Vec::new()) }
+    fn visit_i64<E>(self, _: i64) -> Result<Vec<u64>, E> { Ok(Vec::new()) }
+    fn visit_u64<E>(self, _: u64) -> Result<Vec<u64>, E> { Ok(Vec::new()) }
+    fn visit_f64<E>(self, _: f64) -> Result<Vec<u64>, E> { Ok(Vec::new()) }
+    fn visit_str<E>(self, _: &str) -> Result<Vec<u64>, E> { Ok(Vec::new()) }
+}
+
+struct IndexElemSeed;
+
+impl<'de> DeserializeSeed<'de> for IndexElemSeed {
+    type Value = u64;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<u64, D::Error> {
+        deserializer.deserialize_any(IndexElemVisitor)
+    }
+}
+
+struct IndexElemVisitor;
+
+impl<'de> Visitor<'de> for IndexElemVisitor {
+    type Value = u64;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an index")
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<u64, E> { Ok(v) }
+    fn visit_i64<E>(self, v: i64) -> Result<u64, E> { Ok(u64::try_from(v).unwrap_or(u64::MAX)) }
+    fn visit_f64<E>(self, v: f64) -> Result<u64, E> {
+        Ok(if v.is_finite() && v >= 0.0 { v as u64 } else { u64::MAX })
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<u64, A::Error> {
+        let mut out = u64::MAX;
+        while let Some(key) = map.next_key::<String>()? {
+            if key_eq(&key, "data") {
+                out = map.next_value_seed(IndexElemSeed)?;
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(out)
+    }
+    fn visit_unit<E>(self) -> Result<u64, E> { Ok(u64::MAX) }
+    fn visit_none<E>(self) -> Result<u64, E> { Ok(u64::MAX) }
+    fn visit_bool<E>(self, _: bool) -> Result<u64, E> { Ok(u64::MAX) }
+    fn visit_str<E>(self, _: &str) -> Result<u64, E> { Ok(u64::MAX) }
+}
+
+struct NonzeroVecSeed;
+
+impl<'de> DeserializeSeed<'de> for NonzeroVecSeed {
+    type Value = Vec<bool>;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Vec<bool>, D::Error> {
+        deserializer.deserialize_any(NonzeroVecVisitor)
+    }
+}
+
+struct NonzeroVecVisitor;
+
+impl<'de> Visitor<'de> for NonzeroVecVisitor {
+    type Value = Vec<bool>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a value array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<bool>, A::Error> {
+        let mut out = Vec::new();
+        while let Some(v) = seq.next_element_seed(NonzeroElemSeed)? {
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Vec<bool>, A::Error> {
+        let mut out = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if key_eq(&key, "data") {
+                out = map.next_value_seed(NonzeroVecSeed)?;
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn visit_unit<E>(self) -> Result<Vec<bool>, E> { Ok(Vec::new()) }
+    fn visit_none<E>(self) -> Result<Vec<bool>, E> { Ok(Vec::new()) }
+    fn visit_bool<E>(self, _: bool) -> Result<Vec<bool>, E> { Ok(Vec::new()) }
+    fn visit_i64<E>(self, _: i64) -> Result<Vec<bool>, E> { Ok(Vec::new()) }
+    fn visit_u64<E>(self, _: u64) -> Result<Vec<bool>, E> { Ok(Vec::new()) }
+    fn visit_f64<E>(self, _: f64) -> Result<Vec<bool>, E> { Ok(Vec::new()) }
+    fn visit_str<E>(self, _: &str) -> Result<Vec<bool>, E> { Ok(Vec::new()) }
+}
+
+struct NonzeroElemSeed;
+
+impl<'de> DeserializeSeed<'de> for NonzeroElemSeed {
+    type Value = bool;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_any(NonzeroElemVisitor)
+    }
+}
+
+struct NonzeroElemVisitor;
+
+impl<'de> Visitor<'de> for NonzeroElemVisitor {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a stat value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<bool, E> { Ok(v) }
+    fn visit_u64<E>(self, v: u64) -> Result<bool, E> { Ok(v != 0) }
+    fn visit_i64<E>(self, v: i64) -> Result<bool, E> { Ok(v != 0) }
+    fn visit_f64<E>(self, v: f64) -> Result<bool, E> { Ok(v != 0.0) }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        let mut out = false;
+        while let Some(key) = map.next_key::<String>()? {
+            if key_eq(&key, "data") {
+                out = map.next_value_seed(NonzeroElemSeed)?;
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(out)
+    }
+    fn visit_unit<E>(self) -> Result<bool, E> { Ok(false) }
+    fn visit_none<E>(self) -> Result<bool, E> { Ok(false) }
+    fn visit_str<E>(self, _: &str) -> Result<bool, E> { Ok(false) }
+}
+#[cfg(test)]
 fn extract_save_sections(doc: &Value, completion_pct: f32) -> DecodedSaveCollectibles {
     let mut out = DecodedSaveCollectibles {
         completion_pct,
         ..Default::default()
     };
+    if let Some(script_blocks) = doc.get("ScriptSaveBlocks").and_then(Value::as_array) {
+        extract_script_fence_wishlist(script_blocks, &mut out.wishlist);
+    }
+    if out.wishlist.delivered_models.len() >= crate::data::RANDY_WISHLIST_MODELS.len() {
+        out.wishlist.completed = true;
+    }
     let Some(blocks) = doc.get("CodeSaveBlocks").and_then(Value::as_array) else {
         return out;
     };
@@ -520,12 +1177,7 @@ fn extract_save_sections(doc: &Value, completion_pct: f32) -> DecodedSaveCollect
         let Some(sec) = find_object_key_ci(blk, SEC_COLLECTIBLES) else {
             continue;
         };
-        if let Some(tbl) = find_object_key_ci(sec, TBL_UNIQUE) {
-            extract_found_hashes(tbl, &mut out.unique_found);
-        }
-        if let Some(tbl) = find_object_key_ci(sec, TBL_INFINITE) {
-            extract_found_hashes(tbl, &mut out.infinite_found);
-        }
+        extract_collectibles_section(sec, &mut out);
         break;
     }
 
@@ -533,6 +1185,39 @@ fn extract_save_sections(doc: &Value, completion_pct: f32) -> DecodedSaveCollect
     extract_gang_cleared(blocks, &mut out.gang_cleared);
     extract_discovered_vehicles(blocks, &mut out.discovered_vehicles);
     out
+}
+
+#[cfg(test)]
+fn extract_script_fence_wishlist(blocks: &[Value], out: &mut WishlistSaveState) {
+    for blk in blocks {
+        if let Some(fence) = find_object_key_ci(blk, SEC_SCRIPT_FENCE) {
+            extract_script_fence_payload(fence, out);
+        }
+    }
+}
+
+fn extract_script_fence_payload(fence: &Value, out: &mut WishlistSaveState) {
+    let Some(sold) = find_object_key_ci(fence, FENCE_SOLD_VEHICLES).and_then(as_jsav_array) else {
+        return;
+    };
+    for entry in sold {
+        let Some(mv) = get_field(entry, &[FENCE_VEHICLE_MODEL, "vehiclemodel"]) else {
+            continue;
+        };
+        let hash_opt = mv
+            .as_u64()
+            .or_else(|| mv.as_i64().map(|n| n as u64))
+            .or_else(|| {
+                mv.as_str()
+                    .and_then(|s| u64::from_str_radix(norm_key(s), 16).ok())
+            });
+        if let Some(h) = hash_opt {
+            if let Some(model) = crate::data::wishlist_model_for_hash(h) {
+                out.delivered_models.insert(model.to_string());
+                out.unlocked = true;
+            }
+        }
+    }
 }
 
 /// Normalize a JSAV key for case-insensitive comparison without allocating:
@@ -545,6 +1230,7 @@ fn norm_key(s: &str) -> &str {
 
 /// Stats are stored column-wise per value type: `baseIds`/`itemIds`/`scopes` index into the
 /// `UniqueBaseIds`/`UniqueItemIds`/`UniqueScopes` hash lists, `DataValues` holds the values.
+#[cfg(test)]
 fn read_stats(stats: &Value, out: &mut DecodedSaveCollectibles) {
     let list = |k: &str| stats.get(k).and_then(as_jsav_array).map(Vec::as_slice).unwrap_or(&[]);
     let (bases, items, scopes) = (list(STATS_BASES), list(STATS_ITEMS), list(STATS_SCOPES));
@@ -559,16 +1245,33 @@ fn read_stats(stats: &Value, out: &mut DecodedSaveCollectibles) {
             let (Some(base), Some(item), Some(scope)) = (at(bases, &b[r]), at(items, &i[r]), at(scopes, &sc[r])) else {
                 continue;
             };
-            let set = match base {
-                STAT_ROBBED => &mut out.robbed,
-                STAT_COMPLETION_STATE => &mut out.stunts_done,
-                _ => continue,
-            };
             let nonzero = v[r].as_f64().is_some_and(|x| x != 0.0) || v[r].as_bool() == Some(true);
-            if scope == SCOPE_STORY && nonzero {
-                set.insert(item);
+            if !nonzero {
+                continue;
             }
+            apply_stat_row(base, item, scope, out);
         }
+    }
+}
+
+fn apply_stat_row(base: u32, item: u32, scope: u32, out: &mut DecodedSaveCollectibles) {
+    match base {
+        STAT_ROBBED if scope == SCOPE_STORY => {
+            out.robbed.insert(item);
+        }
+        STAT_COMPLETION_STATE if scope == SCOPE_STORY => {
+            out.stunts_done.insert(item);
+        }
+        STAT_HIGHEST_MEDAL if item == 0 && scope == SCOPE_CLONIN => {
+            out.wishlist.unlocked = true;
+        }
+        STAT_HIGHEST_MEDAL if item == 0 && (scope == SCOPE_WISHLIST || scope == SCOPE_DELIVERY_DAY) => {
+            out.wishlist.completed = true;
+        }
+        STAT_FENCED if item == ITEM_VEHICLE && scope == SCOPE_RANDY => {
+            out.wishlist.unlocked = true;
+        }
+        _ => {}
     }
 }
 
@@ -645,6 +1348,7 @@ fn collect_records<'a>(v: &'a Value, pred: &dyn Fn(&Value) -> bool, out: &mut Ve
 /// Payload(s) for a CodeSaveBlocks section: either the block whose `Name`
 /// equals the section id (payload = its `Data`), or a direct `$0x<id>` key
 /// nested anywhere in the block (real JSAV wraps sections two levels deep).
+#[cfg(test)]
 fn section_payloads<'a>(blocks: &'a [Value], section: &str) -> Vec<&'a Value> {
     let want = norm_key(section);
     let mut out = Vec::new();
@@ -664,88 +1368,103 @@ fn section_payloads<'a>(blocks: &'a [Value], section: &str) -> Vec<&'a Value> {
     out
 }
 
+#[cfg(test)]
 fn extract_discovery(blocks: &[Value], out_found: &mut HashSet<u32>) {
     for payload in section_payloads(blocks, SEC_DISCOVERY) {
-        let mut recs = Vec::new();
-        // Real JSAV field keys are hashed: acec22be = location hash, 56df0684 = state flags.
-        collect_records(
-            payload,
-            &|o: &Value| {
-                get_field(o, &["56df0684", "stateflags"]).is_some()
-                    && get_field(o, &["acec22be", "name"]).is_some()
-            },
-            &mut recs,
-        );
-        for rec in recs {
-            let sf = get_field(rec, &["56df0684", "stateflags"]).and_then(num_u32).unwrap_or(0);
-            if sf & 0x80 != 0 {
-                if let Some(h) = get_field(rec, &["acec22be", "name"]).and_then(parse_hash_val) {
-                    if h != 0 {
-                        out_found.insert(h);
-                    }
+        extract_discovery_payload(payload, out_found);
+    }
+}
+
+fn extract_discovery_payload(payload: &Value, out_found: &mut HashSet<u32>) {
+    let mut recs = Vec::new();
+    // Real JSAV field keys are hashed: acec22be = location hash, 56df0684 = state flags.
+    collect_records(
+        payload,
+        &|o: &Value| {
+            get_field(o, &["56df0684", "stateflags"]).is_some()
+                && get_field(o, &["acec22be", "name"]).is_some()
+        },
+        &mut recs,
+    );
+    for rec in recs {
+        let sf = get_field(rec, &["56df0684", "stateflags"]).and_then(num_u32).unwrap_or(0);
+        if sf & 0x80 != 0 {
+            if let Some(h) = get_field(rec, &["acec22be", "name"]).and_then(parse_hash_val) {
+                if h != 0 {
+                    out_found.insert(h);
                 }
             }
         }
     }
 }
 
+#[cfg(test)]
 fn extract_gang_cleared(blocks: &[Value], out_cleared: &mut HashSet<u32>) {
     for payload in section_payloads(blocks, SEC_ENTERPRISES) {
-        let mut recs = Vec::new();
-        // Real JSAV field keys are hashed: 943db143 = enterprise status bitfield
-        // (base 0xBE plus flags; 0x800 = cleared), 03ba57ab = enterprise/gang id.
-        // No clean JOAAT title formula exists for these ids, so cleared gang
-        // operations surface as a summary count rather than per-pin matches.
-        collect_records(
-            payload,
-            &|o: &Value| {
-                get_field(o, &["943db143", "status"]).is_some()
-                    && (get_field(o, &["03ba57ab", "id"]).is_some()
-                        || get_field(o, &["name"]).is_some()
-                        || get_field(o, &["e30a73b2"]).is_some())
-            },
-            &mut recs,
-        );
-        for rec in recs {
-            let st = get_field(rec, &["943db143", "status"]).and_then(num_u32).unwrap_or(0);
-            if st & 0x800 != 0 {
-                let idv = get_field(rec, &["03ba57ab", "id"])
-                    .or_else(|| get_field(rec, &["name"]))
-                    .or_else(|| get_field(rec, &["e30a73b2"]));
-                if let Some(h) = idv.and_then(parse_hash_val) {
-                    if h != 0 {
-                        out_cleared.insert(h);
-                    }
+        extract_gang_cleared_payload(payload, out_cleared);
+    }
+}
+
+fn extract_gang_cleared_payload(payload: &Value, out_cleared: &mut HashSet<u32>) {
+    let mut recs = Vec::new();
+    // Real JSAV field keys are hashed: 943db143 = enterprise status bitfield
+    // (base 0xBE plus flags; 0x800 = cleared), 03ba57ab = enterprise/gang id.
+    // No clean JOAAT title formula exists for these ids, so cleared gang
+    // operations surface as a summary count rather than per-pin matches.
+    collect_records(
+        payload,
+        &|o: &Value| {
+            get_field(o, &["943db143", "status"]).is_some()
+                && (get_field(o, &["03ba57ab", "id"]).is_some()
+                    || get_field(o, &["name"]).is_some()
+                    || get_field(o, &["e30a73b2"]).is_some())
+        },
+        &mut recs,
+    );
+    for rec in recs {
+        let st = get_field(rec, &["943db143", "status"]).and_then(num_u32).unwrap_or(0);
+        if st & 0x800 != 0 {
+            let idv = get_field(rec, &["03ba57ab", "id"])
+                .or_else(|| get_field(rec, &["name"]))
+                .or_else(|| get_field(rec, &["e30a73b2"]));
+            if let Some(h) = idv.and_then(parse_hash_val) {
+                if h != 0 {
+                    out_cleared.insert(h);
                 }
             }
         }
     }
 }
 
+#[cfg(test)]
 fn extract_discovered_vehicles(blocks: &[Value], out_found: &mut HashSet<u32>) {
     for payload in section_payloads(blocks, SEC_DISCOVERABLE) {
-        let mut recs = Vec::new();
-        // Real JSAV field keys are hashed: 53786a88 = type, 872289a1 = name hashes, 4b621302 = flags.
-        collect_records(
-            payload,
-            &|o: &Value| {
-                get_field(o, &["53786a88", "discoverabletype"]).and_then(num_u32) == Some(3)
-            },
-            &mut recs,
-        );
-        for rec in recs {
-            let Some(hashes) = get_field(rec, &["872289a1", "namehashes"]).and_then(as_jsav_array) else {
-                continue;
-            };
-            let Some(flags) = get_field(rec, &["4b621302", "flags"]).and_then(as_jsav_array) else {
-                continue;
-            };
-            for (hv, fv) in hashes.iter().zip(flags.iter()) {
-                if num_u32(fv).map_or(false, |f| f & 1 != 0) {
-                    if let Some(h) = parse_hash_val(hv) {
-                        if h != 0 {
-                            out_found.insert(h);
-                        }
+        extract_discovered_vehicles_payload(payload, out_found);
+    }
+}
+
+fn extract_discovered_vehicles_payload(payload: &Value, out_found: &mut HashSet<u32>) {
+    let mut recs = Vec::new();
+    // Real JSAV field keys are hashed: 53786a88 = type, 872289a1 = name hashes, 4b621302 = flags.
+    collect_records(
+        payload,
+        &|o: &Value| {
+            get_field(o, &["53786a88", "discoverabletype"]).and_then(num_u32) == Some(3)
+        },
+        &mut recs,
+    );
+    for rec in recs {
+        let Some(hashes) = get_field(rec, &["872289a1", "namehashes"]).and_then(as_jsav_array) else {
+            continue;
+        };
+        let Some(flags) = get_field(rec, &["4b621302", "flags"]).and_then(as_jsav_array) else {
+            continue;
+        };
+        for (hv, fv) in hashes.iter().zip(flags.iter()) {
+            if num_u32(fv).map_or(false, |f| f & 1 != 0) {
+                if let Some(h) = parse_hash_val(hv) {
+                    if h != 0 {
+                        out_found.insert(h);
                     }
                 }
             }
@@ -784,6 +1503,15 @@ fn parse_hash_val(v: &Value) -> Option<u32> {
 
 fn as_jsav_array(v: &Value) -> Option<&Vec<Value>> {
     v.as_array().or_else(|| v.get("$data").and_then(Value::as_array))
+}
+
+fn extract_collectibles_section(sec: &Value, out: &mut DecodedSaveCollectibles) {
+    if let Some(tbl) = find_object_key_ci(sec, TBL_UNIQUE) {
+        extract_found_hashes(tbl, &mut out.unique_found);
+    }
+    if let Some(tbl) = find_object_key_ci(sec, TBL_INFINITE) {
+        extract_found_hashes(tbl, &mut out.infinite_found);
+    }
 }
 
 fn extract_found_hashes(tbl: &Value, out: &mut HashSet<u32>) {
@@ -2255,6 +2983,140 @@ mod tests {
     }
 
     #[test]
+    fn extract_save_sections_decodes_randy_wishlist_stats_and_script_fence_sold() {
+        let locked: Value = serde_json::json!({
+            "CodeSaveBlocks": [],
+            "ScriptSaveBlocks": []
+        });
+        let w0 = extract_save_sections(&locked, 10.0).wishlist;
+        assert!(!w0.unlocked && !w0.completed && w0.delivered_models.is_empty());
+
+        let partial: Value = serde_json::json!({
+            "CodeSaveBlocks": [{
+                "$0x0635cbd9": {
+                    "$0x50983a95": [0x88b7a27fu64, 0x3a9437fcu64],
+                    "$0x592f1d24": [0u64, 0xdd245b9cu64],
+                    "$0xe93457ea": [0xdcf9647du64, 0x17a0e182u64, 0xc71dbe0eu64],
+                    "$0x456ae73c": {
+                        "$0x92f37a48": [0, 0],
+                        "$0x4d20ff5b": [0, 0],
+                        "$0x46be9d78": [0, 1],
+                        "$0x450ce2f0": [1, 0]
+                    }
+                }
+            }],
+            "ScriptSaveBlocks": [{
+                "$0x24d043f2": {
+                    "$0xdd2f5bec": {
+                        "$0x45a134ec": {
+                            "$0x46223446": [
+                                { "$0xd2a6db1e": 0xe2db_600c_92ac_9f01u64 },
+                                { "$0xd2a6db1e": 0x2e0b_7176_d197_8a5cu64 },
+                                { "$0xd2a6db1e": 0x1234_5678u64 }
+                            ]
+                        }
+                    }
+                }
+            }]
+        });
+        let w1 = extract_save_sections(&partial, 55.0).wishlist;
+        assert!(w1.unlocked && !w1.completed);
+        assert!(w1.delivered_models.contains("zorrusso"));
+        assert!(w1.delivered_models.contains("dubsta"));
+        assert_eq!(w1.delivered_models.len(), 2);
+
+        let completed: Value = serde_json::json!({
+            "CodeSaveBlocks": [{
+                "$0x0635cbd9": {
+                    "$0x50983a95": [0x88b7a27fu64],
+                    "$0x592f1d24": [0u64],
+                    "$0xe93457ea": [0x17a0e182u64],
+                    "$0x456ae73c": {
+                        "$0x92f37a48": [0],
+                        "$0x4d20ff5b": [0],
+                        "$0x46be9d78": [0],
+                        "$0x450ce2f0": [1]
+                    }
+                }
+            }],
+            "ScriptSaveBlocks": []
+        });
+        let w2 = extract_save_sections(&completed, 80.0).wishlist;
+        assert!(w2.completed);
+    }
+
+    #[test]
+    fn randy_wishlist_edge_cases() {
+        // ScriptFence sold vehicles decode even without CodeSaveBlocks.
+        let no_code: Value = serde_json::json!({
+            "ScriptSaveBlocks": [{
+                "$0xdd2f5bec": {
+                    "$0x46223446": {
+                        "$data": [
+                            { "$0xd2a6db1e": "0xfc18ef4cce88602d" },
+                            { "$0xd2a6db1e": 999u64 },
+                            { "$0xd2a6db1e": 0xffff_ffff_ffff_ffffu64 }
+                        ]
+                    }
+                }
+            }]
+        });
+        let w = extract_save_sections(&no_code, 20.0).wishlist;
+        assert!(w.unlocked);
+        assert_eq!(w.delivered_models, HashSet::from(["italirsx".to_string()]));
+        assert!(!w.completed);
+
+        // Missing blocks, empty list, and malformed entries stay empty.
+        for doc in [
+            serde_json::json!({}),
+            serde_json::json!({"ScriptSaveBlocks": [{"$0xdd2f5bec": {"$0x46223446": []}}]}),
+            serde_json::json!({"ScriptSaveBlocks": [{"$0xdd2f5bec": {}}]}),
+            serde_json::json!({"ScriptSaveBlocks": "bad"}),
+        ] {
+            let w = extract_save_sections(&doc, 0.0).wishlist;
+            assert!(!w.unlocked && !w.completed && w.delivered_models.is_empty());
+        }
+
+        // HighestMedal rows with non-zero item ids do not unlock/complete;
+        // Delivery Day finale (com_show_trailer) completes as well as ao_show_l_exp.
+        let wrong_item: Value = serde_json::json!({
+            "CodeSaveBlocks": [{
+                "$0x0635cbd9": {
+                    "$0x50983a95": [0x88b7a27fu64, 0x88b7a27fu64],
+                    "$0x592f1d24": [5u64, 0u64],
+                    "$0xe93457ea": [0xdcf9647du64, 0x17a0e182u64],
+                    "$0x456ae73c": {
+                        "$0x92f37a48": [0, 0],
+                        "$0x4d20ff5b": [0, 0],
+                        "$0x46be9d78": [0, 1],
+                        "$0x450ce2f0": [1, 1]
+                    }
+                }
+            }]
+        });
+        let w = extract_save_sections(&wrong_item, 30.0).wishlist;
+        assert!(!w.unlocked, "item id 5 must not unlock Clonin' Keys");
+        assert!(!w.completed, "item id 5 must not complete Wish List");
+
+        let delivery_day: Value = serde_json::json!({
+            "CodeSaveBlocks": [{
+                "$0x0635cbd9": {
+                    "$0x50983a95": [0x88b7a27fu64],
+                    "$0x592f1d24": [0u64],
+                    "$0xe93457ea": [0x69804b7du64],
+                    "$0x456ae73c": {
+                        "$0x92f37a48": [0],
+                        "$0x4d20ff5b": [0],
+                        "$0x46be9d78": [0],
+                        "$0x450ce2f0": [1]
+                    }
+                }
+            }]
+        });
+        assert!(extract_save_sections(&delivery_day, 90.0).wishlist.completed);
+    }
+
+    #[test]
     #[ignore]
     fn probe_real_local_autosave() {
         let client = std::sync::Arc::new(HttpClient::new().expect("http"));
@@ -2298,4 +3160,66 @@ mod tests {
         }
     }
 
+    #[test]
+    fn streaming_save_parser_matches_value_extractor() {
+        let doc: Value = serde_json::json!({
+            "CodeSaveBlocks": [
+                {"$0x7a47cb05": {"$0x940e954d": {"$0xe7c7e525": [
+                    {"$0x56df0684": 0x80680, "$0xacec22be": {"$data": "0xffe1c6ce"}},
+                    {"$0x56df0684": 0x3e, "$0xacec22be": {"$data": "0x11111111"}}
+                ]}}},
+                {"$0x7a47cb05": {"$0xdee848ca": {"$0xb411fa7e": [
+                    {"$0x03ba57ab": 0x22222222u32, "$0x943db143": 0x8be}
+                ]}}},
+                {"$0x7a47cb05": {"$0xdbf71c51": {"$0x1b02caf4": [
+                    {"$0x53786a88": 3,
+                     "$0x872289a1": {"$content": "int_array", "$data": [0x44444444u32, 0x55555555u32]},
+                     "$0x4b621302": {"$content": "int_array", "$data": [1, 0]}}
+                ]}}},
+                {"$0x7a47cb05": {"$0xe4fcc5fa": {
+                    "$0xbc515b02": {
+                        "$0x2c99b768": {"$data": [0x12345678u32]},
+                        "$0xcab27d5f": {"$data": [1]}
+                    }
+                }}},
+                {"$0x7a47cb05": {"$0x0635cbd9": {
+                    "$0x50983a95": [0x88b7a27fu32, 0x3cc7fbb1u32],
+                    "$0x592f1d24": [0u32, 0x11111111u32],
+                    "$0xe93457ea": [0xdcf9647du32, 0x5b5eeffeu32],
+                    "$0x00000001": {
+                        "$0x92f37a48": {"$content": "int_array", "$data": [0u32, 1u32]},
+                        "$0x4d20ff5b": {"$content": "int_array", "$data": [0u32, 1u32]},
+                        "$0x46be9d78": {"$content": "int_array", "$data": [0u32, 1u32]},
+                        "$0x450ce2f0": {"$content": "int_array", "$data": [1, 1]}
+                    }
+                }}}
+            ],
+            "ScriptSaveBlocks": [
+                {"$0x24d043f2": {"$0xdd2f5bec": {"$0x45a134ec": {
+                    "$0x46223446": [
+                        {"$0xd2a6db1e": 0xe2db_600c_92ac_9f01u64},
+                        {"$0xd2a6db1e": "0x2e0b7176d1978a5c"}
+                    ]
+                }}}}
+            ]
+        });
+        let body = serde_json::to_vec(&doc).unwrap();
+        assert!(body.starts_with(BODY_MAGIC));
+        let mut jsav = body;
+        jsav.resize(jsav.len() + 32, 0);
+        let params = test_crypto_params();
+        let raw = build_test_save(&params, &jsav, true);
+        let streamed = read_save_collectibles(&params, &raw).unwrap();
+        let expected = extract_save_sections(&doc, streamed.completion_pct);
+        assert_eq!(streamed.completion_pct, 42.0);
+        assert_eq!(streamed.unique_found, expected.unique_found);
+        assert_eq!(streamed.infinite_found, expected.infinite_found);
+        assert_eq!(streamed.robbed, expected.robbed);
+        assert_eq!(streamed.stunts_done, expected.stunts_done);
+        assert_eq!(streamed.gang_cleared, expected.gang_cleared);
+        assert_eq!(streamed.discovered_vehicles, expected.discovered_vehicles);
+        assert_eq!(streamed.discovery_found, expected.discovery_found);
+        assert_eq!(streamed.wishlist, expected.wishlist);
+        assert_eq!(streamed.wishlist.delivered_models, HashSet::from(["zorrusso".to_string(), "dubsta".to_string()]));
+    }
 }

@@ -247,6 +247,549 @@ local function write_waypoint(dt: number)
     end
 end
 
+-- === Randy's Wish List live radar ===
+-- Mission/fence stat ids verified against NotHGM/gta6-hash-database (MIT).
+local STAT_HIGHEST_MEDAL = 0x88B7A27F
+local STAT_FENCED = 0x3A9437FC
+local ITEM_VEHICLE = 0xDD245B9C
+local SCOPE_RANDY = 0xC71DBE0E
+local SCOPE_CLONIN = 0xDCF9647D -- Clonin' Keys, Makin' Gs (unlocks Randy's Wish List)
+local SCOPE_WISHLIST = 0x17A0E182 -- Randy's Wish List completion
+local SCOPE_DELIVERY_DAY = 0x69804B7D -- Delivery Day finale
+local BLIP_STYLE_WAYPOINT = 0x85C4987B
+local BLIP_COLOR_YELLOW = 0x96085F9C
+local WL_RADIUS_M = 180.0
+local WL_SCAN_INTERVAL = 0.5 -- s
+
+type WishlistCarDef = { model: string, name: string, hash: string? }
+local WISHLIST_CARS: { WishlistCarDef } = {
+    { model = "zorrusso", name = "Granforma Zorrusso", hash = nil },
+    { model = "vitello", name = "Pegassi Vitello", hash = nil },
+    { model = "infernus2", name = "Pegassi '96 Infernus", hash = nil },
+    { model = "windsor2", name = "Buckingham Windsor Drop", hash = nil },
+    { model = "toros", name = "Pegassi Toros", hash = nil },
+    { model = "tempesta", name = "Pegassi Tempesta", hash = nil },
+    { model = "paragon", name = "Ascot Paragon", hash = nil },
+    { model = "jugular", name = "Ocelot Jugular", hash = nil },
+    { model = "jubilee", name = "Buckingham Jubilee", hash = nil },
+    { model = "italirsx", name = "Grotti Itali RSX", hash = nil },
+    { model = "growler", name = "Pfister Growler", hash = nil },
+    { model = "gauntlet4", name = "Bravado Gauntlet Hellfire", hash = nil },
+    { model = "furia", name = "Piccia Furia", hash = nil },
+    { model = "dubsta", name = "Benefactor Dubsta", hash = nil },
+    { model = "banshee", name = "Bravado Banshee", hash = nil },
+    { model = "baller8", name = "Gallivanter Baller ST-D", hash = nil },
+    { model = "carbonizzare", name = "Grotti Carbonizzare", hash = nil },
+    { model = "neon", name = "Pfister Neon", hash = nil },
+    { model = "cypher", name = "Ubermacht Cypher", hash = nil },
+    { model = "mambagt", name = "Declasse '64 Mamba GT", hash = nil },
+    { model = "thrax", name = "Truffade Thrax", hash = nil },
+    { model = "coquette4", name = "Invetero Coquette D10", hash = nil },
+}
+local WL_BY_HASH: { [string]: WishlistCarDef } = {}
+for _, car in WISHLIST_CARS do
+    if type(vise.mm3_64) == "function" then
+        local ok_h, h = pcall(vise.mm3_64, car.model)
+        if ok_h and type(h) == "string" and #h > 0 then
+            car.hash = h
+            WL_BY_HASH[string.lower(h)] = car
+        end
+    end
+end
+
+local wl_enabled = vise.storage.get("wl_enabled") == "1"
+local wl_cfg_unlocked = vise.storage.get("wl_unlocked") == "1"
+local wl_cfg_completed = vise.storage.get("wl_completed") == "1"
+local wl_delivered: { [string]: boolean } = {}
+local wl_live_delivered: { [string]: boolean } = {}
+local wl_snooze_seq = 0
+local wl_snoozed: { [string]: boolean } = {}
+local wl_rescan_now = false
+local wl_scan_clock = WL_SCAN_INTERVAL
+local wl_last_json = vise.storage.get("wishlist_json")
+local wl_last_randy_fenced: number? = nil
+local wl_last_driven_model: string? = nil
+local wl_last_driven_age = 999.0
+
+do
+    local saved_csv = vise.storage.get("wl_delivered")
+    if type(saved_csv) == "string" then
+        for tok in string.gmatch(saved_csv, "[^,]+") do
+            wl_delivered[tok] = true
+        end
+    end
+end
+
+type TrackedCar = {
+    model: string,
+    name: string,
+    handle: string,
+    x: number,
+    y: number,
+    z: number,
+    dist: number,
+    dir: string,
+    blip: number?,
+    highlighted: boolean,
+}
+local wl_tracked: { [string]: TrackedCar } = {}
+local wl_acknowledged: { [string]: boolean } = {}
+local wl_pending_remove_blips: { [number]: number } = {}
+local wl_pending_remove_count = 0
+local WL_PENDING_BLIP_MAX = 256
+local WL_PENDING_BLIP_TRIES = 120
+local blip_rm_buf = buffer.create(4)
+local wl_interact_clock = 0.0
+
+local function valid_handle(h: any): boolean
+    if vise.native ~= nil and type(vise.native.handle_valid) == "function" then
+        return type(h) == "string" and vise.native.handle_valid(h) == true
+    end
+    if type(h) ~= "string" or #h == 0 or h == "0" then
+        return false
+    end
+    -- VISE entity handles are fixed-width raw byte strings; reject zero/space padding only.
+    for i = 1, #h do
+        local b = string.byte(h, i) or 0
+        if b ~= 0 and b ~= 32 and b ~= 9 and b ~= 10 and b ~= 13 then
+            return true
+        end
+    end
+    return false
+end
+
+local function read_stat_int(base: number, item: number, scope: number): number?
+    buffer.writeu32(sid, 0, base)
+    buffer.writeu32(sid, 4, item)
+    buffer.writeu32(sid, 8, scope)
+    buffer.writeu32(out, 0, 0)
+    local ok, got = pcall(vise.native.call, "STATS::STAT_ID_GET_INT", "buf,buf->b", sid, out)
+    if not ok or got ~= true then
+        return nil
+    end
+    return buffer.readi32(out, 0)
+end
+
+local function compass_dir(dx: number, dy: number): string
+    local deg = (math.deg(math.atan2(dx, dy)) + 360.0) % 360.0
+    local dirs = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" }
+    local idx = math.floor((deg + 22.5) / 45.0) % 8 + 1
+    return dirs[idx]
+end
+
+local function try_remove_blip(id: number): boolean
+    buffer.writei32(blip_rm_buf, 0, id)
+    local ok = pcall(vise.native.call, "MAP::REMOVE_BLIP", "buf->", blip_rm_buf)
+    return ok and buffer.readi32(blip_rm_buf, 0) == 0
+end
+
+local function clear_car_visuals(c: TrackedCar)
+    if c.highlighted and valid_handle(c.handle) then
+        pcall(vise.native.call, "GRAPHICS::_SET_HIGHLIGHT_FOR_ENTITY", "h,b,v3->", c.handle, false, 0.0, 0.0, 0.0)
+        c.highlighted = false
+    end
+    if c.blip ~= nil then
+        local bid = c.blip
+        c.blip = nil
+        if not try_remove_blip(bid) then
+            if wl_pending_remove_blips[bid] == nil and wl_pending_remove_count < WL_PENDING_BLIP_MAX then
+                wl_pending_remove_blips[bid] = 1
+                wl_pending_remove_count += 1
+            end
+        end
+    end
+end
+
+local function clear_all_wl_visuals()
+    for _, c in wl_tracked do
+        clear_car_visuals(c)
+    end
+    wl_tracked = {}
+    wl_acknowledged = {}
+end
+
+local function flush_pending_blips()
+    for bid, tries in wl_pending_remove_blips do
+        if try_remove_blip(bid) or tries >= WL_PENDING_BLIP_TRIES then
+            wl_pending_remove_blips[bid] = nil
+            wl_pending_remove_count -= 1
+        else
+            wl_pending_remove_blips[bid] = tries + 1
+        end
+    end
+end
+
+local function is_delivered(model: string): boolean
+    return wl_delivered[model] == true or wl_live_delivered[model] == true
+end
+
+local function apply_wl_cfg(payload: any)
+    if type(payload) ~= "table" then
+        return
+    end
+    if type(payload.enabled) == "boolean" then
+        wl_enabled = payload.enabled
+        vise.storage.set("wl_enabled", if wl_enabled then "1" else "0")
+    end
+    if type(payload.unlocked) == "boolean" then
+        wl_cfg_unlocked = payload.unlocked
+        vise.storage.set("wl_unlocked", if wl_cfg_unlocked then "1" else "0")
+    end
+    if type(payload.completed) == "boolean" then
+        wl_cfg_completed = payload.completed
+        vise.storage.set("wl_completed", if wl_cfg_completed then "1" else "0")
+    end
+    if type(payload.delivered) == "table" then
+        local fresh: { [string]: boolean } = {}
+        local list: { string } = {}
+        for _, m in payload.delivered do
+            if type(m) == "string" and #m > 0 then
+                fresh[m] = true
+                table.insert(list, m)
+            end
+        end
+        wl_delivered = fresh
+        vise.storage.set("wl_delivered", table.concat(list, ","))
+    end
+    if type(payload.snooze) == "number" and payload.snooze > wl_snooze_seq then
+        wl_snooze_seq = payload.snooze
+        for model, _ in wl_tracked do
+            wl_snoozed[model] = true
+        end
+    end
+    -- Native clears must run on the tick thread; apply_wl_cfg can fire from the VISE file-watch callback.
+    wl_rescan_now = true
+end
+
+if vise.events ~= nil and type(vise.events.on) == "function" then
+    vise.events.on("gtavimap:wishlist_cfg", apply_wl_cfg)
+    if type(vise.events.emit) == "function" then
+        vise.events.emit("gtavimap:wishlist_sync_ready", true)
+    end
+end
+
+local function escape_json_str(s: string): string
+    local out_s = string.gsub(s, "\\", "\\\\")
+    out_s = string.gsub(out_s, '"', '\\"')
+    return out_s
+end
+
+local function write_wishlist_state(unlocked: boolean, completed: boolean)
+    local live_del: { string } = {}
+    for m in wl_live_delivered do
+        table.insert(live_del, '"' .. escape_json_str(m) .. '"')
+    end
+    table.sort(live_del)
+
+    local cars_arr: { string } = {}
+    local ordered: { TrackedCar } = {}
+    for _, c in wl_tracked do
+        if not wl_snoozed[c.model] then
+            table.insert(ordered, c)
+        end
+    end
+    table.sort(ordered, function(a, b)
+        if a.name ~= b.name then
+            return a.name < b.name
+        end
+        return a.dist < b.dist
+    end)
+    for _, c in ordered do
+        table.insert(
+            cars_arr,
+            string.format(
+                '{"model":"%s","name":"%s","x":%.1f,"y":%.1f,"z":%.1f,"dist":%d,"dir":"%s"}',
+                escape_json_str(c.model),
+                escape_json_str(c.name),
+                c.x,
+                c.y,
+                c.z,
+                math.floor(c.dist + 0.5),
+                c.dir
+            )
+        )
+    end
+    local json = string.format(
+        '{"unlocked":%s,"completed":%s,"delivered":[%s],"cars":[%s]}',
+        if unlocked then "true" else "false",
+        if completed then "true" else "false",
+        table.concat(live_del, ","),
+        table.concat(cars_arr, ",")
+    )
+    if json ~= wl_last_json then
+        wl_last_json = json
+        vise.storage.set("wishlist_json", json)
+    end
+end
+
+local function check_wishlist_interaction(ped: string)
+    if next(wl_tracked) == nil then
+        return
+    end
+    local interacted: { [string]: boolean } = {}
+    local function mark_if_valid(ok: boolean, h: any)
+        if ok and valid_handle(h) then
+            interacted[h :: string] = true
+        end
+    end
+    mark_if_valid(pcall(vise.native.call, "PED::GET_VEHICLE_PED_IS_IN", "h,b->h", ped, false))
+    mark_if_valid(pcall(vise.native.call, "PED::GET_VEHICLE_PED_IS_ENTERING", "h,b->h", ped, false))
+    mark_if_valid(pcall(vise.native.call, "ENTITY::_GET_ENTITY_INTERACTING_ENTITY", "h->h", ped))
+    mark_if_valid(pcall(vise.native.call, "PED::_GET_PED_INTERACTION_ENTITY", "h->h", ped))
+
+    local ok_id, pid = pcall(vise.native.call, "PLAYER::PLAYER_ID", "->i32")
+    -- shortcut: VISE PLAYER_ID returned 1693031136 live; skip aim ack until the native arg is verified.
+    local ok_ph, can_enter_phone = pcall(vise.native.call, "MOBILE::_CAN_PED_ENTER_MOBILE_PHONE_STATE", "h->b", ped)
+    local phone_or_waink_open = ok_ph and can_enter_phone == false
+    local ok_pi, ped_interacting = pcall(vise.native.call, "PED::_GET_PED_IS_INTERACTING_WITH_ENTITY", "h->b", ped)
+    local close_action = phone_or_waink_open or (ok_pi and ped_interacting == true)
+
+    local closest_close: TrackedCar? = nil
+    for _, c in wl_tracked do
+        if not wl_acknowledged[c.handle] and valid_handle(c.handle) then
+            if interacted[c.handle] then
+                wl_acknowledged[c.handle] = true
+                clear_car_visuals(c)
+            elseif c.dist <= 15.0 then
+                local aiming = false
+                if ok_id and type(pid) == "number" and pid >= 0 and pid < 64 then
+                    local ok_aim, a = pcall(vise.native.call, "PLAYER::IS_PLAYER_FREE_AIMING_AT_ENTITY", "i32,h->b", pid, c.handle)
+                    aiming = ok_aim and a == true
+                end
+                if aiming then
+                    wl_acknowledged[c.handle] = true
+                    clear_car_visuals(c)
+                elseif close_action and c.dist <= 8.0 then
+                    if closest_close == nil or c.dist < closest_close.dist then
+                        closest_close = c
+                    end
+                end
+            end
+        end
+    end
+    if closest_close ~= nil then
+        wl_acknowledged[closest_close.handle] = true
+        clear_car_visuals(closest_close)
+    end
+end
+
+local function update_wishlist(dt: number, ped: string)
+    flush_pending_blips()
+    if next(wl_snoozed) ~= nil then
+        for model, c in wl_tracked do
+            if wl_snoozed[model] then
+                clear_car_visuals(c)
+            end
+        end
+    end
+    wl_last_driven_age += dt
+    wl_interact_clock += dt
+    if wl_interact_clock >= 0.2 then
+        wl_interact_clock = 0.0
+        check_wishlist_interaction(ped)
+    end
+    wl_scan_clock += dt
+    if not wl_rescan_now and wl_scan_clock < WL_SCAN_INTERVAL then
+        return
+    end
+    wl_rescan_now = false
+    wl_scan_clock = 0
+
+    -- Check live mission unlock / completion / Randy delivery counter.
+    local clonin = read_stat_int(STAT_HIGHEST_MEDAL, 0, SCOPE_CLONIN) or 0
+    local wl_done_stat = read_stat_int(STAT_HIGHEST_MEDAL, 0, SCOPE_WISHLIST) or 0
+    local delivery_day = read_stat_int(STAT_HIGHEST_MEDAL, 0, SCOPE_DELIVERY_DAY) or 0
+    local randy_fenced = read_stat_int(STAT_FENCED, ITEM_VEHICLE, SCOPE_RANDY)
+    local cfg_unlocked = wl_cfg_unlocked or clonin > 0 or (randy_fenced ~= nil and randy_fenced > 0)
+    local cfg_completed = wl_cfg_completed or wl_done_stat > 0 or delivery_day > 0
+    if not wl_enabled or not cfg_unlocked or cfg_completed then
+        if randy_fenced ~= nil then
+            wl_last_randy_fenced = randy_fenced
+        end
+        local remaining = 0
+        for _, car in WISHLIST_CARS do
+            if not is_delivered(car.model) then
+                remaining += 1
+            end
+        end
+        if next(wl_tracked) ~= nil then
+            clear_all_wl_visuals()
+        end
+        write_wishlist_state(cfg_unlocked, cfg_completed or remaining == 0)
+        return
+    end
+
+    local ok_p, px, py, pz = pcall(vise.native.call, "ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
+    if not ok_p or type(px) ~= "number" or type(py) ~= "number" or type(pz) ~= "number" then
+        return
+    end
+    if px == 0.0 and py == 0.0 and pz == 0.0 then
+        return
+    end
+    local ok_pv, pveh = pcall(vise.native.call, "PED::GET_VEHICLE_PED_IS_IN", "h,b->h", ped, false)
+    local player_veh = if ok_pv and valid_handle(pveh) then pveh :: string else nil
+    if player_veh ~= nil then
+        wl_acknowledged[player_veh] = true
+        wl_last_driven_model = nil
+        local ok_pm, pmod = pcall(vise.native.call, "ENTITY::GET_ENTITY_MODEL", "h->u64", player_veh)
+        if ok_pm and type(pmod) == "string" then
+            local driven_car = WL_BY_HASH[string.lower(pmod)]
+            if driven_car ~= nil and not is_delivered(driven_car.model) then
+                wl_last_driven_model = driven_car.model
+                wl_last_driven_age = 0.0
+            end
+        end
+    end
+    if randy_fenced ~= nil then
+        if wl_last_randy_fenced ~= nil
+            and randy_fenced > wl_last_randy_fenced
+            and wl_last_driven_model ~= nil
+            and wl_last_driven_age <= 60.0
+        then
+            wl_live_delivered[wl_last_driven_model] = true
+            wl_last_driven_model = nil
+        end
+        wl_last_randy_fenced = randy_fenced
+    end
+    local remaining = 0
+    for _, car in WISHLIST_CARS do
+        if not is_delivered(car.model) then
+            remaining += 1
+        end
+    end
+    local completed = cfg_completed or remaining == 0
+    if completed then
+        clear_all_wl_visuals()
+        write_wishlist_state(cfg_unlocked, true)
+        return
+    end
+
+    -- Official VISE 1.0.2.1 cookbook scan: ITEMSETS + ENTITY::_GET_ENTITIES_NEAR_POINT (type 2 = vehicles).
+    local ok_is, iset = pcall(vise.native.call, "ITEMSETS::CREATE_ITEMSET", "b->i32", true)
+    if not ok_is or type(iset) ~= "number" or iset == 0 then
+        return
+    end
+
+    local best_by_model: { [string]: { car: WishlistCarDef, handle: string, x: number, y: number, z: number, dist: number } } = {}
+    local ok_n, count = pcall(
+        vise.native.call,
+        "ENTITY::_GET_ENTITIES_NEAR_POINT",
+        "v3,f32,i32,i32->i32",
+        px,
+        py,
+        pz,
+        WL_RADIUS_M,
+        iset,
+        2
+    )
+    if ok_n and type(count) == "number" and count > 0 then
+        local limit = math.min(count, 256)
+        for idx = 0, limit - 1 do
+            local ok_it, item = pcall(vise.native.call, "ITEMSETS::GET_INDEXED_ITEM_IN_ITEMSET", "i32,i32->i32", idx, iset)
+            if ok_it and type(item) == "number" and item ~= 0 then
+                local ok_vh, vh = pcall(vise.native.call, "MISC::_GET_VEHICLE_FROM_INDEXED_ITEM", "i32->h", item)
+                if ok_vh and valid_handle(vh) and vh ~= player_veh then
+                    local vhandle = vh :: string
+                    local ok_m, mhash = pcall(vise.native.call, "ENTITY::GET_ENTITY_MODEL", "h->u64", vhandle)
+                    if ok_m and type(mhash) == "string" then
+                        local car = WL_BY_HASH[string.lower(mhash)]
+                        if car ~= nil and not is_delivered(car.model) then
+                            local ok_vc, vx, vy, vz = pcall(vise.native.call, "ENTITY::GET_ENTITY_COORDS", "h,b->v3", vhandle, true)
+                            if ok_vc and type(vx) == "number" and type(vy) == "number" and type(vz) == "number" then
+                                local dist = math.sqrt((vx - px) * (vx - px) + (vy - py) * (vy - py))
+                                if dist <= WL_RADIUS_M then
+                                    local cur = best_by_model[car.model]
+                                    if cur == nil or dist < cur.dist then
+                                        best_by_model[car.model] = {
+                                            car = car,
+                                            handle = vhandle,
+                                            x = vx,
+                                            y = vy,
+                                            z = vz,
+                                            dist = dist,
+                                        }
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    pcall(vise.native.call, "ITEMSETS::DESTROY_ITEMSET", "i32->", iset)
+
+    for model, hit in best_by_model do
+        local dir = compass_dir(hit.x - px, hit.y - py)
+        local prev = wl_tracked[model]
+        if prev == nil then
+            local entry: TrackedCar = {
+                model = model,
+                name = hit.car.name,
+                handle = hit.handle,
+                x = hit.x,
+                y = hit.y,
+                z = hit.z,
+                dist = hit.dist,
+                dir = dir,
+                blip = nil,
+                highlighted = false,
+            }
+            wl_tracked[model] = entry
+            if not wl_snoozed[model] and not wl_acknowledged[hit.handle] then
+                pcall(vise.native.call, "GRAPHICS::_SET_HIGHLIGHT_FOR_ENTITY", "h,b,v3->", hit.handle, true, 1.0, 0.78, 0.15)
+                entry.highlighted = true
+                local ok_b, bid = pcall(vise.native.call, "MAP::BLIP_ADD_FOR_ENTITY", "u32,h,u32,i32,v3,b->i32", BLIP_STYLE_WAYPOINT, hit.handle, 0, 0, 0.0, 0.0, 0.0, false)
+                if ok_b and type(bid) == "number" and bid ~= 0 then
+                    entry.blip = bid
+                    pcall(vise.native.call, "MAP::_BLIP_OVERRIDE_COLOUR", "i32,b,u32->b", bid, true, BLIP_COLOR_YELLOW)
+                end
+            end
+        else
+            if prev.handle ~= hit.handle then
+                clear_car_visuals(prev)
+                prev.handle = hit.handle
+            end
+            prev.x, prev.y, prev.z, prev.dist, prev.dir = hit.x, hit.y, hit.z, hit.dist, dir
+            if not wl_snoozed[model] and not wl_acknowledged[hit.handle] then
+                -- Re-apply highlight each scan so moving/streaming vehicles keep glowing until interacted with.
+                pcall(vise.native.call, "GRAPHICS::_SET_HIGHLIGHT_FOR_ENTITY", "h,b,v3->", hit.handle, true, 1.0, 0.78, 0.15)
+                prev.highlighted = true
+                if prev.blip == nil then
+                    local ok_b, bid = pcall(vise.native.call, "MAP::BLIP_ADD_FOR_ENTITY", "u32,h,u32,i32,v3,b->i32", BLIP_STYLE_WAYPOINT, hit.handle, 0, 0, 0.0, 0.0, 0.0, false)
+                    if ok_b and type(bid) == "number" and bid ~= 0 then
+                        prev.blip = bid
+                        pcall(vise.native.call, "MAP::_BLIP_OVERRIDE_COLOUR", "i32,b,u32->b", bid, true, BLIP_COLOR_YELLOW)
+                    end
+                end
+            end
+        end
+    end
+
+    for model, c in wl_tracked do
+        if best_by_model[model] == nil then
+            clear_car_visuals(c)
+            wl_tracked[model] = nil
+            wl_snoozed[model] = nil
+        end
+    end
+    for h in wl_acknowledged do
+        local ok_ex, exists = pcall(vise.native.call, "ENTITY::DOES_ENTITY_EXIST", "h->b", h)
+        if not ok_ex or exists ~= true then
+            wl_acknowledged[h] = nil
+        end
+    end
+
+    write_wishlist_state(cfg_unlocked, completed)
+end
+
+if type(vise.on_unload) == "function" then
+    vise.on_unload(function()
+        clear_all_wl_visuals()
+        flush_pending_blips()
+    end)
+end
+
 local sweep_ok = true
 vise.on_tick(function(dt)
     if not vise.native.available() then
@@ -255,10 +798,14 @@ vise.on_tick(function(dt)
     local ok, ped = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->h")
     if not ok or type(ped) ~= "string" or ped == "" or ped == "0" then
         cursor, sweep, sweep_ok = 1, {}, true -- not in play (menu / loading): restart the sweep once back
+        if next(wl_tracked) ~= nil then
+            clear_all_wl_visuals()
+        end
         return
     end
     write_cam_yaw(dt)
     write_waypoint(dt)
+    update_wishlist(dt, ped)
     if cursor == 1 then
         sweep_ok = true
         refresh_inventories(ped)

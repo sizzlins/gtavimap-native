@@ -20,10 +20,11 @@ use data::{
     MAX_CUSTOM_PINS,
 };
 use http::HttpClient;
-use live::{ram_category_matches, LivePlayer, LiveTracker};
+use live::{ram_category_matches, LivePlayer, LiveTracker, LiveWishlistCar};
 use render::{rgb_to_colorref, PixelCanvas};
 use save::{
     load_crypto_params, read_save_collectibles, CryptoParams, SaveBridge, SaveSummary,
+    WishlistSaveState,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -196,6 +197,7 @@ const MENU_PRESET_DELETE_BASE: usize = 300;
 struct PendingSaveSync {
     matched: HashSet<String>,
     summary: Option<SaveSummary>,
+    wishlist: Option<WishlistSaveState>,
     /// The save stamp that actually decoded successfully, if any.
     synced: Option<(PathBuf, SystemTime)>,
 }
@@ -798,6 +800,7 @@ struct AppState {
     mouse_x: i32,
     mouse_y: i32,
     hovered_marker: Option<usize>,
+    hovered_wishlist: Option<String>,
     hovered_stack: usize,
     selected_marker: Option<usize>,
     hovered_row: Option<usize>,
@@ -853,6 +856,21 @@ struct AppState {
     hide_star: bool,
     /// Hidden progress.json `new_icons` switch (false = older icon atlas).
     new_icons: bool,
+    wishlist_hwnd: HWND,
+    wishlist_popup_visible: bool,
+    wishlist_popup_hover_row: Option<usize>,
+    wishlist_save_ready: bool,
+    wishlist_radar_prompted: bool,
+    wishlist_radar_enabled: bool,
+    wishlist_win_x: Option<i32>,
+    wishlist_win_y: Option<i32>,
+    wishlist_save: WishlistSaveState,
+    wishlist_snooze_seq: u32,
+    wishlist_snoozed: HashSet<String>,
+    wishlist_prompt_yes_btn: Option<BtnRect>,
+    wishlist_prompt_no_btn: Option<BtnRect>,
+    wishlist_prompt_rect: Option<(i32, i32, i32, i32)>,
+    wishlist_toggle_btn: Option<BtnRect>,
     compass_tween: Option<CompassTween>,
     compass_last_tick: Option<Instant>,
     aimed_marker: Option<usize>,
@@ -1413,10 +1431,183 @@ impl AppState {
             fastest_game_gps: self.fastest_game_gps,
             fastest_gps_default_migrated: self.fastest_gps_default_migrated,
             hide_star: self.hide_star,
+            wishlist_radar_prompted: self.wishlist_radar_prompted,
+            wishlist_radar_enabled: self.wishlist_radar_enabled,
+            wishlist_win_x: self.wishlist_win_x,
+            wishlist_win_y: self.wishlist_win_y,
+            wishlist_snooze_seq: self.wishlist_snooze_seq,
         };
         if let Err(e) = p.save(&self.progress_path) {
             self.loading_msg = format!("Progress save failed: {e}");
         }
+    }
+
+    fn wishlist_unlocked(&self) -> bool {
+        self.wishlist_save.unlocked
+            || self.live.mod_wishlist.as_ref().is_some_and(|w| w.unlocked)
+    }
+
+    fn wishlist_completed(&self) -> bool {
+        self.wishlist_save.completed
+            || self.live.mod_wishlist.as_ref().is_some_and(|w| w.completed)
+    }
+
+    fn wishlist_delivered_models(&self) -> Vec<String> {
+        let mut set: HashSet<String> = self.wishlist_save.delivered_models.clone();
+        if let Some(ref w) = self.live.mod_wishlist {
+            set.extend(w.delivered_models.iter().cloned());
+        }
+        let mut v: Vec<String> = set.into_iter().collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn should_show_wishlist_prompt(&self) -> bool {
+        self.wishlist_save_ready && !self.wishlist_radar_prompted && !self.wishlist_completed()
+    }
+
+    fn visible_wishlist_cars(&self) -> Vec<LiveWishlistCar> {
+        if !self.wishlist_radar_enabled || !self.wishlist_unlocked() || self.wishlist_completed() {
+            return Vec::new();
+        }
+        let Some(ref w) = self.live.mod_wishlist else {
+            return Vec::new();
+        };
+        let delivered: HashSet<String> = self.wishlist_delivered_models().into_iter().collect();
+        w.cars
+            .iter()
+            .filter(|c| !self.wishlist_snoozed.contains(&c.model) && !delivered.contains(&c.model))
+            .cloned()
+            .collect()
+    }
+
+    fn sync_wishlist_snooze(&mut self) {
+        if self.wishlist_snoozed.is_empty() {
+            return;
+        }
+        let active: HashSet<&str> = self
+            .live
+            .mod_wishlist
+            .as_ref()
+            .map(|w| w.cars.iter().map(|c| c.model.as_str()).collect())
+            .unwrap_or_default();
+        self.wishlist_snoozed.retain(|m| active.contains(m.as_str()));
+    }
+
+    fn push_wishlist_cfg(&self) {
+        let delivered = self.wishlist_delivered_models();
+        self.live.write_wishlist_cfg(
+            self.wishlist_radar_enabled,
+            self.wishlist_unlocked(),
+            self.wishlist_completed(),
+            self.wishlist_snooze_seq,
+            &delivered,
+        );
+    }
+
+    fn snooze_wishlist_cars(&mut self) {
+        let vis = self.visible_wishlist_cars();
+        if !vis.is_empty() {
+            for c in vis {
+                self.wishlist_snoozed.insert(c.model);
+            }
+            self.wishlist_snooze_seq = self.wishlist_snooze_seq.wrapping_add(1);
+            self.save_progress();
+            self.push_wishlist_cfg();
+        }
+        self.sync_wishlist_window();
+        self.invalidate();
+    }
+
+    fn set_wishlist_radar_enabled(&mut self, enabled: bool) {
+        self.wishlist_radar_prompted = true;
+        self.wishlist_radar_enabled = enabled;
+        self.wishlist_prompt_yes_btn = None;
+        self.wishlist_prompt_no_btn = None;
+        if enabled {
+            self.wishlist_snoozed.clear();
+            let missing = self
+                .live
+                .missing_script_targets(EMBEDDED_SYNC_LUAU.as_bytes(), EMBEDDED_ROUTE_ASI);
+            if !missing.is_empty() {
+                self.declined_mod_install = false;
+                self.install_targets = missing;
+                self.loading_msg =
+                    "Randy's Wish List radar enabled · install/update VISE script below to activate".into();
+            } else if !self.wishlist_unlocked() {
+                self.loading_msg =
+                    "Randy's Wish List radar enabled (will activate once you unlock the mission)".into();
+            } else if self.wishlist_completed() {
+                self.loading_msg = "Randy's Wish List is already complete".into();
+            } else {
+                self.loading_msg = "Randy's Wish List radar: ON".into();
+            }
+        } else {
+            self.loading_msg = "Randy's Wish List radar: OFF".into();
+        }
+        self.save_progress();
+        self.push_wishlist_cfg();
+        self.sync_wishlist_window();
+        self.invalidate();
+    }
+
+    fn sync_wishlist_window(&mut self) {
+        if self.wishlist_hwnd.is_null() {
+            self.wishlist_popup_visible = false;
+            return;
+        }
+        let cars = self.visible_wishlist_cars();
+        let main_hidden = !self.hwnd.is_null()
+            && unsafe { IsIconic(self.hwnd) != 0 || IsWindowVisible(self.hwnd) == 0 };
+        if cars.is_empty() || main_hidden {
+            if self.wishlist_popup_visible {
+                self.wishlist_popup_visible = false;
+                self.wishlist_popup_hover_row = None;
+                unsafe {
+                    ShowWindow(self.wishlist_hwnd, SW_HIDE);
+                }
+            }
+            return;
+        }
+        let (ww, wh) = self.wishlist_popup_size(cars.len());
+        let first_show = !self.wishlist_popup_visible;
+        let (wx, wy) = if first_show {
+            let mut main_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let has_main = !self.hwnd.is_null() && unsafe { GetWindowRect(self.hwnd, &mut main_rc) } != 0;
+            let def_x = if has_main {
+                main_rc.right - ww - 16
+            } else {
+                (unsafe { GetSystemMetrics(SM_CXSCREEN) }) - ww - 24
+            };
+            let def_y = if has_main { main_rc.top + 48 } else { 48 };
+            let x = self.wishlist_win_x.unwrap_or(def_x);
+            let y = self.wishlist_win_y.unwrap_or(def_y);
+            clamp_wishlist_pos(x, y, ww, wh)
+        } else {
+            (0, 0)
+        };
+        let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
+        if first_show {
+            flags |= SWP_SHOWWINDOW;
+        } else {
+            flags |= SWP_NOMOVE;
+        }
+        // Owned by the main window, no-activate/toolwindow styles: stays above the owner,
+        // never topmost over GTA VI, and never steals focus or shows a taskbar button.
+        unsafe {
+            SetWindowPos(self.wishlist_hwnd, ptr::null_mut(), wx, wy, ww, wh, flags);
+            InvalidateRect(self.wishlist_hwnd, ptr::null(), 0);
+        }
+        self.wishlist_popup_visible = true;
+    }
+
+    fn wishlist_popup_size(&self, count: usize) -> (i32, i32) {
+        let rows = count.clamp(1, 8) as i32;
+        let ww = self.scaled(288).max(240);
+        let hdr = self.scaled(28).max(24);
+        let row_h = self.scaled(24).max(20);
+        let pad = self.scaled(6).max(4);
+        (ww, hdr + rows * row_h + pad)
     }
 
     fn refresh_install_prompt(&mut self) {
@@ -1426,7 +1617,9 @@ impl AppState {
             self.install_no_btn = None;
             return;
         }
-        self.install_targets = self.live.missing_script_targets(EMBEDDED_ROUTE_ASI);
+        self.install_targets = self
+            .live
+            .missing_script_targets(EMBEDDED_SYNC_LUAU.as_bytes(), EMBEDDED_ROUTE_ASI);
         if self.install_targets.is_empty() {
             self.install_yes_btn = None;
             self.install_no_btn = None;
@@ -1445,6 +1638,7 @@ impl AppState {
                     ""
                 };
                 self.loading_msg = format!("Installed {n_files} live mod file(s){note}");
+                self.push_wishlist_cfg();
                 self.live.poll();
             }
             Err(e) => {
@@ -1728,6 +1922,7 @@ impl AppState {
             }
             Err(e) => {
                 self.loading_msg = format!("Data load failed: {e}");
+                self.wishlist_save_ready = true;
                 self.invalidate();
             }
         }
@@ -1770,6 +1965,11 @@ impl AppState {
             return;
         }
         self.maybe_start_save_sync();
+        if !self.save_sync_in_flight && !self.wishlist_save_ready {
+            // No save to decode, or save sync cannot start: stop hiding the first-open card.
+            self.wishlist_save_ready = true;
+            self.invalidate();
+        }
         trim_working_set();
     }
 
@@ -1802,9 +2002,19 @@ impl AppState {
                 .map(|dec| {
                     let matched = bridge.match_save(&dec);
                     let summary = dec.summary(matched.len());
-                    PendingSaveSync { matched, summary: Some(summary), synced: Some(stamp.clone()) }
+                    PendingSaveSync {
+                        matched,
+                        summary: Some(summary),
+                        wishlist: Some(dec.wishlist),
+                        synced: Some(stamp.clone()),
+                    }
                 })
-                .unwrap_or(PendingSaveSync { matched: HashSet::new(), summary: None, synced: None });
+                .unwrap_or(PendingSaveSync {
+                    matched: HashSet::new(),
+                    summary: None,
+                    wishlist: None,
+                    synced: None,
+                });
             *pending_slot.lock().unwrap() = Some(outcome);
             unsafe {
                 PostMessageW(hwnd_val as HWND, WM_SAVE_SYNC, 0, 0);
@@ -1817,6 +2027,10 @@ impl AppState {
         let Some(outcome) = self.pending_save_sync.lock().unwrap().take() else {
             return;
         };
+        if !self.wishlist_save_ready {
+            self.wishlist_save_ready = true;
+            self.invalidate();
+        }
         if let Some(stamp) = outcome.synced.clone() {
             self.last_synced_save = Some(stamp);
             self.save_sync_retry_at = None;
@@ -1826,6 +2040,18 @@ impl AppState {
         let had_summary = outcome.summary.is_some();
         if let Some(summary) = outcome.summary {
             self.save_summary = Some(summary);
+        }
+        if let Some(wl) = outcome.wishlist {
+            let changed_wl = self.wishlist_save != wl;
+            self.wishlist_save = wl;
+            if self.wishlist_completed() && !self.wishlist_radar_prompted {
+                self.wishlist_radar_prompted = true;
+                self.save_progress();
+            }
+            if changed_wl {
+                self.push_wishlist_cfg();
+                self.sync_wishlist_window();
+            }
         }
         let mut added = 0usize;
         for key in outcome.matched {
@@ -1956,6 +2182,7 @@ impl AppState {
         let (mx, my, mw, mh) = self.map_rect();
         if x < mx {
             let prev_marker = self.hovered_marker;
+            let prev_wl = self.hovered_wishlist.take();
             let prev_row = self.hovered_row;
             let prev_stack = self.hovered_stack;
             self.hovered_marker = None;
@@ -1971,6 +2198,7 @@ impl AppState {
                 self.hovered_row = None;
             }
             if prev_marker != self.hovered_marker
+                || prev_wl.is_some()
                 || prev_row != self.hovered_row
                 || prev_stack != self.hovered_stack
             {
@@ -1982,6 +2210,7 @@ impl AppState {
         self.hovered_row = None;
         if x >= mx + mw || y < my || y >= my + mh {
             let changed = self.hovered_marker.take().is_some()
+                || self.hovered_wishlist.take().is_some()
                 || prev_row.is_some()
                 || self.hovered_stack != 0;
             self.hovered_stack = 0;
@@ -2031,7 +2260,22 @@ impl AppState {
                 }
             }
         }
-        let next = hit_test(hits.iter().copied(), vx, vy, 11.0);
+        let next_wl = self
+            .visible_wishlist_cars()
+            .into_iter()
+            .filter_map(|c| {
+                let (u, v) = game_to_uv(c.x, c.y);
+                let (sx, sy) = self.cam.uv_to_viewport(u, v, vp_w, vp_h);
+                let d2 = (sx - vx).powi(2) + (sy - vy).powi(2);
+                (d2 <= 196.0).then_some((d2, c.model))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, model)| model);
+        let next = if next_wl.is_some() {
+            None
+        } else {
+            hit_test(hits.iter().copied(), vx, vy, 11.0)
+        };
         let next_stack = if next.is_some() { hits.len().max(1) } else { 0 };
         if !near_shots.is_empty() {
             near_shots.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -2042,10 +2286,12 @@ impl AppState {
             }
         }
         if next != self.hovered_marker
+            || next_wl != self.hovered_wishlist
             || prev_row != self.hovered_row
             || next_stack != self.hovered_stack
         {
             self.hovered_marker = next;
+            self.hovered_wishlist = next_wl;
             self.hovered_stack = next_stack;
             if let Some(mi) = next {
                 // Start fetching hovered pin's screenshot immediately (don't wait for WM_PAINT).
@@ -2269,6 +2515,22 @@ impl AppState {
             self.invalidate();
             return ClickAction::None;
         }
+        if !right_click && self.should_show_wishlist_prompt() {
+            if self.wishlist_prompt_yes_btn.is_some_and(|b| hit_rect(b, x, y)) {
+                self.set_wishlist_radar_enabled(true);
+                return ClickAction::None;
+            }
+            if self.wishlist_prompt_no_btn.is_some_and(|b| hit_rect(b, x, y)) {
+                self.set_wishlist_radar_enabled(false);
+                return ClickAction::None;
+            }
+            if self
+                .wishlist_prompt_rect
+                .is_some_and(|(x0, y0, x1, y1)| x >= x0 && x < x1 && y >= y0 && y < y1)
+            {
+                return ClickAction::None;
+            }
+        }
         if !right_click && !self.install_targets.is_empty() {
             if self.install_yes_btn.is_some_and(|b| hit_rect(b, x, y)) {
                 self.accept_mod_install(EMBEDDED_ROUTE_ASI);
@@ -2333,6 +2595,10 @@ impl AppState {
         let sw = self.sidebar_w();
         if x < sw {
             if !right_click {
+                if self.wishlist_toggle_btn.is_some_and(|b| hit_rect(b, x, y)) {
+                    self.set_wishlist_radar_enabled(!self.wishlist_radar_enabled);
+                    return ClickAction::None;
+                }
                 for b in self.sidebar_buttons() {
                     if hit_rect(b, x, y) {
                         match b.id {
@@ -2471,6 +2737,11 @@ impl AppState {
                 self.canvas.draw_trail(&self.cam, &self.trail);
             }
             self.canvas.draw_custom_pins(&self.cam, &self.custom_pins);
+            let live_wl_cars = self.visible_wishlist_cars();
+            if !live_wl_cars.is_empty() {
+                let pts: Vec<(f64, f64)> = live_wl_cars.iter().map(|c| (c.x, c.y)).collect();
+                self.canvas.draw_wishlist_cars(&self.cam, &pts);
+            }
             let player_uv = self
                 .smooth_player
                 .or_else(|| self.live.player.as_ref().map(|p| (p.u, p.v)));
@@ -2536,6 +2807,47 @@ impl AppState {
             );
 
             SetBkMode(mem_dc, TRANSPARENT as i32);
+
+            // Compact short-name tag next to each live Randy's Wish List pin (expands on hover).
+            if !live_wl_cars.is_empty() {
+                SelectObject(mem_dc, self.font_small);
+                let pad = self.scaled(5);
+                for c in &live_wl_cars {
+                    let (u, v) = game_to_uv(c.x, c.y);
+                    let (sx, sy) = self.cam.uv_to_viewport(u, v, mw as f64, mh as f64);
+                    if sx < 0.0 || sy < 0.0 || sx > mw as f64 || sy > mh as f64 {
+                        continue;
+                    }
+                    let hovered = self.hovered_wishlist.as_deref() == Some(c.model.as_str());
+                    let lbl = if hovered {
+                        format!("Randy's Wish List: {} · {}m {}", c.name, c.dist_m, c.dir)
+                    } else {
+                        c.name
+                            .split_once(' ')
+                            .map_or(c.name.as_str(), |(_, rest)| rest)
+                            .to_string()
+                    };
+                    let max_lw = (mw - self.scaled(8)).max(self.scaled(40));
+                    let lw = (measure_line_width(mem_dc, &lbl) + pad * 2).min(max_lw);
+                    let lh = self.scaled(if hovered { 20 } else { 16 });
+                    let lx = (mx + sx.round() as i32 + self.scaled(12))
+                        .clamp(mx + 4, (mx + mw - lw - 4).max(mx + 4));
+                    let ly = (my + sy.round() as i32 - lh / 2)
+                        .clamp(my + 4, (my + mh - lh - 4).max(my + 4));
+                    fill_rect_rgb(mem_dc, lx, ly, lx + lw, ly + lh, 0x111622);
+                    frame_rect_rgb(mem_dc, lx, ly, lx + lw, ly + lh, if hovered { 0xF5B82E } else { 0xB88A24 });
+                    SetTextColor(mem_dc, rgb_to_colorref(0xF5B82E));
+                    draw_text_line(
+                        mem_dc,
+                        &lbl,
+                        lx + pad,
+                        ly,
+                        lx + lw - pad,
+                        ly + lh,
+                        DT_LEFT | DT_END_ELLIPSIS,
+                    );
+                }
+            }
 
             // 2. Sidebar toggle & Follow pills on top-left of map
             let map_btns = self.map_buttons();
@@ -2661,6 +2973,7 @@ impl AppState {
             }
 
             // 2b. One-click Yes / No mod installer card at bottom-left of map (when runner lacks live mods).
+            let mut bottom_card_top = my + mh - self.scaled(8);
             if !self.install_targets.is_empty() {
                 let pad = self.scaled(10);
                 let btn_h = self.scaled(26);
@@ -2674,10 +2987,10 @@ impl AppState {
                     .iter()
                     .map(|p| p.parent().unwrap_or(p).display().to_string())
                     .collect();
-                let need_sync = self
-                    .install_targets
-                    .iter()
-                    .any(|s| !s.join("gtavimap_sync.luau").is_file());
+                let need_sync = self.install_targets.iter().any(|s| {
+                    std::fs::read(s.join("gtavimap_sync.luau")).ok().as_deref()
+                        != Some(EMBEDDED_SYNC_LUAU.as_bytes())
+                });
                 let need_asi = !EMBEDDED_ROUTE_ASI.is_empty()
                     && self.install_targets.iter().any(|s| {
                         s.parent().is_some_and(|p| {
@@ -2694,7 +3007,7 @@ impl AppState {
                     (false, false) => "live mod files",
                 };
                 let body = format!(
-                    "Install or update {what} in {} for live tracking, double-click waypoints, and Fastest GPS.",
+                    "Install or update {what} in {} for live tracking, double-click waypoints, Fastest GPS, and Randy's Wish List radar.",
                     places.join(", ")
                 );
                 SelectObject(mem_dc, self.font_bold);
@@ -2703,7 +3016,8 @@ impl AppState {
                 let body_h = measure_wrapped_height(mem_dc, &body, inner_w).max(self.scaled(28));
                 let ch = pad + title_h + gap + body_h + gap + btn_h + pad;
                 let cx = mx + self.scaled(8);
-                let cy = (my + mh - ch - self.scaled(8)).max(my + self.scaled(48));
+                let cy = (bottom_card_top - ch).max(my + self.scaled(48));
+                bottom_card_top = cy - self.scaled(8);
                 fill_rect_rgb(mem_dc, cx, cy, cx + cw, cy + ch, 0x111622);
                 frame_rect_rgb(mem_dc, cx, cy, cx + cw, cy + ch, COL_BTN_ACTIVE);
                 SelectObject(mem_dc, self.font_bold);
@@ -2743,6 +3057,66 @@ impl AppState {
             } else {
                 self.install_yes_btn = None;
                 self.install_no_btn = None;
+            }
+
+            // 2b-ii. One-time first-open Yes / No card for Randy's Wish List live radar.
+            if self.should_show_wishlist_prompt() {
+                let pad = self.scaled(10);
+                let btn_h = self.scaled(26);
+                let gap = self.scaled(6);
+                let max_cw = (mw - self.scaled(16)).max(self.scaled(200));
+                let cw = self.scaled(360).min(max_cw);
+                let inner_w = (cw - pad * 2).max(self.scaled(140));
+                let title = "Enable Randy's Wish List Radar?";
+                let body = "Highlights undelivered Wish List cars spawned in your area in-game and opens a mini floating list. Stays hidden until you unlock the mission and turns off once complete.";
+                SelectObject(mem_dc, self.font_bold);
+                let title_h = measure_wrapped_height(mem_dc, title, inner_w).max(self.scaled(18));
+                SelectObject(mem_dc, self.font_small);
+                let body_h = measure_wrapped_height(mem_dc, body, inner_w).max(self.scaled(34));
+                let ch = pad + title_h + gap + body_h + gap + btn_h + pad;
+                let cx = mx + self.scaled(8);
+                let cy = (bottom_card_top - ch).max(my + self.scaled(48));
+                self.wishlist_prompt_rect = Some((cx, cy, cx + cw, cy + ch));
+                fill_rect_rgb(mem_dc, cx, cy, cx + cw, cy + ch, 0x111622);
+                frame_rect_rgb(mem_dc, cx, cy, cx + cw, cy + ch, 0xF5B82E);
+                SelectObject(mem_dc, self.font_bold);
+                SetTextColor(mem_dc, rgb_to_colorref(0xF5B82E));
+                draw_text_wrapped(mem_dc, title, cx + pad, cy + pad, cx + cw - pad, cy + pad + title_h);
+                SelectObject(mem_dc, self.font_small);
+                SetTextColor(mem_dc, rgb_to_colorref(COL_MUTED));
+                draw_text_wrapped(
+                    mem_dc,
+                    body,
+                    cx + pad,
+                    cy + pad + title_h + gap,
+                    cx + cw - pad,
+                    cy + pad + title_h + gap + body_h,
+                );
+                let by = cy + ch - pad - btn_h;
+                let yes_btn = BtnRect {
+                    id: 0,
+                    x: cx + pad,
+                    y: by,
+                    w: self.scaled(76),
+                    h: btn_h,
+                    label: "Yes",
+                };
+                let no_btn = BtnRect {
+                    id: 0,
+                    x: yes_btn.x + yes_btn.w + self.scaled(8),
+                    y: by,
+                    w: self.scaled(76),
+                    h: btn_h,
+                    label: "No",
+                };
+                draw_button(mem_dc, yes_btn, true, self.font_small);
+                draw_button(mem_dc, no_btn, false, self.font_small);
+                self.wishlist_prompt_yes_btn = Some(yes_btn);
+                self.wishlist_prompt_no_btn = Some(no_btn);
+            } else {
+                self.wishlist_prompt_yes_btn = None;
+                self.wishlist_prompt_no_btn = None;
+                self.wishlist_prompt_rect = None;
             }
 
             // 2c. Yes / No confirmation card for Collectibles / All / None bulk category switches.
@@ -2845,10 +3219,33 @@ impl AppState {
         fill_rect_rgb(hdc, 0, 0, sw, sh, COL_PANEL);
         fill_rect_rgb(hdc, sw - 1, 0, sw, sh, COL_BORDER);
 
-        // Title
+        // Title + compact Randy's Wish List toggle in the empty right half of the header
+        let wl_btn_w = self.scaled(84).max(74).min((sw / 3).max(60));
+        let wl_btn = BtnRect {
+            id: 0,
+            x: sw - 10 - wl_btn_w,
+            y: t.title_y,
+            w: wl_btn_w,
+            h: t.title_h.max(18),
+            label: if self.wishlist_radar_enabled {
+                "Wish List: On"
+            } else {
+                "Wish List: Off"
+            },
+        };
         SelectObject(hdc, self.font_bold);
         SetTextColor(hdc, rgb_to_colorref(COL_TEXT));
-        draw_text_line(hdc, "GTA VI Collectible Tracker", 10, t.title_y, sw - 10, t.title_y + t.title_h, DT_LEFT);
+        draw_text_line(
+            hdc,
+            "GTA VI Collectible Tracker",
+            10,
+            t.title_y,
+            (wl_btn.x - 6).max(16),
+            t.title_y + t.title_h,
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
+        draw_button(hdc, wl_btn, self.wishlist_radar_enabled, self.font_small);
+        self.wishlist_toggle_btn = Some(wl_btn);
 
         // Action buttons
         for b in self.sidebar_buttons() {
@@ -3348,6 +3745,32 @@ fn hit_rect(r: BtnRect, x: i32, y: i32) -> bool {
     x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
 }
 
+/// Clamp a popup rectangle into the work area of its nearest valid monitor
+/// (handles secondary/missing monitors without forcing everything onto primary).
+fn clamp_wishlist_pos(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    unsafe {
+        let rc = RECT {
+            left: x,
+            top: y,
+            right: x.saturating_add(w),
+            bottom: y.saturating_add(h),
+        };
+        let mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let (left, top, right, bottom) = if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
+            (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom)
+        } else {
+            let sw = GetSystemMetrics(SM_CXSCREEN).max(1);
+            let sh = GetSystemMetrics(SM_CYSCREEN).max(1);
+            (0, 0, sw, sh)
+        };
+        let nx = x.clamp(left, (right - w).max(left));
+        let ny = y.clamp(top, (bottom - h).max(top));
+        (nx, ny)
+    }
+}
+
 unsafe fn fill_rect_rgb(hdc: HDC, l: i32, t: i32, r: i32, b: i32, rgb: u32) {
     let brush = GetStockObject(DC_BRUSH) as HBRUSH;
     SetDCBrushColor(hdc, rgb_to_colorref(rgb));
@@ -3524,14 +3947,19 @@ fn waypoint_script(gx: f64, gy: f64, clear: bool) -> String {
         )
 }
 
-/// Write missing `gtavimap_sync.luau` (never overwriting an existing script) and
-/// install or update `gtavimap_route.asi` when embedded bytes differ from disk.
+/// Write missing or outdated `gtavimap_sync.luau` and install or update
+/// `gtavimap_route.asi` when embedded bytes differ from disk.
 fn install_mods_to_targets(targets: &[PathBuf], asi_bytes: &[u8]) -> Result<(usize, usize), String> {
     let mut written = 0usize;
     let mut asi_written = 0usize;
     for scripts in targets {
         let sync_dst = scripts.join("gtavimap_sync.luau");
-        if !sync_dst.is_file() {
+        let existing_sync = std::fs::read(&sync_dst).ok();
+        let sync_up_to_date = existing_sync.as_deref() == Some(EMBEDDED_SYNC_LUAU.as_bytes());
+        if !sync_up_to_date {
+            if let Some(old) = existing_sync.as_deref() {
+                let _ = std::fs::write(scripts.join("gtavimap_sync.luau.bak"), old);
+            }
             let tmp = scripts.join("gtavimap_sync.luau.tmp");
             std::fs::write(&tmp, EMBEDDED_SYNC_LUAU)
                 .map_err(|e| format!("{}: {e}", sync_dst.display()))?;
@@ -4230,6 +4658,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     state.save_progress();
                     state.tiles.shutdown();
                     state.screenshots.shutdown();
+                    if !state.wishlist_hwnd.is_null() {
+                        let wh = state.wishlist_hwnd;
+                        state.wishlist_hwnd = ptr::null_mut();
+                        DestroyWindow(wh);
+                    }
                 }
             }
             if let Ok(exe) = std::env::current_exe() {
@@ -4275,6 +4708,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             state.win_h = ((lparam >> 16) & 0xFFFF) as i32;
             state.layout_controls();
             state.list_scroll = state.list_scroll.min(state.max_list_scroll());
+            state.sync_wishlist_window();
             state.invalidate();
             0
         }
@@ -4307,9 +4741,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if state.live.game_running && !state.was_game_running {
                     state.was_game_running = true;
                     state.refresh_install_prompt();
+                    state.push_wishlist_cfg();
                     dirty = true;
                 } else if !state.live.game_running {
                     state.was_game_running = false;
+                }
+                if state.wishlist_completed() && !state.wishlist_radar_prompted {
+                    state.wishlist_radar_prompted = true;
+                    state.save_progress();
+                    dirty = true;
+                }
+                state.sync_wishlist_snooze();
+                if dirty {
+                    state.sync_wishlist_window();
                 }
                 // The game's own destination wins over the pin we last sent:
                 // adopt whatever the mod reports (within a metre of rounding),
@@ -4426,12 +4870,29 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     state.save_progress();
                 }
                 let (mx, my, mw, mh) = state.map_rect();
-                let (u, v) = state
-                    .cam
-                    .viewport_to_uv((x - mx) as f64, (y - my) as f64, mw as f64, mh as f64);
-                if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
-                    let (gx, gy) = uv_to_game(u, v);
+                let snapped_wl = state
+                    .visible_wishlist_cars()
+                    .into_iter()
+                    .filter_map(|c| {
+                        let (cu, cv) = game_to_uv(c.x, c.y);
+                        let (sx, sy) = state.cam.uv_to_viewport(cu, cv, mw as f64, mh as f64);
+                        let dx = (x - mx) as f64 - sx;
+                        let dy = (y - my) as f64 - sy;
+                        let d2 = dx * dx + dy * dy;
+                        (d2 <= 16.0 * 16.0).then_some((d2, (c.x, c.y)))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, p)| p);
+                if let Some((gx, gy)) = snapped_wl {
                     state.set_waypoint(gx, gy);
+                } else {
+                    let (u, v) = state
+                        .cam
+                        .viewport_to_uv((x - mx) as f64, (y - my) as f64, mw as f64, mh as f64);
+                    if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                        let (gx, gy) = uv_to_game(u, v);
+                        state.set_waypoint(gx, gy);
+                    }
                 }
             } else if y < state.win_h - state.status_height() {
                 let action = state.handle_click(x, y, false);
@@ -4596,6 +5057,196 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
+unsafe extern "system" fn wishlist_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<AppState>;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let cell = &*ptr;
+    match msg {
+        WM_ERASEBKGND => return 1,
+        WM_NCHITTEST => {
+            let Ok(state) = cell.try_borrow() else {
+                return HTCLIENT as LRESULT;
+            };
+            let mut pt = POINT {
+                x: loword_i16(lparam),
+                y: hiword_i16(lparam),
+            };
+            ScreenToClient(hwnd, &mut pt);
+            let mut rc = std::mem::zeroed::<RECT>();
+            GetClientRect(hwnd, &mut rc);
+            let hdr_h = state.scaled(28).max(24);
+            let close_w = state.scaled(28).max(24);
+            if pt.y >= 0 && pt.y < hdr_h && pt.x >= 0 && pt.x < rc.right - close_w {
+                return HTCAPTION as LRESULT;
+            }
+            return HTCLIENT as LRESULT;
+        }
+        WM_EXITSIZEMOVE => {
+            let mut move_to = None;
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                let mut rc = std::mem::zeroed::<RECT>();
+                if GetWindowRect(hwnd, &mut rc) != 0 {
+                    let (nx, ny) = clamp_wishlist_pos(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
+                    state.wishlist_win_x = Some(nx);
+                    state.wishlist_win_y = Some(ny);
+                    if nx != rc.left || ny != rc.top {
+                        move_to = Some((nx, ny));
+                    }
+                    state.save_progress();
+                }
+            }
+            if let Some((nx, ny)) = move_to {
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    nx,
+                    ny,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            return 0;
+        }
+        WM_MOUSEMOVE => {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                let y = hiword_i16(lparam);
+                let hdr_h = state.scaled(28).max(24);
+                let row_h = state.scaled(24).max(20);
+                let next = if y >= hdr_h {
+                    Some(((y - hdr_h) / row_h) as usize)
+                } else {
+                    None
+                };
+                if next != state.wishlist_popup_hover_row {
+                    state.wishlist_popup_hover_row = next;
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                let x = loword_i16(lparam);
+                let y = hiword_i16(lparam);
+                let mut rc = std::mem::zeroed::<RECT>();
+                GetClientRect(hwnd, &mut rc);
+                let hdr_h = state.scaled(28).max(24);
+                let close_w = state.scaled(28).max(24);
+                if y >= 0 && y < hdr_h && x >= rc.right - close_w {
+                    state.snooze_wishlist_cars();
+                    return 0;
+                }
+                let row_h = state.scaled(24).max(20);
+                if y >= hdr_h {
+                    let idx = ((y - hdr_h) / row_h) as usize;
+                    let cars = state.visible_wishlist_cars();
+                    if let Some(car) = cars.get(idx) {
+                        state.set_waypoint(car.x, car.y);
+                        state.loading_msg = format!("Fastest GPS -> {} ({}m {})", car.name, car.dist_m, car.dir);
+                        state.invalidate();
+                    }
+                }
+            }
+            return 0;
+        }
+        WM_CLOSE => {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.snooze_wishlist_cars();
+            }
+            return 0;
+        }
+        WM_PAINT => {
+            let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if let Ok(state) = cell.try_borrow() {
+                let mut rc = std::mem::zeroed::<RECT>();
+                GetClientRect(hwnd, &mut rc);
+                let w = (rc.right - rc.left).max(1);
+                let h = (rc.bottom - rc.top).max(1);
+                let mem_dc = CreateCompatibleDC(hdc);
+                let bmp = CreateCompatibleBitmap(hdc, w, h);
+                let old_bmp = SelectObject(mem_dc, bmp);
+                let old_font = SelectObject(mem_dc, state.font_small);
+                SetBkMode(mem_dc, TRANSPARENT as i32);
+
+                fill_rect_rgb(mem_dc, 0, 0, w, h, 0x111622);
+                frame_rect_rgb(mem_dc, 0, 0, w, h, 0xF5B82E);
+
+                let hdr_h = state.scaled(28).max(24);
+                let close_w = state.scaled(28).max(24);
+                fill_rect_rgb(mem_dc, 1, 1, w - 1, hdr_h, 0x182032);
+                fill_rect_rgb(mem_dc, 1, hdr_h - 1, w - 1, hdr_h, 0x2B3447);
+                SelectObject(mem_dc, state.font_bold);
+                SetTextColor(mem_dc, rgb_to_colorref(0xF5B82E));
+                draw_text_line(
+                    mem_dc,
+                    "Randy's Wish List · Nearby",
+                    8,
+                    1,
+                    w - close_w - 4,
+                    hdr_h - 1,
+                    DT_LEFT | DT_END_ELLIPSIS,
+                );
+                SetTextColor(mem_dc, rgb_to_colorref(COL_MUTED));
+                draw_text_line(mem_dc, "X", w - close_w, 1, w - 2, hdr_h - 1, DT_CENTER);
+
+                let cars = state.visible_wishlist_cars();
+                let row_h = state.scaled(24).max(20);
+                let dist_w = state.scaled(72).max(60);
+                SelectObject(mem_dc, state.font_small);
+                for (i, car) in cars.iter().take(8).enumerate() {
+                    let ry = hdr_h + i as i32 * row_h;
+                    let hovered = state.wishlist_popup_hover_row == Some(i);
+                    let row_bg = if hovered { COL_ROW_HOVER } else { 0x111622 };
+                    if hovered {
+                        fill_rect_rgb(mem_dc, 2, ry, w - 2, ry + row_h, row_bg);
+                    }
+                    let icon_sz = state.scaled(14).max(12);
+                    blit_icon(
+                        mem_dc,
+                        8,
+                        ry + (row_h - icon_sz) / 2,
+                        icons::icon_row("vehicle-request-randy"),
+                        row_bg,
+                        icon_sz,
+                    );
+                    SetTextColor(mem_dc, rgb_to_colorref(COL_TEXT));
+                    draw_text_line(
+                        mem_dc,
+                        &car.name,
+                        10 + icon_sz + 4,
+                        ry,
+                        w - 8 - dist_w,
+                        ry + row_h,
+                        DT_LEFT | DT_END_ELLIPSIS,
+                    );
+                    SetTextColor(mem_dc, rgb_to_colorref(0xF5B82E));
+                    let dist_txt = format!("{}m {}", car.dist_m, car.dir);
+                    draw_text_line(mem_dc, &dist_txt, w - 8 - dist_w, ry, w - 8, ry + row_h, DT_RIGHT);
+                }
+
+                BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                SelectObject(mem_dc, old_font);
+                SelectObject(mem_dc, old_bmp);
+                DeleteObject(bmp);
+                DeleteDC(mem_dc);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
 fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -4755,6 +5406,38 @@ fn main() {
         WM_TILE_READY,
     );
 
+    let wl_cls = to_wide("GTAVIMapWishlistPopup");
+    let wl_title = to_wide("Randy's Wish List");
+    let wishlist_hwnd = unsafe {
+        let wwc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wishlist_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: ptr::null_mut(),
+            hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+            hbrBackground: ptr::null_mut(),
+            lpszMenuName: ptr::null(),
+            lpszClassName: wl_cls.as_ptr(),
+        };
+        RegisterClassW(&wwc);
+        CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            wl_cls.as_ptr(),
+            wl_title.as_ptr(),
+            WS_POPUP | WS_CLIPCHILDREN,
+            0,
+            0,
+            288,
+            64,
+            hwnd,
+            ptr::null_mut(),
+            hinst,
+            ptr::null(),
+        )
+    };
+
     let mut rc = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
     unsafe { GetClientRect(hwnd, &mut rc) };
 
@@ -4809,6 +5492,7 @@ fn main() {
         mouse_x: 0,
         mouse_y: 0,
         hovered_marker: None,
+        hovered_wishlist: None,
         hovered_stack: 0,
         selected_marker: None,
         hovered_row: None,
@@ -4855,6 +5539,21 @@ fn main() {
         fastest_gps_default_migrated: progress.fastest_gps_default_migrated,
         hide_star: progress.hide_star,
         new_icons: progress.new_icons,
+        wishlist_hwnd,
+        wishlist_popup_visible: false,
+        wishlist_popup_hover_row: None,
+        wishlist_save_ready: false,
+        wishlist_radar_prompted: progress.wishlist_radar_prompted,
+        wishlist_radar_enabled: progress.wishlist_radar_enabled,
+        wishlist_win_x: progress.wishlist_win_x,
+        wishlist_win_y: progress.wishlist_win_y,
+        wishlist_save: WishlistSaveState::default(),
+        wishlist_snooze_seq: progress.wishlist_snooze_seq,
+        wishlist_snoozed: HashSet::new(),
+        wishlist_prompt_yes_btn: None,
+        wishlist_prompt_no_btn: None,
+        wishlist_prompt_rect: None,
+        wishlist_toggle_btn: None,
         compass_tween: None,
         compass_last_tick: None,
         aimed_marker: None,
@@ -4903,6 +5602,7 @@ fn main() {
     state.show_follow_tip = state.tip_step == Some(TIP_FOLLOW);
     state.was_game_running = state.live.game_running;
     state.refresh_install_prompt();
+    state.push_wishlist_cfg();
     state.save_progress();
     state.update_compass_rotation(None);
     state.layout_controls();
@@ -4910,6 +5610,9 @@ fn main() {
     let state_ptr = Box::into_raw(Box::new(RefCell::new(*state)));
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        if !wishlist_hwnd.is_null() {
+            SetWindowLongPtrW(wishlist_hwnd, GWLP_USERDATA, state_ptr as isize);
+        }
         // ~60 Hz logic/telemetry poll; live-follow frames are paced in the present loop below.
         SetTimer(hwnd, IDT_LIVE_POLL, 16, None);
         ShowWindow(hwnd, SW_SHOW);
@@ -4941,12 +5644,18 @@ fn main() {
             }
             let animating = match cell.try_borrow_mut() {
                 Ok(mut state) => {
-                    let animating = state.advance_smooth_motion();
-                    if animating || paint_pending {
-                        state.idle_trimmed = false;
-                        state.invalidate();
+                    let visible = IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0;
+                    if !visible {
+                        state.reset_motion();
+                        false
+                    } else {
+                        let animating = state.advance_smooth_motion();
+                        if animating || paint_pending {
+                            state.idle_trimmed = false;
+                            state.invalidate();
+                        }
+                        animating
                     }
-                    animating
                 }
                 Err(_) => false,
             };
@@ -4975,6 +5684,8 @@ fn main() {
                         state.frame_buffer = None;
                         state.rows_cache = None;
                         state.canvas.release_scratch();
+                        state.tiles.trim_idle();
+                        state.screenshots.release_cached();
                         trim_now = true;
                     }
                 }
@@ -5531,6 +6242,7 @@ mod state_tests {
             mouse_x: 0,
             mouse_y: 0,
             hovered_marker: None,
+            hovered_wishlist: None,
             hovered_stack: 0,
             selected_marker: None,
             hovered_row: None,
@@ -5578,6 +6290,21 @@ mod state_tests {
             fastest_gps_default_migrated: true,
             hide_star: false,
             new_icons: false,
+            wishlist_hwnd: ptr::null_mut(),
+            wishlist_popup_visible: false,
+            wishlist_popup_hover_row: None,
+            wishlist_save_ready: true,
+            wishlist_radar_prompted: true,
+            wishlist_radar_enabled: false,
+            wishlist_win_x: None,
+            wishlist_win_y: None,
+            wishlist_save: WishlistSaveState::default(),
+            wishlist_snooze_seq: 0,
+            wishlist_snoozed: HashSet::new(),
+            wishlist_prompt_yes_btn: None,
+            wishlist_prompt_no_btn: None,
+            wishlist_prompt_rect: None,
+            wishlist_toggle_btn: None,
             compass_tween: None,
             compass_last_tick: None,
             aimed_marker: None,
@@ -6621,18 +7348,23 @@ mod state_tests {
             std::fs::read(runner.join("plugins").join("gtavimap_route.asi")).unwrap(),
             b"FAKEASI"
         );
-        // Existing gtavimap_sync.luau is never overwritten; outdated gtavimap_route.asi updates in place.
-        std::fs::write(runner.join("scripts").join("gtavimap_sync.luau"), b"KEEP_SYNC").unwrap();
-        assert_eq!(install_mods_to_targets(&[runner.join("scripts")], b"NEW_ASI").unwrap(), (1, 1));
+        // Outdated gtavimap_sync.luau and gtavimap_route.asi both update in place,
+        // keeping a .bak copy of the replaced sync script.
+        std::fs::write(runner.join("scripts").join("gtavimap_sync.luau"), b"OLD_SYNC").unwrap();
+        assert_eq!(install_mods_to_targets(&[runner.join("scripts")], b"NEW_ASI").unwrap(), (2, 1));
         assert_eq!(
             std::fs::read(runner.join("scripts").join("gtavimap_sync.luau")).unwrap(),
-            b"KEEP_SYNC"
+            EMBEDDED_SYNC_LUAU.as_bytes()
+        );
+        assert_eq!(
+            std::fs::read(runner.join("scripts").join("gtavimap_sync.luau.bak")).unwrap(),
+            b"OLD_SYNC"
         );
         assert_eq!(
             std::fs::read(runner.join("plugins").join("gtavimap_route.asi")).unwrap(),
             b"NEW_ASI"
         );
-        // Identical gtavimap_route.asi is a no-op.
+        // Identical sync script + route plugin is a no-op.
         assert_eq!(install_mods_to_targets(&[runner.join("scripts")], b"NEW_ASI").unwrap(), (0, 0));
         // Direct waypoint command path when route plugin is installed.
         let wp_cmd = st.exe_dir.join("wp_cmd.txt");
@@ -6862,6 +7594,7 @@ mod state_tests {
         *st.pending_save_sync.lock().unwrap() = Some(PendingSaveSync {
             matched: ["near", "second"].into_iter().map(String::from).collect(),
             summary: Some(summary),
+            wishlist: None,
             synced: Some(stamp1.clone()),
         });
         st.save_sync_in_flight = true;
@@ -6894,6 +7627,7 @@ mod state_tests {
         *st.pending_save_sync.lock().unwrap() = Some(PendingSaveSync {
             matched: HashSet::new(),
             summary: None,
+            wishlist: None,
             synced: None,
         });
         st.save_sync_in_flight = true;
@@ -6916,6 +7650,7 @@ mod state_tests {
         *st.pending_save_sync.lock().unwrap() = Some(PendingSaveSync {
             matched: HashSet::from(["near".to_string()]),
             summary: Some(summary2),
+            wishlist: None,
             synced: Some(stamp2.clone()),
         });
         st.apply_save_sync();
@@ -7219,5 +7954,100 @@ mod state_tests {
         }
         st.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn wishlist_radar_prompt_gating_snooze_and_toggle() {
+        let mut st = test_state("wishlist");
+        st.wishlist_radar_prompted = false;
+        st.wishlist_radar_enabled = false;
+        // Prompt waits until save state is known so complete saves never flash it.
+        st.wishlist_save_ready = false;
+        assert!(!st.should_show_wishlist_prompt());
+        st.wishlist_save_ready = true;
+        assert!(st.should_show_wishlist_prompt());
+
+        // Completed save suppresses prompt silently.
+        st.wishlist_save.completed = true;
+        assert!(!st.should_show_wishlist_prompt());
+        st.wishlist_save.completed = false;
+        assert!(st.should_show_wishlist_prompt());
+
+        // Clicking inside the prompt card body is swallowed instead of toggling the map.
+        st.wishlist_prompt_rect = Some((100, 100, 300, 200));
+        st.wishlist_prompt_yes_btn = Some(BtnRect { id: 0, x: 110, y: 160, w: 76, h: 26, label: "Yes" });
+        st.wishlist_prompt_no_btn = Some(BtnRect { id: 0, x: 200, y: 160, w: 76, h: 26, label: "No" });
+        assert!(matches!(st.handle_click(150, 130, false), ClickAction::None));
+        assert!(!st.wishlist_radar_enabled && !st.wishlist_radar_prompted);
+        st.wishlist_prompt_rect = None;
+        st.wishlist_prompt_yes_btn = None;
+        st.wishlist_prompt_no_btn = None;
+
+        // Clicking Yes on the first-open card enables radar & persists, but stays hidden while locked.
+        let car = LiveWishlistCar {
+            model: "italirsx".into(),
+            name: "Grotti Itali RSX".into(),
+            x: 100.0,
+            y: 200.0,
+            z: 10.0,
+            dist_m: 120,
+            dir: "NE".into(),
+        };
+        st.live.mod_wishlist = Some(live::LiveWishlistState {
+            unlocked: false,
+            completed: false,
+            delivered_models: HashSet::new(),
+            cars: vec![car.clone()],
+        });
+        st.set_wishlist_radar_enabled(true);
+        assert!(st.wishlist_radar_prompted && st.wishlist_radar_enabled);
+        assert!(st.visible_wishlist_cars().is_empty(), "hidden until mission unlocked");
+
+        // Unlocking mission reveals the spotted car.
+        st.wishlist_save.unlocked = true;
+        assert_eq!(st.visible_wishlist_cars(), vec![car.clone()]);
+
+        // Snoozing hides the current car until it leaves the loaded area, then resets.
+        st.snooze_wishlist_cars();
+        assert!(st.visible_wishlist_cars().is_empty());
+        assert_eq!(st.wishlist_snooze_seq, 1);
+        let (saved, _) = UserProgress::load(&st.progress_path);
+        assert_eq!(saved.wishlist_snooze_seq, 1, "snooze seq persists across app restart");
+        st.live.mod_wishlist.as_mut().unwrap().cars.clear();
+        st.sync_wishlist_snooze();
+        assert!(st.wishlist_snoozed.is_empty());
+        st.live.mod_wishlist.as_mut().unwrap().cars.push(car.clone());
+        assert_eq!(st.visible_wishlist_cars(), vec![car.clone()]);
+
+        // Delivered model or completed mission never shows again.
+        st.wishlist_save.delivered_models.insert("italirsx".into());
+        assert!(st.visible_wishlist_cars().is_empty());
+        st.wishlist_save.delivered_models.clear();
+        st.wishlist_save.completed = true;
+        assert!(st.visible_wishlist_cars().is_empty());
+        st.wishlist_save.completed = false;
+
+        // Disabling via toggle hides and persists to progress.json.
+        st.set_wishlist_radar_enabled(false);
+        assert!(!st.wishlist_radar_enabled && st.visible_wishlist_cars().is_empty());
+        let (p, _) = UserProgress::load(&st.progress_path);
+        assert!(p.wishlist_radar_prompted && !p.wishlist_radar_enabled);
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn wishlist_popup_position_clamps_to_a_valid_monitor() {
+        let (x, y) = clamp_wishlist_pos(1_000_000, -1_000_000, 288, 96);
+        let rc = RECT { left: x, top: y, right: x + 288, bottom: y + 96 };
+        unsafe {
+            let mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+            assert!(!mon.is_null());
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            assert!(GetMonitorInfoW(mon, &mut mi) != 0);
+            assert!(x >= mi.rcWork.left && x + 288 <= mi.rcWork.right);
+            assert!(y >= mi.rcWork.top && y + 96 <= mi.rcWork.bottom);
+        }
     }
 }

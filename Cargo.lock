@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "gtavimap"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "aes",
  "ctr",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "gtavimap_route"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "windows-sys",
 ]

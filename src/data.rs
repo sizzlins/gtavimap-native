@@ -252,6 +252,54 @@ pub struct UserProgress {
     /// Hidden progress.json `hide_star` switch (true hides the GitHub star button and star tips).
     #[serde(default, skip_serializing_if = "is_false")]
     pub hide_star: bool,
+    /// True once the user answered the one-time Randy's Wish List Yes/No card.
+    #[serde(default)]
+    pub wishlist_radar_prompted: bool,
+    /// Enable the Randy's Wish List live loaded-area radar (editable in UI or progress.json).
+    #[serde(default)]
+    pub wishlist_radar_enabled: bool,
+    /// Last dragged position of the Randy's Wish List mini floating window.
+    #[serde(default)]
+    pub wishlist_win_x: Option<i32>,
+    #[serde(default)]
+    pub wishlist_win_y: Option<i32>,
+    /// Monotonic snooze counter pushed to the VISE mod; kept across restarts.
+    #[serde(default)]
+    pub wishlist_snooze_seq: u32,
+}
+
+/// Canonical Randy's Wish List vehicle table: `(model_name, display_name, mm3_64_hash)`.
+/// Hashes match GTA VI 1.0.2.1 `ScriptFence` `$0xd2a6db1e` (`VehicleModel`) and `vise.mm3_64`.
+pub const RANDY_WISHLIST_MODELS: &[(&str, &str, u64)] = &[
+    ("zorrusso", "Granforma Zorrusso", 0xe2db_600c_92ac_9f01),
+    ("vitello", "Pegassi Vitello", 0xb6d4_dcd1_e5ac_cbe0),
+    ("infernus2", "Pegassi '96 Infernus", 0x5416_13f9_417c_82ba),
+    ("windsor2", "Buckingham Windsor Drop", 0xe35f_4c93_2b2e_9c3f),
+    ("toros", "Pegassi Toros", 0xa018_97a6_cc17_886a),
+    ("tempesta", "Pegassi Tempesta", 0xc5df_eb18_0225_a12a),
+    ("paragon", "Ascot Paragon", 0xd97c_b42a_0c5c_c67d),
+    ("jugular", "Ocelot Jugular", 0x910b_1f81_91b0_be04),
+    ("jubilee", "Buckingham Jubilee", 0xdfed_afe6_af05_44ca),
+    ("italirsx", "Grotti Itali RSX", 0xfc18_ef4c_ce88_602d),
+    ("growler", "Pfister Growler", 0x45f4_1128_d3e3_cce2),
+    ("gauntlet4", "Bravado Gauntlet Hellfire", 0x1e4c_5b33_9626_c217),
+    ("furia", "Piccia Furia", 0x53a3_f4ae_497e_0c3b),
+    ("dubsta", "Benefactor Dubsta", 0x2e0b_7176_d197_8a5c),
+    ("banshee", "Bravado Banshee", 0x4892_be1f_9e76_de37),
+    ("baller8", "Gallivanter Baller ST-D", 0x4099_2ee4_e6b8_203d),
+    ("carbonizzare", "Grotti Carbonizzare", 0xab50_f481_7420_4e80),
+    ("neon", "Pfister Neon", 0xe37c_f089_bdaf_e9f0),
+    ("cypher", "Ubermacht Cypher", 0x321b_763d_0586_6bad),
+    ("mambagt", "Declasse '64 Mamba GT", 0x7bc4_9229_355a_3150),
+    ("thrax", "Truffade Thrax", 0x9861_6824_b640_027a),
+    ("coquette4", "Invetero Coquette D10", 0x96f7_9e5e_3405_b7e9),
+];
+
+pub fn wishlist_model_for_hash(hash: u64) -> Option<&'static str> {
+    RANDY_WISHLIST_MODELS
+        .iter()
+        .find(|&&(_, _, h)| h == hash)
+        .map(|&(m, _, _)| m)
 }
 
 fn default_text_scale() -> f32 {
@@ -295,6 +343,11 @@ impl Default for UserProgress {
             fastest_game_gps: true,
             fastest_gps_default_migrated: false,
             hide_star: false,
+            wishlist_radar_prompted: false,
+            wishlist_radar_enabled: false,
+            wishlist_win_x: None,
+            wishlist_win_y: None,
+            wishlist_snooze_seq: 0,
         }
     }
 }
@@ -628,7 +681,7 @@ pub fn load_map_data(
     let raw_locs: Vec<RawLocation> =
         fetch_or_cache_json(&client, cache_dir, "data/locations.json", force_refresh)?;
 
-    let mut data = build_map_data(&raw_cats.kinds, &raw_locs);
+    let mut data = build_map_data(raw_cats.kinds, raw_locs);
     clean_card_pins(&mut data);
     snap_to_rpf_coords(&client, cache_dir, &mut data, force_refresh);
     apply_verified_pin_overrides(&mut data);
@@ -1508,7 +1561,7 @@ pub fn is_permanent_category(cat: &Category) -> bool {
         )
 }
 
-fn build_map_data(kinds: &[RawKind], locations: &[RawLocation]) -> MapData {
+fn build_map_data(kinds: Vec<RawKind>, locations: Vec<RawLocation>) -> MapData {
     let mut data = MapData::default();
     let mut cat_map: HashMap<String, usize> = HashMap::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
@@ -1518,10 +1571,11 @@ fn build_map_data(kinds: &[RawKind], locations: &[RawLocation]) -> MapData {
         let (pays_money, reward, unlock_note) = category_meta(&k.key, &k.group);
         let color_rgb = parse_hex_color(&k.colour, 0x4CC9F0);
         let idx = data.categories.len();
+        cat_map.insert(k.key.clone(), idx);
         data.categories.push(Category {
-            key: k.key.clone(),
-            name: k.name.clone(),
-            group: k.group.clone(),
+            key: k.key,
+            name: k.name,
+            group: k.group,
             collectible,
             pays_money,
             reward,
@@ -1529,7 +1583,6 @@ fn build_map_data(kinds: &[RawKind], locations: &[RawLocation]) -> MapData {
             color_rgb,
             marker_indices: Vec::new(),
         });
-        cat_map.insert(k.key.clone(), idx);
     }
 
     for loc in locations {
@@ -1546,9 +1599,9 @@ fn build_map_data(kinds: &[RawKind], locations: &[RawLocation]) -> MapData {
         let split = split_subcategory(&loc.kind, &loc.item_type, &loc.name);
         let wanted_key = split
             .as_ref()
-            .map(|(k, _)| k.clone())
-            .unwrap_or_else(|| loc.kind.clone());
-        let cat_idx = if let Some(&idx) = cat_map.get(&wanted_key) {
+            .map(|(k, _)| k.as_str())
+            .unwrap_or(loc.kind.as_str());
+        let cat_idx = if let Some(&idx) = cat_map.get(wanted_key) {
             idx
         } else {
             let idx = data.categories.len();
@@ -1558,7 +1611,7 @@ fn build_map_data(kinds: &[RawKind], locations: &[RawLocation]) -> MapData {
                 ("Collectibles".to_string(), 0xF7C948, true)
             } else {
                 cat_map
-                    .get(&loc.kind)
+                    .get(loc.kind.as_str())
                     .map(|&pi| {
                         let p = &data.categories[pi];
                         (p.group.clone(), p.color_rgb, p.collectible)
@@ -1567,7 +1620,7 @@ fn build_map_data(kinds: &[RawKind], locations: &[RawLocation]) -> MapData {
             };
             let (pays_money, reward, unlock_note) = category_meta(&loc.kind, &group);
             let reward = if wanted_key == "weapon-unique" {
-                "No cash — unique weapon (often looted from gang operations)"
+                "No cash - unique weapon (often looted from gang operations)"
             } else {
                 reward
             };
@@ -1576,7 +1629,7 @@ fn build_map_data(kinds: &[RawKind], locations: &[RawLocation]) -> MapData {
                 .map(|(_, n)| n.clone())
                 .unwrap_or_else(|| loc.kind.clone());
             data.categories.push(Category {
-                key: wanted_key.clone(),
+                key: wanted_key.to_string(),
                 name,
                 group,
                 collectible,
@@ -1586,7 +1639,7 @@ fn build_map_data(kinds: &[RawKind], locations: &[RawLocation]) -> MapData {
                 color_rgb,
                 marker_indices: Vec::new(),
             });
-            cat_map.insert(wanted_key, idx);
+            cat_map.insert(wanted_key.to_string(), idx);
             idx
         };
 
@@ -1603,44 +1656,56 @@ fn build_map_data(kinds: &[RawKind], locations: &[RawLocation]) -> MapData {
             } else {
                 raw_name
             };
-            stripped.to_string()
+            if stripped.len() == loc.name.len() {
+                loc.name
+            } else {
+                stripped.to_string()
+            }
         } else if !loc.item_type.trim().is_empty() {
             format!("{} #{num_in_cat}", loc.item_type.trim())
         } else {
             format!("{} #{num_in_cat}", data.categories[cat_idx].name)
         };
 
-        let area = if !loc.area.trim().is_empty() {
-            loc.area.trim().to_string()
-        } else if !loc.region.trim().is_empty() {
-            loc.region.trim().to_string()
+        let area_trim_len = loc.area.trim().len();
+        let region_trim_len = loc.region.trim().len();
+        let mut area = if area_trim_len > 0 {
+            loc.area
+        } else if region_trim_len > 0 {
+            loc.region
         } else {
             String::new()
         };
+        if area.trim().len() != area.len() {
+            area = area.trim().to_string();
+        }
 
-        let mut desc_parts: Vec<String> = Vec::new();
         let t = loc.item_type.trim();
-        if !t.is_empty() && !name.to_lowercase().contains(&t.to_lowercase()) {
-            desc_parts.push(t.to_string());
-        }
         let d = loc.description.trim();
-        if !d.is_empty() {
-            desc_parts.push(d.to_string());
+        let desc = if !t.is_empty() && !name.to_lowercase().contains(&t.to_lowercase()) {
+            if d.is_empty() {
+                t.to_string()
+            } else {
+                format!("{t}\n{d}")
+            }
+        } else if d.is_empty() {
+            String::new()
+        } else if d.len() == loc.description.len() {
+            loc.description
+        } else {
+            d.to_string()
+        };
+        let mut screenshot = loc.screenshot.unwrap_or_default();
+        let shot_trim_len = screenshot.trim().len();
+        if shot_trim_len != screenshot.len() {
+            screenshot = screenshot.trim().to_string();
         }
-        let desc = desc_parts.join("\n");
-        let screenshot = loc
-            .screenshot
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("")
-            .to_string();
         let rng_warning = loc.kind == "card" && is_rng_container_desc(&desc);
         let pays_money = data.categories[cat_idx].pays_money || mentions_cash_or_drugs(&name, &desc);
 
         let marker_idx = data.markers.len();
         data.markers.push(Marker {
-            key: loc.id.clone(),
+            key: loc.id,
             cat_idx,
             name,
             area,
@@ -1838,7 +1903,7 @@ mod tests {
             },
         ];
 
-        let data = build_map_data(&kinds, &locs);
+        let data = build_map_data(kinds, locs);
         assert_eq!(data.categories.len(), 3);
         assert_eq!(data.categories[0].key, "card");
         assert_eq!(data.categories[1].key, "scoop");
@@ -1891,7 +1956,8 @@ mod tests {
             // Unsplit kind/type combo stays in its parent category.
             raw_loc("vehicle-standout-2", "vehicle", "Standout vehicle"),
         ];
-        let data = build_map_data(&kinds, &locs);
+        let loc_count = locs.len();
+        let data = build_map_data(kinds, locs);
         let keys: HashSet<&str> = data.categories.iter().map(|c| c.key.as_str()).collect();
         assert_eq!(
             keys,
@@ -1913,10 +1979,10 @@ mod tests {
         assert_eq!(data.markers[randy_mi].name, "Comet");
         assert!(!by_key("other-wyman-car").collectible);
         // No marker was lost in the split.
-        assert_eq!(data.markers.len(), locs.len());
+        assert_eq!(data.markers.len(), loc_count);
         assert_eq!(
             data.categories.iter().map(|c| c.marker_indices.len()).sum::<usize>(),
-            locs.len()
+            loc_count
         );
 
         // Legacy progress.json values expand to every subcategory of their parent.
@@ -2313,7 +2379,7 @@ mod tests {
             },
         ];
 
-        let mut data = build_map_data(&kinds, &locs);
+        let mut data = build_map_data(kinds, locs);
         clean_card_pins(&mut data);
         assert_eq!(
             (data.qa.cards_dropped, data.qa.cards_moved, data.qa.cards_merged),
@@ -2369,7 +2435,7 @@ mod tests {
             card("card-wokester", "Wokester", 500.0, 500.0, "longer description wins"),
             card("card-wokester-standard", "Wokester (Standard)", 500.3, 500.0, "short"),
         ];
-        let mut data = build_map_data(&kinds, &locs);
+        let mut data = build_map_data(kinds, locs);
         clean_card_pins(&mut data);
         assert_eq!(
             (data.qa.cards_dropped, data.qa.cards_moved, data.qa.cards_merged),
@@ -2471,7 +2537,14 @@ mod tests {
         assert!(!d.categories_migrated);
         assert!(d.fastest_game_gps);
         assert!(!d.hide_star);
+        assert!(!d.wishlist_radar_prompted && !d.wishlist_radar_enabled);
+        assert_eq!(d.wishlist_win_x, None);
+        assert_eq!(d.wishlist_win_y, None);
+        assert_eq!(d.wishlist_snooze_seq, 0);
         assert!(!serde_json::to_string(&d).unwrap().contains("hide_star"));
+        assert_eq!(wishlist_model_for_hash(0xe2db_600c_92ac_9f01), Some("zorrusso"));
+        assert_eq!(wishlist_model_for_hash(0x2e0b_7176_d197_8a5c), Some("dubsta"));
+        assert_eq!(wishlist_model_for_hash(0), None);
         assert!(d.custom_pins.is_empty() && d.category_presets.is_empty());
 
         let dir = std::env::temp_dir().join(format!("gtavimap_progress_all_{}", std::process::id()));
@@ -2494,6 +2567,11 @@ mod tests {
         p.text_scale = 1.75;
         p.waypoint = Some((1234.5, -678.9));
         p.categories_migrated = true;
+        p.wishlist_radar_prompted = true;
+        p.wishlist_radar_enabled = true;
+        p.wishlist_win_x = Some(-12);
+        p.wishlist_win_y = Some(34);
+        p.wishlist_snooze_seq = 7;
         p.category_presets = vec![CategoryPreset {
             name: "Night".into(),
             categories: vec!["card".into(), "watch".into()],
@@ -2510,8 +2588,31 @@ mod tests {
         assert_eq!(q.text_scale, 1.75);
         assert_eq!(q.waypoint, p.waypoint);
         assert!(q.categories_migrated);
+        assert!(q.wishlist_radar_prompted && q.wishlist_radar_enabled);
+        assert_eq!((q.wishlist_win_x, q.wishlist_win_y), (Some(-12), Some(34)));
+        assert_eq!(q.wishlist_snooze_seq, 7);
         assert_eq!(q.category_presets, p.category_presets);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wishlist_table_matches_embedded_sync_mod() {
+        let src = include_str!("../mod/gtavimap_sync.luau");
+        let parsed: Vec<(String, String)> = src
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let model = line.strip_prefix("{ model = \"")?.split('"').next()?;
+                let name = line.split("name = \"").nth(1)?.split('"').next()?;
+                Some((model.to_string(), name.to_string()))
+            })
+            .collect();
+        let expected: Vec<(String, String)> = RANDY_WISHLIST_MODELS
+            .iter()
+            .map(|&(model, name, _)| (model.to_string(), name.to_string()))
+            .collect();
+        assert_eq!(parsed.len(), RANDY_WISHLIST_MODELS.len());
+        assert_eq!(parsed, expected);
     }
 
     #[test]
@@ -2809,7 +2910,7 @@ mod tests {
             region: "".into(),
             screenshot: None,
         }];
-        let mut data = build_map_data(&kinds, &locs);
+        let mut data = build_map_data(kinds, locs);
         assert_eq!(data.markers.len(), 1);
         assert!(data.markers[0].rng_warning);
         clean_card_pins(&mut data);
