@@ -29,8 +29,18 @@ Differences from `src/coords.rs`:
 - **Compiled and run by Rattle (unproved):** CI run `50529697020` (`Seed compiler + Open Rattles std (quick, unproved)`) put the bootstrapped upstream seed compiler at `rattle-open/rattle/build/rattle`, built Open Rattles's std interfaces at `3e1c7a69` (`bazel build --output_groups=code //library/{core,os,access,heap,global,alloc,std}`), then ran:
   `build/rattle build --unproved --crate-name coords_smoke ... coords_smoke=.../rattle/coords/src/main.rs,core,std`
   It printed `note: this build checks no proof, so no theorem covers it` and `coords smoke: ok`.
-- **Open Rattles's own compiler:** still bootstrapping in CI; it builds the compiler with the seed and then retries the same smoke binary. Note: Open Rattles `3e1c7a69` cannot self-build as checked out — commit `fb69a1bd` rejects a repeated `#[inline]`, but its `rattle/compiler/types/src/well_formed/view.rt` still has two `#[inline]` lines in a row. The workflow removes the duplicate in the CI checkout only.
+- **Compiled and run by Open Rattles's own compiler (unproved):** CI run `50530549295` (40m59s on `ubuntu-24.04`) seeded and bootstrapped the Open Rattles compiler at `3e1c7a69` with the two repeated `#[inline]` attributes removed:
+  - `bootstrap.sh` ran stages 0–5 and ended with `Stages 4 and 5 are equal. The compiler is build/rattle, and no theorem covers it.`
+  - `bazel build --output_groups=code //library/{core,os,access,heap,global,alloc,std}` succeeded (30 actions, ~43 s).
+  - The bootstrapped `build/rattle build --unproved ... coords_smoke=.../rattle/coords/src/main.rs,core,std` printed `note: this build checks no proof, so no theorem covers it` and `coords smoke: ok`.
+- **Why the duplicate-`#[inline]` patch is needed:** Open Rattles `3e1c7a69` cannot self-build as checked out. Commit `fb69a1bd` rejects a repeated `#[inline]`, but two compiler sources still had a pair: `compiler/types/src/well_formed/view.rt` (`#[inline]` twice, stage 2 error at line 207) and `compiler/backend/codegen/quick/src/sweep/sets.rt` (`#[inline(always)]` twice, line 92). Upstream PR [openrattles/rattle#220](https://github.com/openrattles/rattle/pull/220) deletes one of each; the workflow dedupes both in its checkout because `RATTLE_REVISION` is pinned before that PR lands. The PR's CI is green; merging needs a CODEOWNERS maintainer.
 - **No proofs:** the crate builds with `proved = False` / `rattle build --unproved`. This is an experiment, not a verified build; Rattle makes no guarantees for unproved builds. The port currently has no Rattle contracts.
+
+## Limits
+
+- Only x86-64 Linux is a Rattle target today. The Windows shell of GTAVIMap (Win32/GDI, WinHTTP, process-memory tracking, embedded VISE mods) cannot be built or run with Rattle; only pure modules such as `coords.rs` can cross over.
+- Both the quick and full CI paths are **unproved** builds; the compiler itself prints `note: this build checks no proof, so no theorem covers it`. The 17 `#[test]` functions are run by `rustc`, not yet by Rattle's test harness; Rattle runs the `main.rs` smoke binary.
+- The full bootstrap only passes at `3e1c7a69` with the two-line repeated-`#[inline]` dedupe applied in CI until [PR #220](https://github.com/openrattles/rattle/pull/220) lands.
 
 ## Running
 
@@ -58,18 +68,18 @@ build/rattle build --unproved --crate-name coords_smoke --output /tmp/coords-smo
 /tmp/coords-smoke
 ```
 
-For an Open Rattles-built compiler, run `./bootstrap.sh` in `rattle-open/rattle` instead of downloading the seed (remove the duplicate `#[inline]` in `compiler/types/src/well_formed/view.rt` first), then the same `bazel build` and `build/rattle build` commands.
+For an Open Rattles-built compiler, apply the two-line fix from [openrattles/rattle#220](https://github.com/openrattles/rattle/pull/220) (remove one `#[inline]` from `compiler/types/src/well_formed/view.rt` and one `#[inline(always)]` from `compiler/backend/codegen/quick/src/sweep/sets.rt`) and run `./bootstrap.sh` in `rattle-open/rattle` instead of downloading the seed, then the same `bazel build` and `build/rattle build` commands. A seeded bootstrap took 40m59s end to end on the 4-core CI runner (stages 0–5); from AnTT source it is expected to take hours.
 
 In CI, pushing to `experiment/rattle-coords` runs the `rustc` tests. Dispatching **Rattle coords** manually has two paths against `openrattles/rattle` at `3e1c7a69ba6d62d4a3b418a08a15170da7b2c3d0`:
 
 - `quick: true, run_rattle: false` — the seed-compiler path above (~1 minute).
-- `run_rattle: true, quick: false` — patches the repeated `#[inline]`, bootstraps the Open Rattles compiler (`bootstrap: seed` uses sujayakar's compiler as the seed, ~40 minutes; `bootstrap: source` starts from AnTT, ~4 hours), builds std unproved, and runs the smoke binary with it.
+- `run_rattle: true, quick: false` — dedupes the two repeated `#[inline]` attributes, bootstraps the Open Rattles compiler (`bootstrap: seed` uses sujayakar's compiler as the seed, 41 minutes in run `50530549295`; `bootstrap: source` starts from AnTT, expected hours), builds std unproved, and runs the smoke binary with the bootstrapped compiler.
 
 ## Fork notes (surveyed before choosing Open Rattles)
 
 | Fork | What it has |
 |---|---|
-| `openrattles/rattle` | Active community fork (~314 commits ahead): `stack/` crates (`ui`, `ui-state`, `http`, `json`, `server`), Windows-host AnTT work, UI/wasm roadmap. No release binaries. Chosen base. |
+| `openrattles/rattle` | Active community fork (~314 commits ahead): `stack/` crates (`ui`, `ui-state`, `http`, `json`, `server`), Windows-host AnTT work, UI/wasm roadmap. No release binaries. Chosen base. Its self-build bug (repeated `#[inline]`) is fixed in [PR #220](https://github.com/openrattles/rattle/pull/220), awaiting maintainer merge. |
 | `sujayakar/rattle` | Upstream + 4 commits; publishes a bootstrapped x86-64 Linux compiler (`toolchain` release, revision `4130089`). Used only as the optional bootstrap seed. |
 | `New1Direction/rattle` | Self-contained Linux tarball with compiler and std `.rti` files, but a heavily rebranded/expanded fork; not used. |
 | `xymoxy/rattle`, `bruce3401/rattle-arm64` | macOS arm64 / ARM64 ports; no use on Windows or x86 Linux. |
@@ -77,6 +87,6 @@ In CI, pushing to `experiment/rattle-coords` runs the `rustc` tests. Dispatching
 
 ## Next steps
 
-1. Run the CI job and confirm the Open Rattles compiler accepts the `.rs` dialect crate.
-2. Turn the crate into a `#[test]`-harness run under Rattle (`rattle_test`), or a plain-Rattle crate with contracts on the core geometry (`requires`/`ensures` and proofs), renamed to `.rt` as the dialect docs describe.
+1. Land [openrattles/rattle#220](https://github.com/openrattles/rattle/pull/220) (CI green; needs a CODEOWNERS maintainer) and bump `RATTLE_REVISION` in the workflow to a main that includes it, dropping the CI patch step.
+2. Run the 17 `#[test]` functions through Rattle's test harness (`rattle_test`) instead of only the smoke binary, or turn the core geometry into a plain-Rattle crate with contracts (`requires`/`ensures` and proofs), renamed to `.rt` as the dialect docs describe.
 3. Once Open Rattles has Windows output (its roadmap issue #16), reconsider the Win32 shell; today only pure modules like this one can cross over.
