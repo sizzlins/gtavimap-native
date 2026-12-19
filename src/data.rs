@@ -263,6 +263,10 @@ pub struct UserProgress {
     pub wishlist_win_x: Option<i32>,
     #[serde(default)]
     pub wishlist_win_y: Option<i32>,
+    /// Hidden progress.json `wishlist_over_game` switch (true makes the Randy's Wish List
+    /// popup topmost and unowned so it shows over borderless GTA VI, not just the map).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wishlist_over_game: bool,
     /// Monotonic snooze counter pushed to the VISE mod; kept across restarts.
     #[serde(default)]
     pub wishlist_snooze_seq: u32,
@@ -347,6 +351,7 @@ impl Default for UserProgress {
             wishlist_radar_enabled: false,
             wishlist_win_x: None,
             wishlist_win_y: None,
+            wishlist_over_game: false,
             wishlist_snooze_seq: 0,
         }
     }
@@ -2540,8 +2545,11 @@ mod tests {
         assert!(!d.wishlist_radar_prompted && !d.wishlist_radar_enabled);
         assert_eq!(d.wishlist_win_x, None);
         assert_eq!(d.wishlist_win_y, None);
+        assert!(!d.wishlist_over_game);
         assert_eq!(d.wishlist_snooze_seq, 0);
-        assert!(!serde_json::to_string(&d).unwrap().contains("hide_star"));
+        let default_json = serde_json::to_string(&d).unwrap();
+        assert!(!default_json.contains("hide_star"));
+        assert!(!default_json.contains("wishlist_over_game"));
         assert_eq!(wishlist_model_for_hash(0xe2db_600c_92ac_9f01), Some("zorrusso"));
         assert_eq!(wishlist_model_for_hash(0x2e0b_7176_d197_8a5c), Some("dubsta"));
         assert_eq!(wishlist_model_for_hash(0), None);
@@ -2571,6 +2579,7 @@ mod tests {
         p.wishlist_radar_enabled = true;
         p.wishlist_win_x = Some(-12);
         p.wishlist_win_y = Some(34);
+        p.wishlist_over_game = true;
         p.wishlist_snooze_seq = 7;
         p.category_presets = vec![CategoryPreset {
             name: "Night".into(),
@@ -2590,6 +2599,7 @@ mod tests {
         assert!(q.categories_migrated);
         assert!(q.wishlist_radar_prompted && q.wishlist_radar_enabled);
         assert_eq!((q.wishlist_win_x, q.wishlist_win_y), (Some(-12), Some(34)));
+        assert!(q.wishlist_over_game);
         assert_eq!(q.wishlist_snooze_seq, 7);
         assert_eq!(q.category_presets, p.category_presets);
         let _ = fs::remove_dir_all(&dir);

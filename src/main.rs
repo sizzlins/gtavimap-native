@@ -864,6 +864,8 @@ struct AppState {
     wishlist_radar_enabled: bool,
     wishlist_win_x: Option<i32>,
     wishlist_win_y: Option<i32>,
+    /// Hidden progress.json `wishlist_over_game` switch (topmost + unowned over GTA VI).
+    wishlist_over_game: bool,
     wishlist_save: WishlistSaveState,
     wishlist_snooze_seq: u32,
     wishlist_snoozed: HashSet<String>,
@@ -1435,6 +1437,7 @@ impl AppState {
             wishlist_radar_enabled: self.wishlist_radar_enabled,
             wishlist_win_x: self.wishlist_win_x,
             wishlist_win_y: self.wishlist_win_y,
+            wishlist_over_game: self.wishlist_over_game,
             wishlist_snooze_seq: self.wishlist_snooze_seq,
         };
         if let Err(e) = p.save(&self.progress_path) {
@@ -1559,7 +1562,7 @@ impl AppState {
         let cars = self.visible_wishlist_cars();
         let main_hidden = !self.hwnd.is_null()
             && unsafe { IsIconic(self.hwnd) != 0 || IsWindowVisible(self.hwnd) == 0 };
-        if cars.is_empty() || main_hidden {
+        if wishlist_window_should_hide(cars.is_empty(), main_hidden, self.wishlist_over_game) {
             if self.wishlist_popup_visible {
                 self.wishlist_popup_visible = false;
                 self.wishlist_popup_hover_row = None;
@@ -1573,7 +1576,9 @@ impl AppState {
         let first_show = !self.wishlist_popup_visible;
         let (wx, wy) = if first_show {
             let mut main_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            let has_main = !self.hwnd.is_null() && unsafe { GetWindowRect(self.hwnd, &mut main_rc) } != 0;
+            let has_main = !self.hwnd.is_null()
+                && !main_hidden
+                && unsafe { GetWindowRect(self.hwnd, &mut main_rc) } != 0;
             let def_x = if has_main {
                 main_rc.right - ww - 16
             } else {
@@ -1586,16 +1591,21 @@ impl AppState {
         } else {
             (0, 0)
         };
-        let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
+        let (insert_after, z_flag) = if self.wishlist_over_game {
+            (HWND_TOPMOST, 0)
+        } else {
+            (ptr::null_mut(), SWP_NOZORDER)
+        };
+        let mut flags = SWP_NOACTIVATE | z_flag;
         if first_show {
             flags |= SWP_SHOWWINDOW;
         } else {
             flags |= SWP_NOMOVE;
         }
-        // Owned by the main window, no-activate/toolwindow styles: stays above the owner,
-        // never topmost over GTA VI, and never steals focus or shows a taskbar button.
+        // Default: owned by main window, stays above the map only. With hidden
+        // `wishlist_over_game: true`, unowned + HWND_TOPMOST so it pops over GTA VI.
         unsafe {
-            SetWindowPos(self.wishlist_hwnd, ptr::null_mut(), wx, wy, ww, wh, flags);
+            SetWindowPos(self.wishlist_hwnd, insert_after, wx, wy, ww, wh, flags);
             InvalidateRect(self.wishlist_hwnd, ptr::null(), 0);
         }
         self.wishlist_popup_visible = true;
@@ -3746,6 +3756,14 @@ fn hit_rect(r: BtnRect, x: i32, y: i32) -> bool {
 }
 
 /// Clamp a popup rectangle into the work area of its nearest valid monitor
+fn wishlist_window_ex_style(over_game: bool) -> u32 {
+    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | if over_game { WS_EX_TOPMOST } else { 0 }
+}
+
+fn wishlist_window_should_hide(cars_empty: bool, main_hidden: bool, over_game: bool) -> bool {
+    cars_empty || (!over_game && main_hidden)
+}
+
 /// (handles secondary/missing monitors without forcing everything onto primary).
 fn clamp_wishlist_pos(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
     unsafe {
@@ -5422,8 +5440,11 @@ fn main() {
             lpszClassName: wl_cls.as_ptr(),
         };
         RegisterClassW(&wwc);
+        // Unowned + topmost when `wishlist_over_game` is set so minimizing the map
+        // does not auto-hide the popup over borderless GTA VI.
+        let wl_owner = if progress.wishlist_over_game { ptr::null_mut() } else { hwnd };
         CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            wishlist_window_ex_style(progress.wishlist_over_game),
             wl_cls.as_ptr(),
             wl_title.as_ptr(),
             WS_POPUP | WS_CLIPCHILDREN,
@@ -5431,7 +5452,7 @@ fn main() {
             0,
             288,
             64,
-            hwnd,
+            wl_owner,
             ptr::null_mut(),
             hinst,
             ptr::null(),
@@ -5547,6 +5568,7 @@ fn main() {
         wishlist_radar_enabled: progress.wishlist_radar_enabled,
         wishlist_win_x: progress.wishlist_win_x,
         wishlist_win_y: progress.wishlist_win_y,
+        wishlist_over_game: progress.wishlist_over_game,
         wishlist_save: WishlistSaveState::default(),
         wishlist_snooze_seq: progress.wishlist_snooze_seq,
         wishlist_snoozed: HashSet::new(),
@@ -6298,6 +6320,7 @@ mod state_tests {
             wishlist_radar_enabled: false,
             wishlist_win_x: None,
             wishlist_win_y: None,
+            wishlist_over_game: false,
             wishlist_save: WishlistSaveState::default(),
             wishlist_snooze_seq: 0,
             wishlist_snoozed: HashSet::new(),
@@ -8049,5 +8072,25 @@ mod state_tests {
             assert!(x >= mi.rcWork.left && x + 288 <= mi.rcWork.right);
             assert!(y >= mi.rcWork.top && y + 96 <= mi.rcWork.bottom);
         }
+    }
+
+    #[test]
+    fn wishlist_over_game_secret_flag_controls_topmost_and_minimized_visibility() {
+        assert_eq!(wishlist_window_ex_style(false), WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
+        assert_eq!(
+            wishlist_window_ex_style(true),
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+        );
+        assert!(wishlist_window_should_hide(false, true, false));
+        assert!(!wishlist_window_should_hide(false, true, true));
+        assert!(wishlist_window_should_hide(true, false, true));
+
+        let mut st = test_state("wl_over_game");
+        st.wishlist_over_game = true;
+        st.save_progress();
+        let (p, _) = UserProgress::load(&st.progress_path);
+        assert!(p.wishlist_over_game);
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
     }
 }

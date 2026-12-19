@@ -484,7 +484,7 @@ local function write_wishlist_state(unlocked: boolean, completed: boolean)
     local cars_arr: { string } = {}
     local ordered: { TrackedCar } = {}
     for _, c in wl_tracked do
-        if not wl_snoozed[c.model] then
+        if not wl_snoozed[c.model] and not wl_acknowledged[c.handle] then
             table.insert(ordered, c)
         end
     end
@@ -550,6 +550,7 @@ local function check_wishlist_interaction(ped: string)
             if interacted[c.handle] then
                 wl_acknowledged[c.handle] = true
                 clear_car_visuals(c)
+                wl_rescan_now = true
             elseif c.dist <= 15.0 then
                 local aiming = false
                 if ok_id and type(pid) == "number" and pid >= 0 and pid < 64 then
@@ -559,6 +560,7 @@ local function check_wishlist_interaction(ped: string)
                 if aiming then
                     wl_acknowledged[c.handle] = true
                     clear_car_visuals(c)
+                    wl_rescan_now = true
                 elseif close_action and c.dist <= 8.0 then
                     if closest_close == nil or c.dist < closest_close.dist then
                         closest_close = c
@@ -570,7 +572,22 @@ local function check_wishlist_interaction(ped: string)
     if closest_close ~= nil then
         wl_acknowledged[closest_close.handle] = true
         clear_car_visuals(closest_close)
+        wl_rescan_now = true
     end
+end
+
+-- Skip indoor/garage-stored cars (e.g. safehouse personal/reward cars) without
+-- risking false negatives on outdoor scripted street spawns.
+local function is_excluded_wishlist_vehicle(vhandle: string): boolean
+    local ok_int, interior = pcall(vise.native.call, "INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", vhandle)
+    return ok_int and type(interior) == "number" and interior ~= 0
+end
+
+-- Skip indoor/garage-stored cars (e.g. safehouse personal/reward cars) without
+-- risking false negatives on outdoor scripted street spawns.
+local function is_excluded_wishlist_vehicle(vhandle: string): boolean
+    local ok_int, interior = pcall(vise.native.call, "INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", vhandle)
+    return ok_int and type(interior) == "number" and interior ~= 0
 end
 
 local function update_wishlist(dt: number, ped: string)
@@ -693,7 +710,7 @@ local function update_wishlist(dt: number, ped: string)
                     local ok_m, mhash = pcall(vise.native.call, "ENTITY::GET_ENTITY_MODEL", "h->u64", vhandle)
                     if ok_m and type(mhash) == "string" then
                         local car = WL_BY_HASH[string.lower(mhash)]
-                        if car ~= nil and not is_delivered(car.model) then
+                        if car ~= nil and not is_delivered(car.model) and not is_excluded_wishlist_vehicle(vhandle) then
                             local ok_vc, vx, vy, vz = pcall(vise.native.call, "ENTITY::GET_ENTITY_COORDS", "h,b->v3", vhandle, true)
                             if ok_vc and type(vx) == "number" and type(vy) == "number" and type(vz) == "number" then
                                 local dist = math.sqrt((vx - px) * (vx - px) + (vy - py) * (vy - py))
