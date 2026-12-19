@@ -68,8 +68,10 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/bazelisk" https://github.com/bazelbuild/bazelisk/releases/download/v1.28.0/bazelisk-linux-amd64
           echo "1d03e564dab205d7da72fbbf506679931ab2b33bc2bc92d1dc886dfedb6ef8a7  $RUNNER_TEMP/bazelisk" | sha256sum --check --strict
           chmod +x "$RUNNER_TEMP/bazelisk"
-          sudo mv "$RUNNER_TEMP/bazelisk" /usr/local/bin/bazelisk
-          sudo ln -s /usr/local/bin/bazelisk /usr/local/bin/bazel
+          mkdir -p "$RUNNER_TEMP/bin"
+          mv "$RUNNER_TEMP/bazelisk" "$RUNNER_TEMP/bin/bazelisk"
+          ln -s bazelisk "$RUNNER_TEMP/bin/bazel"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Bootstrap the Open Rattles compiler
         working-directory: rattle-open/rattle
         env:
