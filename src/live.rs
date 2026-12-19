@@ -110,7 +110,9 @@ pub struct LiveWishlistState {
 pub struct LiveTracker {
     proc_handle: HANDLE,
     pid: u32,
-    exe_name: &'static str,
+    exe_name: String,
+    /// Optional exact runner process name override (for GTA VI forks).
+    watch_exe: Option<String>,
     game_base: usize,
     title_id: String,
     larp_root: Option<PathBuf>,
@@ -161,6 +163,17 @@ impl Drop for LiveTracker {
 }
 
 impl LiveTracker {
+    pub fn with_watch_exe(watch_exe: Option<String>) -> Self {
+        let mut tracker = Self::new();
+        tracker.set_watch_exe(watch_exe);
+        tracker
+    }
+
+    /// Override the runner process name to watch (None keeps vodka.exe / larp.exe).
+    pub fn set_watch_exe(&mut self, watch_exe: Option<String>) {
+        self.watch_exe = normalize_watch_exe(watch_exe.as_deref());
+    }
+
     pub fn new() -> Self {
         let default_root = std::env::var_os("LARP_DIR")
             .map(PathBuf::from)
@@ -188,7 +201,8 @@ impl LiveTracker {
         Self {
             proc_handle: ptr::null_mut(),
             pid: 0,
-            exe_name: "",
+            exe_name: String::new(),
+            watch_exe: None,
             game_base: 0,
             title_id: "7952987A".into(),
             larp_root: default_root,
@@ -231,7 +245,7 @@ impl LiveTracker {
         }
         self.proc_handle = ptr::null_mut();
         self.pid = 0;
-        self.exe_name = "";
+        self.exe_name.clear();
         self.game_base = 0;
         self.vtable_kind.clear();
         self.collectibles_seeded = false;
@@ -645,7 +659,7 @@ impl LiveTracker {
     }
 
     fn try_attach(&mut self) -> bool {
-        let Some((pid, exe_name)) = find_game_process() else {
+        let Some((pid, exe_name)) = find_game_process(self.watch_exe.as_deref()) else {
             self.access_denied = false;
             return false;
         };
@@ -1411,7 +1425,37 @@ fn verify_game_base(handle: HANDLE, base: usize) -> bool {
     rva_ok != 0 && probe_n == 8
 }
 
-fn find_game_process() -> Option<(u32, &'static str)> {
+fn normalize_watch_exe(input: Option<&str>) -> Option<String> {
+    let text = input?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let base = Path::new(text).file_name()?.to_string_lossy();
+    let base = base.trim();
+    if base.is_empty() {
+        return None;
+    }
+    if base.to_ascii_lowercase().ends_with(".exe") {
+        Some(base.to_string())
+    } else {
+        Some(format!("{base}.exe"))
+    }
+}
+
+fn matched_process_exe(name: &str, custom_exe: Option<&str>) -> Option<(usize, String)> {
+    if let Some(custom) = custom_exe {
+        return name
+            .eq_ignore_ascii_case(custom)
+            .then(|| (0, custom.to_string()));
+    }
+    TARGET_EXES
+        .iter()
+        .enumerate()
+        .find(|(_, &exe)| name.eq_ignore_ascii_case(exe))
+        .map(|(prio, &exe)| (prio, exe.to_string()))
+}
+
+fn find_game_process(custom_exe: Option<&str>) -> Option<(u32, String)> {
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE || snap.is_null() {
@@ -1419,19 +1463,16 @@ fn find_game_process() -> Option<(u32, &'static str)> {
         }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut best: Option<(usize, u32, &'static str)> = None;
+        let mut best: Option<(usize, u32, String)> = None;
         if Process32FirstW(snap, &mut entry) != 0 {
             loop {
                 let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                if let Some((prio, &exe)) = TARGET_EXES
-                    .iter()
-                    .enumerate()
-                    .find(|(_, &e)| name.eq_ignore_ascii_case(e))
-                {
-                    if best.map_or(true, |(bp, _, _)| prio < bp) {
+                if let Some((prio, exe)) = matched_process_exe(&name, custom_exe) {
+                    if best.as_ref().map_or(true, |(bp, _, _)| prio < *bp) {
+                        let done = custom_exe.is_some() || prio == 0;
                         best = Some((prio, entry.th32ProcessID, exe));
-                        if prio == 0 {
+                        if done {
                             break;
                         }
                     }
@@ -1851,6 +1892,61 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
     }
 
     #[test]
+    fn custom_watch_exe_normalizes_and_matches_fork_names() {
+        assert_eq!(normalize_watch_exe(None), None);
+        assert_eq!(normalize_watch_exe(Some("   ")), None);
+        assert_eq!(normalize_watch_exe(Some("MyGame")), Some("MyGame.exe".into()));
+        assert_eq!(
+            normalize_watch_exe(Some(r"C:\Forks\MyGame.exe")),
+            Some("MyGame.exe".into())
+        );
+        assert_eq!(
+            matched_process_exe("mygame.EXE", Some("MyGame.exe")).map(|(_, e)| e),
+            Some("MyGame.exe".into())
+        );
+        assert_eq!(matched_process_exe("vodka.exe", Some("MyGame.exe")), None);
+        assert_eq!(matched_process_exe("vodka.exe", None).unwrap().0, 0);
+        assert_eq!(matched_process_exe("larp.exe", None).unwrap().0, 1);
+        let tracker = LiveTracker::with_watch_exe(Some("MyGame".into()));
+        assert_eq!(tracker.watch_exe.as_deref(), Some("MyGame.exe"));
+    }
+
+    #[test]
+    fn find_game_process_matches_a_renamed_custom_exe() {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let ping = PathBuf::from(root).join("System32").join("ping.exe");
+        if !ping.is_file() {
+            return;
+        }
+        let name = format!("gtavimap_customfork_{}.exe", std::process::id());
+        let dst = std::env::temp_dir().join(&name);
+        let _ = fs::remove_file(&dst);
+        fs::copy(&ping, &dst).unwrap();
+        let mut child = std::process::Command::new(&dst)
+            .args(["-n", "20", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let want_pid = child.id();
+        let mut got = None;
+        for _ in 0..40 {
+            if let Some((pid, exe)) = find_game_process(Some(&name)) {
+                got = Some((pid, exe));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_file(&dst);
+        let (pid, exe) = got.expect("snapshot should find the renamed test exe");
+        assert_eq!(pid, want_pid);
+        assert_eq!(exe, name);
+        assert_ne!(find_game_process(None).map(|(p, _)| p), Some(want_pid));
+    }
+
+    #[test]
     fn collectible_snapshot_handles_empty_seed_bulk_jump_and_decrease() {
         let mut seeded = false;
         let mut prev = HashMap::new();
@@ -1925,7 +2021,7 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         let mut t = LiveTracker::new();
         assert!(t.cam_fwd.is_none() && !t.cam_fwd_direct);
         t.pid = 1234;
-        t.exe_name = "larp.exe";
+        t.exe_name = "larp.exe".into();
         t.game_base = 0x1400_0000;
         t.player = Some(LivePlayer {
             x: 1.0,

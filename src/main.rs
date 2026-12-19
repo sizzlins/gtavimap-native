@@ -768,6 +768,8 @@ struct AppState {
 
     exe_dir: PathBuf,
     progress_path: PathBuf,
+    /// Optional custom runner .exe name from progress.json (None = vodka.exe / larp.exe).
+    watch_exe: Option<String>,
     collected: HashSet<String>,
     enabled_cats: HashSet<String>,
     /// Previous category selection captured before a bulk change (All/None/Collectibles/Solo/Preset).
@@ -1439,6 +1441,7 @@ impl AppState {
             wishlist_win_y: self.wishlist_win_y,
             wishlist_over_game: self.wishlist_over_game,
             wishlist_snooze_seq: self.wishlist_snooze_seq,
+            watch_exe: self.watch_exe.clone(),
         };
         if let Err(e) = p.save(&self.progress_path) {
             self.loading_msg = format!("Progress save failed: {e}");
@@ -3330,7 +3333,11 @@ impl AppState {
         } else if self.live.access_denied {
             (COL_AMBER, "Live: run map as Admin (game elevated)".into())
         } else {
-            (COL_MUTED, "Live: waiting for vodka.exe / larp.exe".into())
+            let wait_for = self
+                .watch_exe
+                .as_deref()
+                .unwrap_or("vodka.exe / larp.exe");
+            (COL_MUTED, format!("Live: waiting for {wait_for}"))
         };
         let dot_d = self.scaled(8).max(6);
         let dot_y = t.live_y + (t.live_h - dot_d) / 2;
@@ -5486,6 +5493,7 @@ fn main() {
             .unwrap_or_else(|| "Starting...".into()),
         exe_dir,
         progress_path,
+        watch_exe: progress.watch_exe.clone(),
         collected: progress.collected,
         enabled_cats_unset: progress.enabled_categories.is_none(),
         enabled_cats: progress.enabled_categories.unwrap_or_default(),
@@ -5517,7 +5525,7 @@ fn main() {
         hovered_stack: 0,
         selected_marker: None,
         hovered_row: None,
-        live: LiveTracker::new(),
+        live: LiveTracker::with_watch_exe(progress.watch_exe.clone()),
         follow_player: false,
         auto_followed_session: false,
         show_follow_tip: false,
@@ -6238,6 +6246,7 @@ mod state_tests {
             loading_msg: String::new(),
             exe_dir: dir.clone(),
             progress_path: dir.join("progress.json"),
+            watch_exe: None,
             collected: HashSet::new(),
             enabled_cats: HashSet::new(),
             prev_enabled_cats: None,

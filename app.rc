@@ -16,12 +16,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "GTAVIMap Native"
             VALUE "FileDescription", "GTA VI Collectible Tracker"
-            VALUE "FileVersion", "0.6.9.0"
+            VALUE "FileVersion", "0.6.10.0"
             VALUE "InternalName", "GTAVIMap"
             VALUE "LegalCopyright", "Copyright (c) sizzlins"
             VALUE "OriginalFilename", "GTAVIMap.exe"
             VALUE "ProductName", "GTAVIMap Native"
-            VALUE "ProductVersion", "0.6.9.0"
+            VALUE "ProductVersion", "0.6.10.0"
         END
     END
     BLOCK "VarFileInfo"

@@ -270,6 +270,9 @@ pub struct UserProgress {
     /// Monotonic snooze counter pushed to the VISE mod; kept across restarts.
     #[serde(default)]
     pub wishlist_snooze_seq: u32,
+    /// Optional exact runner process name to watch (e.g. "mygame.exe") for GTA VI forks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_exe: Option<String>,
 }
 
 /// Canonical Randy's Wish List vehicle table: `(model_name, display_name, mm3_64_hash)`.
@@ -353,6 +356,7 @@ impl Default for UserProgress {
             wishlist_win_y: None,
             wishlist_over_game: false,
             wishlist_snooze_seq: 0,
+            watch_exe: None,
         }
     }
 }
@@ -2547,8 +2551,10 @@ mod tests {
         assert_eq!(d.wishlist_win_y, None);
         assert!(!d.wishlist_over_game);
         assert_eq!(d.wishlist_snooze_seq, 0);
+        assert!(d.watch_exe.is_none());
         let default_json = serde_json::to_string(&d).unwrap();
         assert!(!default_json.contains("hide_star"));
+        assert!(!default_json.contains("watch_exe"));
         assert!(!default_json.contains("wishlist_over_game"));
         assert_eq!(wishlist_model_for_hash(0xe2db_600c_92ac_9f01), Some("zorrusso"));
         assert_eq!(wishlist_model_for_hash(0x2e0b_7176_d197_8a5c), Some("dubsta"));
@@ -2581,6 +2587,7 @@ mod tests {
         p.wishlist_win_y = Some(34);
         p.wishlist_over_game = true;
         p.wishlist_snooze_seq = 7;
+        p.watch_exe = Some("custom-runner.exe".into());
         p.category_presets = vec![CategoryPreset {
             name: "Night".into(),
             categories: vec!["card".into(), "watch".into()],
@@ -2601,6 +2608,7 @@ mod tests {
         assert_eq!((q.wishlist_win_x, q.wishlist_win_y), (Some(-12), Some(34)));
         assert!(q.wishlist_over_game);
         assert_eq!(q.wishlist_snooze_seq, 7);
+        assert_eq!(q.watch_exe.as_deref(), Some("custom-runner.exe"));
         assert_eq!(q.category_presets, p.category_presets);
         let _ = fs::remove_dir_all(&dir);
     }

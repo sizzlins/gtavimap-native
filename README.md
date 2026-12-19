@@ -50,6 +50,7 @@
 
 - Click a pin to mark it found. Progress saves to `progress.json` next to `GTAVIMap.exe`. Permanent places (safehouses, shops, ATMs, hospitals) stay visible with Hide Found on.
 - Offline `ASAV` save sync plus live read-only RAM tracking cover collectibles, watches, completion %, discovered locations, gang operations, and vehicles. With `gtavimap_sync.luau`, robberies, stunts, gang ops, and owned unique weapons update live.
+- Forked launcher? Add `"watch_exe": "yourgame.exe"` to `progress.json` next to `GTAVIMap.exe` so live tracking watches your runner's process name instead of only `vodka.exe` / `larp.exe`.
 - Live `Follow (G)` and `Compass (C)` run on your display refresh clock using direct camera memory (falling back to the sync mod yaw). `A` auto-opens the marker ahead of where you aim.
 - Day and Night tiles render on the CPU up to zoom 20 (upscaling zoom-17 tiles smoothly past 17). Hover any pin for its description, screenshot, cash (`$`), or lock (`!`) note.
 - Sidebar text slider scales the UI from 75% to 250% for TV distance.
