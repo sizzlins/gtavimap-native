@@ -577,7 +577,9 @@ local function check_wishlist_interaction(ped: string)
 end
 
 -- Skip indoor/garage cars and script-owned vehicles (RydeMe rentals, showroom/unique
--- reward cars, personal/mission vehicles) which GTA VI excludes from Randy's Wish List.
+-- reward cars, mission vehicles) which GTA VI excludes from Randy's Wish List.
+-- Note: do NOT filter GET_ENTITY_POPULATION_TYPE == 6 — in GTA VI 1.0.2.1 normal
+-- ambient street traffic returns pop=6 (verified live).
 local function is_excluded_wishlist_vehicle(vhandle: string): boolean
     local ok_int, interior = pcall(vise.native.call, "INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", vhandle)
     if ok_int and type(interior) == "number" and interior ~= 0 then
@@ -591,8 +593,8 @@ local function is_excluded_wishlist_vehicle(vhandle: string): boolean
     if ok_tm and treated_mission == true then
         return true
     end
-    local ok_pop, pop_type = pcall(vise.native.call, "ENTITY::GET_ENTITY_POPULATION_TYPE", "h->i32", vhandle)
-    if ok_pop and (pop_type == 6 or pop_type == 7) then
+    local ok_sc, script_ctrl = pcall(vise.native.call, "VEHICLE::_GET_IS_VEHICLE_SCRIPT_CONTROLLED", "h->b", vhandle)
+    if ok_sc and script_ctrl == true then
         return true
     end
     return false
