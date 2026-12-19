@@ -26,7 +26,10 @@ Differences from `src/coords.rs`:
 ## Status
 
 - **Local Rust dialect check:** `rustc --edition 2024 -D warnings --test rattle/coords/src/lib.rs` passes all 17 tests; `rustc --edition 2024 rattle/coords/src/main.rs` runs the smoke checks.
-- **Open Rattles Rattle compiler:** not yet run. Open Rattles publishes no compiler binary, so it has to be bootstrapped on Linux (see below); `.github/workflows/rattle-coords.yml` does that on a GitHub runner.
+- **Compiled and run by Rattle (unproved):** CI run `50529697020` (`Seed compiler + Open Rattles std (quick, unproved)`) put the bootstrapped upstream seed compiler at `rattle-open/rattle/build/rattle`, built Open Rattles's std interfaces at `3e1c7a69` (`bazel build --output_groups=code //library/{core,os,access,heap,global,alloc,std}`), then ran:
+  `build/rattle build --unproved --crate-name coords_smoke ... coords_smoke=.../rattle/coords/src/main.rs,core,std`
+  It printed `note: this build checks no proof, so no theorem covers it` and `coords smoke: ok`.
+- **Open Rattles's own compiler:** still bootstrapping in CI; it builds the compiler with the seed and then retries the same smoke binary. Note: Open Rattles `3e1c7a69` cannot self-build as checked out — commit `fb69a1bd` rejects a repeated `#[inline]`, but its `rattle/compiler/types/src/well_formed/view.rt` still has two `#[inline]` lines in a row. The workflow removes the duplicate in the CI checkout only.
 - **No proofs:** the crate builds with `proved = False` / `rattle build --unproved`. This is an experiment, not a verified build; Rattle makes no guarantees for unproved builds. The port currently has no Rattle contracts.
 
 ## Running
@@ -38,13 +41,14 @@ rustc --edition 2024 -D warnings --test rattle/coords/src/lib.rs -o /tmp/coords-
 rustc --edition 2024 rattle/coords/src/main.rs -o /tmp/coords-smoke && /tmp/coords-smoke
 ```
 
-The Rattle check (x86-64 Linux), from the map repo root:
+The Rattle check (x86-64 Linux), from the map repo root. The fast way is to borrow the upstream bootstrapped compiler as the seed (openrattles's own compiler takes ~40 minutes to bootstrap):
 
 ```sh
 map=$PWD
 git clone https://github.com/openrattles/rattle rattle-open
-# Build the compiler in rattle-open/rattle first (./bootstrap.sh, or seeded with an existing compiler)
 cd rattle-open/rattle
+gh release download toolchain --repo sujayakar/rattle --pattern rattle --dir build --clobber
+chmod +x build/rattle
 bazel build --output_groups=code //library/core //library/os //library/access //library/heap //library/global //library/alloc //library/std
 libs=()
 for c in core os access heap global alloc std; do libs+=("$c=bazel-bin/library/$c/$c.rti"); done
@@ -54,7 +58,12 @@ build/rattle build --unproved --crate-name coords_smoke --output /tmp/coords-smo
 /tmp/coords-smoke
 ```
 
-In CI, pushing to `experiment/rattle-coords` runs the `rustc` tests. Dispatching **Rattle coords** manually runs the heavy job: it checks out `openrattles/rattle` at `3e1c7a69ba6d62d4a3b418a08a15170da7b2c3d0`, bootstraps the compiler (`seed` uses sujayakar's bootstrapped upstream compiler as the seed, about 40 minutes; `source` bootstraps from AnTT, about 4 hours), builds the std interfaces unproved, and compiles/runs the smoke binary.
+For an Open Rattles-built compiler, run `./bootstrap.sh` in `rattle-open/rattle` instead of downloading the seed (remove the duplicate `#[inline]` in `compiler/types/src/well_formed/view.rt` first), then the same `bazel build` and `build/rattle build` commands.
+
+In CI, pushing to `experiment/rattle-coords` runs the `rustc` tests. Dispatching **Rattle coords** manually has two paths against `openrattles/rattle` at `3e1c7a69ba6d62d4a3b418a08a15170da7b2c3d0`:
+
+- `quick: true, run_rattle: false` — the seed-compiler path above (~1 minute).
+- `run_rattle: true, quick: false` — patches the repeated `#[inline]`, bootstraps the Open Rattles compiler (`bootstrap: seed` uses sujayakar's compiler as the seed, ~40 minutes; `bootstrap: source` starts from AnTT, ~4 hours), builds std unproved, and runs the smoke binary with it.
 
 ## Fork notes (surveyed before choosing Open Rattles)
 
