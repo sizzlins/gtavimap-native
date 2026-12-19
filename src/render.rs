@@ -103,7 +103,7 @@ impl PixelCanvas {
             return;
         }
         let bg = if night { NIGHT_BG } else { DAY_BG };
-        self.fill(bg);
+        // The resampler writes every destination pixel, including the background.
         // The rotated viewport's corners sit on a circle of radius hypot(w, h) / 2.
         // Render that bounding square north-up, then bilinearly resample it.
         let side = ((w as f64).hypot(h as f64)).ceil() as usize + 2;
@@ -136,18 +136,27 @@ impl PixelCanvas {
     ) {
         let w = self.width;
         let h = self.height;
-        self.fill(if night { NIGHT_BG } else { DAY_BG });
+        let bg = if night { NIGHT_BG } else { DAY_BG };
 
         let tz = (cam.zoom.round() as u32).clamp(BASE_ZOOM, MAX_TILE_ZOOM);
         let tiles_per_side = 1_i32 << (tz - BASE_ZOOM);
         let wp = cam.world_pixels();
         let tile_screen_px = wp / (tiles_per_side as f64);
         if tile_screen_px <= 1.0 {
+            self.fill(bg);
             return;
         }
 
         let (u0, v0) = cam.viewport_to_uv(0.0, 0.0, w as f64, h as f64);
         let (u1, v1) = cam.viewport_to_uv(w as f64, h as f64, w as f64, h as f64);
+
+        // Adjacent tile rects share their floored edges. Inside the map, every
+        // sampled pixel is covered by a tile or a missing-tile fill below.
+        // At the world edges keep the full clear for the uncovered margins.
+        let mut cleared = !(u0 > 0.0 && v0 > 0.0 && u1 < 1.0 && v1 < 1.0);
+        if cleared {
+            self.fill(bg);
+        }
 
         let lx_min = ((u0 * tiles_per_side as f64).floor() as i32).max(0);
         let ly_min = ((v0 * tiles_per_side as f64).floor() as i32).max(0);
@@ -254,6 +263,20 @@ impl PixelCanvas {
                             );
                             found_parent = true;
                             break;
+                        }
+                    }
+                    // If even the first tile is missing, one contiguous fill
+                    // is cheaper on a cold cache. Nothing has been drawn yet.
+                    if !found_parent && !cleared && lx == lx_min && ly == ly_min {
+                        self.fill(bg);
+                        cleared = true;
+                    }
+                    if !found_parent && !cleared {
+                        let x0 = dst_x0.clamp(0, w as i32) as usize;
+                        let x1 = dst_x1.clamp(0, w as i32) as usize;
+                        for y in dst_y0.max(0)..dst_y1.min(h as i32) {
+                            let row = y as usize * w;
+                            self.pixels[row + x0..row + x1].fill(bg);
                         }
                     }
                     // Also warm the single base zoom-8 overview tile on first launch.
@@ -1903,6 +1926,37 @@ mod tests {
         // Night tiles have their own cache key; a day-only cache falls back to background.
         c.draw_tiles(&cam, &tiles, true);
         assert!(c.pixels.iter().all(|&p| p == NIGHT_BG));
+    }
+
+    #[test]
+    fn missing_tiles_clear_old_pixels_without_erasing_cached_neighbours() {
+        let (x, y) = local_to_tile(9, 0, 0);
+        let key = TileKey { night: false, z: 9, x, y };
+        let red = 0x00FF_0000;
+        let tile = Arc::new(DecodedTile { width: 256, height: 256, pixels: vec![red; 256 * 256] });
+        let tiles = TileManager::test_new_with_tiles(vec![(key, tile)]);
+        let mut c = PixelCanvas::new();
+        c.resize(96, 64);
+        let mut cam = Camera { center_u: 0.5, center_v: 0.5, zoom: 9.0, rotation: 0.0 };
+        c.fill(NIGHT_BG);
+        c.draw_tiles(&cam, &tiles, false);
+        for (i, &px) in c.pixels.iter().enumerate() {
+            let cached = i % 96 < 48 && i / 96 < 32;
+            assert_eq!(px, if cached { red } else { DAY_BG });
+        }
+
+        // Reuse the compass scratch buffer across a day/night switch, then
+        // pan onto the world boundary where tiles only cover part of the view.
+        cam.rotation = std::f64::consts::FRAC_PI_2;
+        c.draw_tiles(&cam, &tiles, false);
+        assert_eq!(c.pixels[16 * 96 + 72], red);
+        c.draw_tiles(&cam, &tiles, true);
+        assert!(c.pixels.iter().all(|&p| p == NIGHT_BG));
+        cam.center_u = 0.0;
+        cam.center_v = 0.0;
+        c.draw_tiles(&cam, &tiles, false);
+        assert_eq!(c.pixels[48 * 96 + 24], red);
+        assert_eq!(c.pixels[16 * 96 + 72], DAY_BG);
     }
 
     #[test]
