@@ -114,20 +114,24 @@ jobs:
           path: rattle-open
       - name: Patch Open Rattles's repeated #[inline] (self-build bug)
         # openrattles 3e1c7a69 rejects a repeated #[inline] (commit fb69a1bd),
-        # but its own compiler/types/src/well_formed/view.rt still has two in a row.
+        # but its own compiler sources still have two repeated pairs.
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          p = Path("rattle-open/rattle/compiler/types/src/well_formed/view.rt")
-          lines = p.read_text().splitlines(keepends=True)
-          out = []
-          for line in lines:
-              if line.strip() == "#[inline]" and out and out[-1].strip() == "#[inline]":
-                  continue
-              out.append(line)
-          assert len(out) == len(lines) - 1, f"expected one repeated #[inline], removed {len(lines) - len(out)}"
-          p.write_text("".join(out))
-          print("removed repeated #[inline] in", p)
+          removed = 0
+          for p in Path("rattle-open/rattle").rglob("*.rt"):
+              lines = p.read_text().splitlines(keepends=True)
+              out = []
+              for line in lines:
+                  s = line.strip()
+                  if s.startswith("#[inline") and s.endswith("]") and out and out[-1].strip() == s:
+                      removed += 1
+                      continue
+                  out.append(line)
+              if len(out) != len(lines):
+                  p.write_text("".join(out))
+                  print(f"deduped {p}: {len(lines) - len(out)}")
+          assert removed == 2, f"expected 2 repeated #[inline] lines, removed {removed}"
           PY
       - name: Free disk space
         run: |
