@@ -576,18 +576,26 @@ local function check_wishlist_interaction(ped: string)
     end
 end
 
--- Skip indoor/garage-stored cars (e.g. safehouse personal/reward cars) without
--- risking false negatives on outdoor scripted street spawns.
+-- Skip indoor/garage cars and script-owned vehicles (RydeMe rentals, showroom/unique
+-- reward cars, personal/mission vehicles) which GTA VI excludes from Randy's Wish List.
 local function is_excluded_wishlist_vehicle(vhandle: string): boolean
     local ok_int, interior = pcall(vise.native.call, "INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", vhandle)
-    return ok_int and type(interior) == "number" and interior ~= 0
-end
-
--- Skip indoor/garage-stored cars (e.g. safehouse personal/reward cars) without
--- risking false negatives on outdoor scripted street spawns.
-local function is_excluded_wishlist_vehicle(vhandle: string): boolean
-    local ok_int, interior = pcall(vise.native.call, "INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", vhandle)
-    return ok_int and type(interior) == "number" and interior ~= 0
+    if ok_int and type(interior) == "number" and interior ~= 0 then
+        return true
+    end
+    local ok_m, is_mission = pcall(vise.native.call, "ENTITY::IS_ENTITY_A_MISSION_ENTITY", "h->b", vhandle)
+    if ok_m and is_mission == true then
+        return true
+    end
+    local ok_tm, treated_mission = pcall(vise.native.call, "VEHICLE::_IS_VEHICLE_TREATED_AS_MISSION", "h->b", vhandle)
+    if ok_tm and treated_mission == true then
+        return true
+    end
+    local ok_pop, pop_type = pcall(vise.native.call, "ENTITY::GET_ENTITY_POPULATION_TYPE", "h->i32", vhandle)
+    if ok_pop and (pop_type == 6 or pop_type == 7) then
+        return true
+    end
+    return false
 end
 
 local function update_wishlist(dt: number, ped: string)
