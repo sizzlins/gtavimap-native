@@ -1,0 +1,13 @@
+# Copyright 2026 sizzlins
+# SPDX-License-Identifier: MIT
+
+"""GTAVIMap coords crate, built against Open Rattles.
+
+Checkout openrattles/rattle as ../../rattle-open/rattle (see rattle/README.md).
+"""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../../rattle-open/rattle",
+)

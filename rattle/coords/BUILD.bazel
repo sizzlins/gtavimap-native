@@ -1,0 +1,19 @@
+# Copyright 2026 sizzlins
+# SPDX-License-Identifier: MIT
+
+# Unproved, Rust-dialect experiment: proved = False skips proof checking.
+# The crate must say proved = False because its root is a .rs file with no contracts.
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "coords",
+    deps = ["@rattle//library/std"],
+    proved = False,
+)
+
+rattle_test(
+    name = "coords_test",
+    size = "small",
+    crate = ":coords",
+    proved = False,
+)
