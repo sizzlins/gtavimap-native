@@ -86,4 +86,13 @@ jobs:
             --library-crates core,os,access,heap,global,alloc,std \
             "${libs[@]}" \
             "coords_smoke=$GITHUB_WORKSPACE/rattle/coords/src/main.rs,core,std"
+          sha256sum "$RUNNER_TEMP/coords-smoke"
+          file "$RUNNER_TEMP/coords-smoke" || true
           "$RUNNER_TEMP/coords-smoke"
+      - name: Upload the Rattle-built binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: coords-smoke-rattle-linux-x64
+          path: ${{ runner.temp }}/coords-smoke
+          if-no-files-found: error
+          retention-days: 14
