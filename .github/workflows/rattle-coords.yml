@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       bootstrap:
-        description: "How to get the Open Rattles compiler: seed from the upstream bootstrapped compiler (~40 min) or from AnTT source (~4 h)"
+        description: "How to get the Open Rattle compiler: seed from the upstream bootstrapped compiler (~40 min) or from AnTT source (~4 h)"
         type: choice
         options: [seed, source]
         default: seed
       run_rattle:
-        description: "Build the Open Rattles compiler and run the Rattle experiment"
+        description: "Build the Open Rattle compiler and run the Rattle experiment"
         type: boolean
         default: true
       quick:
@@ -27,8 +27,8 @@ permissions:
   contents: read
 
 env:
-  RATTLE_REPOSITORY: openrattles/rattle
-  RATTLE_REVISION: 3e1c7a69ba6d62d4a3b418a08a15170da7b2c3d0
+  RATTLE_REPOSITORY: openrattleorg/rattle
+  RATTLE_REVISION: 9d66dd184e27e05bb5ef50cebca9bb1f134197a1
 
 jobs:
   rustc-dialect:
@@ -46,7 +46,7 @@ jobs:
           "$RUNNER_TEMP/coords-smoke"
 
   rattle-seed-direct:
-    name: Seed compiler + Open Rattles std (quick, unproved)
+    name: Seed compiler + Open Rattle std (quick, unproved)
     needs: rustc-dialect
     if: github.event_name == 'workflow_dispatch' && inputs.quick
     runs-on: ubuntu-24.04
@@ -99,40 +99,19 @@ jobs:
           "$RUNNER_TEMP/coords-smoke"
 
   rattle-unproved:
-    name: Open Rattles compiler + coords smoke (unproved)
+    name: Open Rattle compiler + coords smoke (unproved)
     needs: rustc-dialect
     if: github.event_name == 'workflow_dispatch' && inputs.run_rattle
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Checkout Open Rattles at the pinned revision
+      - name: Checkout Open Rattle at the pinned revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: ${{ env.RATTLE_REPOSITORY }}
           ref: ${{ env.RATTLE_REVISION }}
           path: rattle-open
-      - name: Patch Open Rattles's repeated #[inline] (self-build bug)
-        # openrattles 3e1c7a69 rejects a repeated #[inline] (commit fb69a1bd),
-        # but its own compiler sources still have two repeated pairs.
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          removed = 0
-          for p in Path("rattle-open/rattle").rglob("*.rt"):
-              lines = p.read_text().splitlines(keepends=True)
-              out = []
-              for line in lines:
-                  s = line.strip()
-                  if s.startswith("#[inline") and s.endswith("]") and out and out[-1].strip() == s:
-                      removed += 1
-                      continue
-                  out.append(line)
-              if len(out) != len(lines):
-                  p.write_text("".join(out))
-                  print(f"deduped {p}: {len(lines) - len(out)}")
-          assert removed == 2, f"expected 2 repeated #[inline] lines, removed {removed}"
-          PY
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -150,7 +129,7 @@ jobs:
           mv "$RUNNER_TEMP/bazelisk" "$RUNNER_TEMP/bin/bazelisk"
           ln -s bazelisk "$RUNNER_TEMP/bin/bazel"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      - name: Bootstrap the Open Rattles compiler
+      - name: Bootstrap the Open Rattle compiler
         working-directory: rattle-open/rattle
         env:
           GH_TOKEN: ${{ github.token }}

@@ -3,7 +3,7 @@
 
 """GTAVIMap coords crate, built against Open Rattles.
 
-Checkout openrattles/rattle as ../../rattle-open/rattle (see rattle/README.md).
+Checkout openrattleorg/rattle as ../../rattle-open/rattle (see rattle/README.md).
 """
 
 bazel_dep(name = "rattle")
