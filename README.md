@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/sizzlins/gtavimap-native/releases/latest"><img src="https://img.shields.io/github/v/release/sizzlins/gtavimap-native?style=for-the-badge&logo=github&label=release&color=B7410E" alt="Latest release"></a>
-  <a href="https://github.com/sizzlins/gtavimap-native/releases"><img src="https://img.shields.io/github/downloads/sizzlins/gtavimap-native/total?style=for-the-badge&label=downloads&color=0078D4" alt="Downloads"></a>
+  <a href="https://github.com/sizzlins/gtavimap-native/releases"><img src="https://img.shields.io/badge/downloads-1,585-0078D4?style=for-the-badge" alt="Downloads"></a>
 </p>
 <p align="center">
   <img src="https://img.shields.io/badge/made%20with-Rust-B7410E?style=flat-square&logo=rust&logoColor=white" alt="Made with Rust">
