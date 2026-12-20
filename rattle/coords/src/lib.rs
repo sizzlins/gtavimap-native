@@ -1,7 +1,7 @@
 //! Rattle port of `src/coords.rs`: exact game-world <-> normalized map UV <->
 //! Web Mercator tile math for GTAVIMap.
 //!
-//! This is the Rust dialect (`.rs`), the same subset convention as Open Rattles'
+//! This is the Rust dialect (`.rs`), the same subset convention as Open Rattle's
 //! `stack/` crates: rustc builds and tests it today, and the Rattle compiler
 //! accepts it as a dialect file. Contracts and proofs come after the port.
 
