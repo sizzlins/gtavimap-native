@@ -1,0 +1,38 @@
+name: Downloads badge
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: downloads-badge
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: badges
+      - name: Sum release download counts into downloads.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          total=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp | jq '[.[][].assets[].download_count] | add // 0')
+          formatted=$(printf '%s' "$total" | sed -E ':a;s/\B[0-9]{3}\b/,&/;ta')
+          printf '{\n  "downloads": "%s"\n}\n' "$formatted" > downloads.json
+          if git diff --quiet -- downloads.json; then
+            echo "Downloads unchanged: $formatted"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add downloads.json
+          git commit -m "chore: refresh downloads badge to $formatted"
+          git push origin HEAD:badges
