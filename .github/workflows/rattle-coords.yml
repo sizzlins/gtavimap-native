@@ -1,21 +1,11 @@
 name: Rattle coords
 
+# The coords port only needs the ~1 minute seed-compiler path below.
+# The ~41 minute full self-host bootstrap tests Open Rattle, not coords,
+# and is documented in rattle/README.md instead of running in CI.
+
 on:
   workflow_dispatch:
-    inputs:
-      bootstrap:
-        description: "How to get the Open Rattle compiler: seed from the upstream bootstrapped compiler (~40 min) or from AnTT source (~4 h)"
-        type: choice
-        options: [seed, source]
-        default: seed
-      run_rattle:
-        description: "Build the Open Rattle compiler and run the Rattle experiment"
-        type: boolean
-        default: true
-      quick:
-        description: "Fast path: skip bootstrap and test with the upstream seed compiler + Open Rattle std sources (~1 min)"
-        type: boolean
-        default: false
   push:
     branches: [experiment/rattle-coords]
     paths:
@@ -27,6 +17,7 @@ permissions:
   contents: read
 
 env:
+  # The Open Rattle commit that includes upstream PR #220 (no source patch needed).
   RATTLE_REPOSITORY: openrattleorg/rattle
   RATTLE_REVISION: 9d66dd184e27e05bb5ef50cebca9bb1f134197a1
 
@@ -45,12 +36,12 @@ jobs:
           rustc --edition 2024 rattle/coords/src/main.rs -o "$RUNNER_TEMP/coords-smoke" 2>/dev/null
           "$RUNNER_TEMP/coords-smoke"
 
-  rattle-seed-direct:
-    name: Seed compiler + Open Rattle std (quick, unproved)
+  rattle-quick:
+    name: Open Rattle quick smoke (unproved)
     needs: rustc-dialect
-    if: github.event_name == 'workflow_dispatch' && inputs.quick
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Checkout Open Rattle at the pinned revision
@@ -76,79 +67,13 @@ jobs:
           mkdir -p build
           gh release download toolchain --repo sujayakar/rattle --pattern rattle --dir build --clobber
           chmod +x build/rattle
-          ./build/rattle --help | head -5 || true
-      - name: Build the standard library interfaces without proofs (seed compiler)
-        working-directory: rattle-open/rattle
-        run: |
-          bazel build --output_groups=code \
-            //library/core //library/os //library/access //library/heap \
-            //library/global //library/alloc //library/std
-      - name: Compile and run the coords smoke binary with the seed compiler (unproved)
-        working-directory: rattle-open/rattle
-        run: |
-          libs=()
-          for crate in core os access heap global alloc std; do
-            libs+=("$crate=bazel-bin/library/$crate/$crate.rti")
-          done
-          build/rattle build --unproved \
-            --crate-name coords_smoke \
-            --output "$RUNNER_TEMP/coords-smoke" \
-            --library-crates core,os,access,heap,global,alloc,std \
-            "${libs[@]}" \
-            "coords_smoke=$GITHUB_WORKSPACE/rattle/coords/src/main.rs,core,std"
-          "$RUNNER_TEMP/coords-smoke"
-
-  rattle-unproved:
-    name: Open Rattle compiler + coords smoke (unproved)
-    needs: rustc-dialect
-    if: github.event_name == 'workflow_dispatch' && inputs.run_rattle
-    runs-on: ubuntu-24.04
-    timeout-minutes: 360
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Checkout Open Rattle at the pinned revision
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          repository: ${{ env.RATTLE_REPOSITORY }}
-          ref: ${{ env.RATTLE_REVISION }}
-          path: rattle-open
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
-      - name: Install the pinned Rust nightly with the musl target
-        working-directory: rattle-open/antt
-        run: |
-          rustup toolchain install nightly-2026-08-15 --profile minimal --component clippy,rustfmt --target x86_64-unknown-linux-musl
-      - name: Install Bazelisk
-        run: |
-          curl -fsSL -o "$RUNNER_TEMP/bazelisk" https://github.com/bazelbuild/bazelisk/releases/download/v1.28.0/bazelisk-linux-amd64
-          echo "1d03e564dab205d7da72fbbf506679931ab2b33bc2bc92d1dc886dfedb6ef8a7  $RUNNER_TEMP/bazelisk" | sha256sum --check --strict
-          chmod +x "$RUNNER_TEMP/bazelisk"
-          mkdir -p "$RUNNER_TEMP/bin"
-          mv "$RUNNER_TEMP/bazelisk" "$RUNNER_TEMP/bin/bazelisk"
-          ln -s bazelisk "$RUNNER_TEMP/bin/bazel"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      - name: Bootstrap the Open Rattle compiler
-        working-directory: rattle-open/rattle
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BOOTSTRAP: ${{ inputs.bootstrap }}
-        run: |
-          if [ "$BOOTSTRAP" = "source" ]; then
-            ./bootstrap.sh
-          else
-            gh release download toolchain --repo sujayakar/rattle --pattern rattle --dir "$RUNNER_TEMP/seed" --clobber
-            chmod +x "$RUNNER_TEMP/seed/rattle"
-            ./bootstrap.sh "$RUNNER_TEMP/seed/rattle"
-          fi
       - name: Build the standard library interfaces without proofs
         working-directory: rattle-open/rattle
         run: |
           bazel build --output_groups=code \
             //library/core //library/os //library/access //library/heap \
             //library/global //library/alloc //library/std
-      - name: Compile and run the coords smoke binary with Rattle (unproved)
+      - name: Compile and run the coords smoke binary (unproved)
         working-directory: rattle-open/rattle
         run: |
           libs=()

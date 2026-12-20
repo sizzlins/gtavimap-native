@@ -39,8 +39,8 @@ Differences from `src/coords.rs`:
 ## Limits
 
 - Only x86-64 Linux is a Rattle target today. The Windows shell of GTAVIMap (Win32/GDI, WinHTTP, process-memory tracking, embedded VISE mods) cannot be built or run with Rattle; only pure modules such as `coords.rs` can cross over.
-- Both the quick and full CI paths are **unproved** builds; the compiler itself prints `note: this build checks no proof, so no theorem covers it`. The 17 `#[test]` functions are run by `rustc`, not yet by Rattle's test harness; Rattle runs the `main.rs` smoke binary.
-- The full bootstrap was verified at `3e1c7a69` with the two-line `#[inline]` dedupe applied in CI. That fix is now merged upstream (`#220`, commit `9d66dd1`); the workflow pins `9d66dd1` without the patch and the quick path is verified at that pin, while the 41-minute full path has not been re-run at `9d66dd1`.
+- Both paths are **unproved** builds; the compiler prints `note: this build checks no proof, so no theorem covers it`. The 17 `#[test]` functions are run by `rustc`, not yet by Rattle's test harness; Rattle runs the `main.rs` smoke binary.
+- The full self-host bootstrap was verified once at `3e1c7a69` with the two repeated `#[inline]` lines removed (the fix is now merged upstream in `#220`, commit `9d66dd1`). The workflow pins `9d66dd1` and runs only the quick path; the 41-minute bootstrap is deliberately not in CI because it checks Open Rattle itself, not the coords port. A redundant re-run at `9d66dd1` was cancelled.
 
 ## Running
 
@@ -68,12 +68,9 @@ build/rattle build --unproved --crate-name coords_smoke --output /tmp/coords-smo
 /tmp/coords-smoke
 ```
 
-For an Open Rattle-built compiler, run `./bootstrap.sh` in `rattle-open/rattle` instead of downloading the seed (current main includes the `#220` `#[inline]` fix), then the same `bazel build` and `build/rattle build` commands. A seeded bootstrap took 40m59s end to end on the 4-core CI runner (stages 0–5); from AnTT source it is expected to take hours.
+For an Open Rattle-built compiler, run `./bootstrap.sh` in `rattle-open/rattle` instead of downloading the seed (current main includes the `#220` `#[inline]` fix), then the same `bazel build` and `build/rattle build` commands. A seeded bootstrap took 40m59s once on the 4-core CI runner (stages 0–5); from AnTT source it is expected to take hours. It checks the fork's self-build and is not part of the coords iteration loop.
 
-In CI, pushing to `experiment/rattle-coords` runs the `rustc` tests. Dispatching **Rattle coords** manually has two paths against `openrattleorg/rattle` at `9d66dd184e27e05bb5ef50cebca9bb1f134197a1` (the `#220` merge commit):
-
-- `quick: true, run_rattle: false` — the seed-compiler path above (~1 minute; 54 s in run `50570277155` at `9d66dd1`).
-- `run_rattle: true, quick: false` — bootstraps the Open Rattle compiler (`bootstrap: seed` uses sujayakar's compiler as the seed, 41 minutes in run `50530549295` at `3e1c7a69`; `bootstrap: source` starts from AnTT, expected hours), builds std unproved, and runs the smoke binary with the bootstrapped compiler.
+In CI, pushing to `experiment/rattle-coords` runs `rustc` tests. Dispatching **Rattle coords** runs only the seed-compiler path above against pinned `9d66dd184e27e05bb5ef50cebca9bb1f134197a1` (the `#220` merge commit) in ~54 s (run `50570277155`). The 41-minute full-bootstrap job was removed as redundant for the port.
 
 ## Fork notes (surveyed before choosing Open Rattle)
 
@@ -87,6 +84,6 @@ In CI, pushing to `experiment/rattle-coords` runs the `rustc` tests. Dispatching
 
 ## Next steps
 
-1. Optionally re-run the full seeded bootstrap at the current pin (`9d66dd1`) to re-confirm the 41-minute path after the repo rename; the fix that unblocked it is merged upstream.
+1. Run the full seeded bootstrap once by hand only if changing the compiler pin or touching compiler sources; it is not needed for coords changes.
 2. Run the 17 `#[test]` functions through Rattle's test harness (`rattle_test`) instead of only the smoke binary, or turn the core geometry into a plain-Rattle crate with contracts (`requires`/`ensures` and proofs), renamed to `.rt` as the dialect docs describe.
 3. Once Open Rattle has Windows output (its roadmap issue #16), reconsider the Win32 shell; today only pure modules like this one can cross over.
