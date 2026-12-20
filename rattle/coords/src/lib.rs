@@ -27,7 +27,7 @@ pub const DEFAULT_CENTER_U: f64 = 0.529_68;
 pub const DEFAULT_CENTER_V: f64 = 0.703_80;
 pub const DEFAULT_ZOOM: f64 = 11.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     /// Center of the map viewport in normalized [0, 1] coordinates of tile (127, 127).
     pub center_u: f64,
@@ -57,8 +57,17 @@ impl Camera {
     }
 
     pub fn clamp(&mut self) {
+        if self.zoom.is_nan() {
+            self.zoom = DEFAULT_ZOOM;
+        }
         self.zoom = self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        if self.center_u.is_nan() {
+            self.center_u = DEFAULT_CENTER_U;
+        }
         self.center_u = self.center_u.clamp(0.0, 1.0);
+        if self.center_v.is_nan() {
+            self.center_v = DEFAULT_CENTER_V;
+        }
         self.center_v = self.center_v.clamp(0.0, 1.0);
         if !self.rotation.is_finite() {
             self.rotation = 0.0;
@@ -147,9 +156,9 @@ pub fn distance_m(a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
 
-/// Human distance: metres below 1 km, otherwise kilometres with one decimal.
+/// Human distance: switch to kilometres once metres would round to 1000 m.
 pub fn format_distance(m: f64) -> String {
-    if m >= 1000.0 {
+    if m >= 999.5 {
         format!("{:.1} km", m / 1000.0)
     } else {
         format!("{:.0} m", m)
@@ -160,7 +169,7 @@ pub fn format_distance(m: f64) -> String {
 pub fn route_distance_m(points: &[(f64, f64)]) -> f64 {
     points
         .windows(2)
-        .map(|w| distance_m(uv_to_game(w[0].0, w[0].1), uv_to_game(w[1].0, w[1].1)))
+        .map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1) * WORLD_SIZE)
         .sum()
 }
 
@@ -172,16 +181,18 @@ pub fn nearest_point(points: &[(usize, f64, f64)], x: f64, y: f64) -> Option<usi
         if !d.is_finite() {
             continue;
         }
-        if best.map_or(true, |(_, bd)| d < bd) {
+        if best.is_none_or(|(_, bd)| d < bd) {
             best = Some((id, d));
         }
     }
     best.map(|(id, _)| id)
 }
 
-/// Nearest point inside the player's aim cone (`max_angle_deg` half-angle around the unit
-/// forward vector, at most `max_range` away). Picking the nearest means stacked points
-/// trade places as the player moves, instead of one hiding the others.
+/// Nearest point inside the player's aim cone (`max_angle_deg` half-angle around
+/// the forward vector, at most `max_range` away). The forward vector need not be
+/// unit length; zero or non-finite vectors match nothing. A point on the player
+/// is inside the cone. Picking the nearest means stacked points trade places as
+/// the player moves, instead of one hiding the others.
 pub fn aimed_point(
     points: &[(usize, f64, f64)],
     x: f64,
@@ -191,19 +202,27 @@ pub fn aimed_point(
     max_range: f64,
     max_angle_deg: f64,
 ) -> Option<usize> {
+    if !(max_range >= 0.0) || !(max_angle_deg >= 0.0 && max_angle_deg.is_finite()) {
+        return None;
+    }
+    let len = fwd_x.hypot(fwd_y);
+    if !len.is_finite() || len < 1e-9 {
+        return None;
+    }
+    let (fwd_x, fwd_y) = (fwd_x / len, fwd_y / len);
     let min_cos = max_angle_deg.to_radians().cos();
     let mut best: Option<(usize, f64)> = None;
     for &(id, px, py) in points {
         let (dx, dy) = (px - x, py - y);
         let d = dx.hypot(dy);
-        if !d.is_finite() || d > max_range || d < 1e-9 {
+        if !d.is_finite() || d > max_range {
             continue;
         }
-        let cos = (dx * fwd_x + dy * fwd_y) / d;
+        let cos = if d < 1e-9 { 1.0 } else { (dx * fwd_x + dy * fwd_y) / d };
         if !cos.is_finite() || cos < min_cos {
             continue;
         }
-        if best.map_or(true, |(_, bd)| d < bd) {
+        if best.is_none_or(|(_, bd)| d < bd) {
             best = Some((id, d));
         }
     }
@@ -261,30 +280,36 @@ impl PlayerTrail {
     }
 }
 
-/// Return the valid Web Mercator tile coordinate range [min, max] (inclusive) at integer zoom z.
+/// Return the valid Web Mercator tile coordinate range [min, max] (inclusive) at
+/// integer zoom `z`, clamped to the published zoom range [8, 17].
 pub fn tile_bounds(z: u32) -> (i32, i32) {
-    let shift = z.saturating_sub(BASE_ZOOM);
+    let shift = z.clamp(BASE_ZOOM, MAX_TILE_ZOOM) - BASE_ZOOM;
     let tiles_per_side = 1_i32 << shift;
     let min_x = ORIGIN_X << shift;
     (min_x, min_x + tiles_per_side - 1)
 }
 
-/// Convert local tile offset (0..2^(z-8)) to Web Mercator tile (tx, ty).
+/// Convert local tile offset (0..2^(z-8)) to Web Mercator tile (tx, ty) at
+/// integer zoom `z`, clamped to the published zoom range [8, 17].
 #[inline]
 pub fn local_to_tile(z: u32, lx: i32, ly: i32) -> (i32, i32) {
-    let shift = z.saturating_sub(BASE_ZOOM);
+    let shift = z.clamp(BASE_ZOOM, MAX_TILE_ZOOM) - BASE_ZOOM;
     ((ORIGIN_X << shift) + lx, (ORIGIN_Y << shift) + ly)
 }
 
 /// Find the closest point within `radius_px` to `(mx, my)` from `(id, sx, sy)` points.
+/// A negative or NaN radius matches nothing.
 pub fn hit_test(points: &[(usize, f64, f64)], mx: f64, my: f64, radius_px: f64) -> Option<usize> {
+    if !(radius_px >= 0.0) {
+        return None;
+    }
     let max_d2 = radius_px * radius_px;
     let mut best: Option<(usize, f64)> = None;
     for &(id, sx, sy) in points {
         let dx = sx - mx;
         let dy = sy - my;
         let d2 = dx * dx + dy * dy;
-        if d2 <= max_d2 && best.map_or(true, |(_, bd2)| d2 < bd2) {
+        if d2 <= max_d2 && best.is_none_or(|(_, bd2)| d2 < bd2) {
             best = Some((id, d2));
         }
     }

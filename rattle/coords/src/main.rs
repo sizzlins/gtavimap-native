@@ -44,5 +44,17 @@ fn main() {
     assert!(trail.record(0.9, 0.9));
     assert_eq!(trail.len(), 1);
 
+    let mut nan_cam = Camera { zoom: f64::NAN, center_u: f64::NAN, center_v: f64::NAN, rotation: 0.0 };
+    nan_cam.clamp();
+    assert_eq!(nan_cam, Camera::default());
+    assert_eq!(tile_bounds(40), tile_bounds(MAX_TILE_ZOOM));
+    assert_eq!(hit_test(&[(0, 0.0, 0.0)], 0.0, 0.0, -10.0), None);
+    assert_eq!(aimed_point(&[(0, 0.0, 0.0)], 0.0, 0.0, 0.0, 1.0, 50.0, 30.0), Some(0));
+    assert_eq!(
+        aimed_point(&[(0, 0.0, 12.0), (1, 0.0, 40.0)], 0.0, 0.0, 0.0, 5.0, 50.0, 30.0),
+        Some(0)
+    );
+    assert_eq!(format_distance(999.6), "1.0 km");
+
     println!("coords smoke: ok");
 }

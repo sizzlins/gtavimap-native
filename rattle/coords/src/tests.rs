@@ -25,6 +25,13 @@ fn tile_bounds_match_cdn_grid() {
     assert_eq!(tile_bounds(9), (254, 255));
     assert_eq!(tile_bounds(10), (508, 511));
     assert_eq!(local_to_tile(10, 2, 2), (510, 510));
+    // Zoom clamps at both ends instead of shifting past i32.
+    assert_eq!(tile_bounds(0), (127, 127));
+    assert_eq!(local_to_tile(0, 2, 2), (129, 129));
+    assert_eq!(tile_bounds(MAX_TILE_ZOOM), (65024, 65535));
+    assert_eq!(tile_bounds(33), tile_bounds(MAX_TILE_ZOOM));
+    assert_eq!(tile_bounds(40), tile_bounds(MAX_TILE_ZOOM));
+    assert_eq!(local_to_tile(40, 2, 2), local_to_tile(MAX_TILE_ZOOM, 2, 2));
 }
 
 #[test]
@@ -174,6 +181,22 @@ fn camera_clamp_bounds_and_delta_rotation_are_consistent() {
 }
 
 #[test]
+fn camera_clamp_recovers_from_nan_fields() {
+    let mut cam = Camera { zoom: f64::NAN, center_u: f64::NAN, center_v: f64::NAN, rotation: f64::NAN };
+    cam.clamp();
+    assert_eq!(cam, Camera::default());
+
+    let mut cam = Camera::default();
+    cam.zoom_at(f64::NAN, 100.0, 100.0, 800.0, 600.0);
+    assert_eq!(cam, Camera::default());
+
+    let mut cam = Camera::default();
+    cam.pan_by_pixels(f64::NAN, f64::NAN);
+    assert_eq!(cam, Camera::default());
+    assert!(format!("{:?}", Camera::default()).contains("Camera"));
+}
+
+#[test]
 fn heading_rotation_handles_cardinals_diagonals_and_nonfinite_inputs() {
     assert_eq!(heading_rotation(0.0, 1.0), 0.0);
     assert!((heading_rotation(1.0, 0.0) + std::f64::consts::FRAC_PI_2).abs() < 1e-12);
@@ -211,7 +234,8 @@ fn pans_and_zooms_clamp_to_camera_bounds_and_preserve_rotation() {
 fn distance_format_boundaries_and_uv_game_roundtrip() {
     assert_eq!(format_distance(0.0), "0 m");
     assert_eq!(format_distance(999.4), "999 m");
-    assert_eq!(format_distance(999.6), "1000 m");
+    assert_eq!(format_distance(999.5), "1.0 km");
+    assert_eq!(format_distance(999.6), "1.0 km");
     assert_eq!(format_distance(1000.0), "1.0 km");
     assert_eq!(format_distance(1500.0), "1.5 km");
     for &(u, v) in &[(0.0, 0.0), (0.25, 0.75), (1.0, 1.0), (0.999, 0.001)] {
@@ -235,6 +259,9 @@ fn nearest_and_hit_test_ties_and_radius_boundaries() {
     // Zero radius still accepts an exact hit, but not a 1 px miss.
     assert_eq!(hit_test(&[(1, 0.0, 0.0)], 0.0, 0.0, 0.0), Some(1));
     assert_eq!(hit_test(&[(1, 1.0, 0.0)], 0.0, 0.0, 0.0), None);
+    // Negative and NaN radii match nothing.
+    assert_eq!(hit_test(&[(1, 0.0, 0.0)], 0.0, 0.0, -10.0), None);
+    assert_eq!(hit_test(&[(1, 0.0, 0.0)], 0.0, 0.0, f64::NAN), None);
 }
 
 #[test]
@@ -256,10 +283,18 @@ fn aimed_point_enforces_range_angle_nearest_and_edge_cases() {
         ),
         Some(1)
     );
-    // Points at the player's own position, beyond range, or with non-finite forward are skipped.
-    assert_eq!(aimed_point(&[(0, 0.0, 0.0)], 0.0, 0.0, 0.0, 1.0, 50.0, 30.0), None);
+    // A point on the player is inside the cone; beyond range or non-finite forward is skipped.
+    assert_eq!(aimed_point(&[(0, 0.0, 0.0)], 0.0, 0.0, 0.0, 1.0, 50.0, 30.0), Some(0));
     assert_eq!(aimed_point(&[(0, 0.0, 100.0)], 0.0, 0.0, 0.0, 1.0, 50.0, 30.0), None);
     assert_eq!(aimed_point(&[(0, 0.0, 10.0)], 0.0, 0.0, f64::NAN, 1.0, 50.0, 30.0), None);
+    // Non-unit forward vectors are normalized; zero vectors and negative limits match nothing.
+    assert_eq!(
+        aimed_point(&[(0, 0.0, 40.0), (1, 0.0, 12.0)], 0.0, 0.0, 0.0, 5.0, 50.0, 30.0),
+        Some(1)
+    );
+    assert_eq!(aimed_point(&[(0, 0.0, 10.0)], 0.0, 0.0, 0.0, 0.0, 50.0, 30.0), None);
+    assert_eq!(aimed_point(&[(0, 0.0, 10.0)], 0.0, 0.0, 0.0, 1.0, -1.0, 30.0), None);
+    assert_eq!(aimed_point(&[(0, 0.0, 10.0)], 0.0, 0.0, 0.0, 1.0, 50.0, -1.0), None);
 }
 
 #[test]
