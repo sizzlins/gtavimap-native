@@ -33,7 +33,7 @@ Differences from `src/coords.rs`:
   - `bootstrap.sh` ran stages 0–5 and ended with `Stages 4 and 5 are equal. The compiler is build/rattle, and no theorem covers it.`
   - `bazel build --output_groups=code //library/{core,os,access,heap,global,alloc,std}` succeeded (30 actions, ~43 s).
   - The bootstrapped `build/rattle build --unproved ... coords_smoke=.../rattle/coords/src/main.rs,core,std` printed `note: this build checks no proof, so no theorem covers it` and `coords smoke: ok`.
-- **Upstream fix merged:** compiler `3e1c7a69` could not self-build as checked out: `fb69a1bd` rejects a repeated `#[inline]`, but `compiler/types/src/well_formed/view.rt` and `compiler/backend/codegen/quick/src/sweep/sets.rt` each still had one pair. [openrattleorg/rattle#220](https://github.com/openrattleorg/rattle/pull/220) deleted one attribute of each pair and was merged by `noler-projects` on 2026-12-19 21:57Z as commit `9d66dd1`. The org/repo moved from `openrattles/rattle` to `openrattleorg/rattle`; the workflow now pins `9d66dd184e27e05bb5ef50cebca9bb1f134197a1` and applies no source patch. Re-verified at that pin in quick run `50570277155` (54 s, `coords smoke: ok`).
+- **Upstream fix merged:** compiler `3e1c7a69` could not self-build as checked out: `fb69a1bd` rejects a repeated `#[inline]`, but `compiler/types/src/well_formed/view.rt` and `compiler/backend/codegen/quick/src/sweep/sets.rt` each still had one pair. [openrattleorg/rattle#220](https://github.com/openrattleorg/rattle/pull/220) deleted one attribute of each pair and was merged by `noler-projects` on 2026-12-19 21:57Z as commit `9d66dd1`. The org/repo moved from `openrattles/rattle` to `openrattleorg/rattle`; the workflow pins `9d66dd184e27e05bb5ef50cebca9bb1f134197a1` with no source patch, and the quick path passed in run `50571831911` (50 s, `coords smoke: ok`).
 - **No proofs:** the crate builds with `proved = False` / `rattle build --unproved`. This is an experiment, not a verified build; Rattle makes no guarantees for unproved builds. The port currently has no Rattle contracts.
 
 ## Limits
@@ -70,7 +70,7 @@ build/rattle build --unproved --crate-name coords_smoke --output /tmp/coords-smo
 
 For an Open Rattle-built compiler, run `./bootstrap.sh` in `rattle-open/rattle` instead of downloading the seed (current main includes the `#220` `#[inline]` fix), then the same `bazel build` and `build/rattle build` commands. A seeded bootstrap took 40m59s once on the 4-core CI runner (stages 0–5); from AnTT source it is expected to take hours. It checks the fork's self-build and is not part of the coords iteration loop.
 
-In CI, pushing to `experiment/rattle-coords` runs `rustc` tests. Dispatching **Rattle coords** runs only the seed-compiler path above against pinned `9d66dd184e27e05bb5ef50cebca9bb1f134197a1` (the `#220` merge commit) in ~54 s (run `50570277155`). The 41-minute full-bootstrap job was removed as redundant for the port.
+In CI, pushing to `experiment/rattle-coords` runs `rustc` tests (6 s). Dispatching **Rattle coords** runs only the seed-compiler path above against pinned `9d66dd184e27e05bb5ef50cebca9bb1f134197a1` (the `#220` merge commit) in about 50 s (run `50571831911`). The 41-minute full-bootstrap job was removed as redundant for the port.
 
 ## Fork notes (surveyed before choosing Open Rattle)
 
