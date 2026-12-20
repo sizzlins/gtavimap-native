@@ -13,7 +13,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
+    MODULEENTRY32W, PROCESSENTRY32W, TH32CS_SNAPMODULE, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Memory::{
     VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ,
@@ -695,7 +696,7 @@ impl LiveTracker {
         //    scan the target process's virtual memory for the mapped GTA VI 1.0.2.1 PE image.
         let (mapped_base, title_id) = if let Some(parsed) = from_log {
             (parsed.mapped_base, parsed.title_id)
-        } else if let Some(base) = find_game_base_in_memory(handle) {
+        } else if let Some(base) = find_game_base_in_memory(handle, pid) {
             (base, "7952987A".to_string())
         } else {
             unsafe { CloseHandle(handle) };
@@ -1525,7 +1526,10 @@ fn is_gta_vi_1_0_2_1_pe_header(buf: &[u8]) -> bool {
 
 /// Scan the target process's virtual memory for the mapped GTA VI 1.0.2.1 PE image.
 /// Read-only (VirtualQueryEx + ReadProcessMemory) and independent of launcher log files.
-fn find_game_base_in_memory(handle: HANDLE) -> Option<usize> {
+/// The image can be mapped more than once (VODKA also keeps a second, idle view of it whose
+/// player pointer stays null), so every match is collected and the loader's copy wins.
+fn find_game_base_in_memory(handle: HANDLE, pid: u32) -> Option<usize> {
+    let mut found = Vec::new();
     let mut addr: usize = 0x1_0000;
     let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     let mbi_size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
@@ -1567,10 +1571,39 @@ fn find_game_base_in_memory(handle: HANDLE) -> Option<usize> {
         }
 
         if verify_game_base(handle, base) {
-            return Some(base);
+            found.push(base);
         }
     }
-    None
+    let loaded = if found.len() > 1 { loaded_module_bases(pid) } else { Vec::new() };
+    pick_game_base(&found, &loaded)
+}
+
+/// Prefer the match the Windows loader lists as a module; otherwise keep the old first-match rule
+/// (LarpCity maps the image itself, so there it is never a listed module).
+fn pick_game_base(found: &[usize], loaded: &[usize]) -> Option<usize> {
+    found.iter().copied().find(|b| loaded.contains(b)).or_else(|| found.first().copied())
+}
+
+fn loaded_module_bases(pid: u32) -> Vec<usize> {
+    let mut bases = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return bases;
+        }
+        let mut entry: MODULEENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+        if Module32FirstW(snap, &mut entry) != 0 {
+            loop {
+                bases.push(entry.modBaseAddr as usize);
+                if Module32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    bases
 }
 
 fn query_process_path(handle: HANDLE) -> Option<PathBuf> {
@@ -1711,6 +1744,15 @@ mod tests {
         assert_eq!(parse_mod_storage_value(&v).unwrap(), HashSet::from([0x0179_139D, 0x9164_BFEF]));
         let v: serde_json::Value = serde_json::from_slice(br#"{"seq":0}"#).unwrap();
         assert!(parse_mod_storage_value(&v).is_none());
+    }
+
+    #[test]
+    fn pick_game_base_prefers_loader_module_over_earlier_view() {
+        let stale = 0x1D2C_0C00_000usize;
+        let live = 0x7FFC_0072_0000usize;
+        assert_eq!(pick_game_base(&[stale, live], &[0x7FF6_0000_0000, live]), Some(live));
+        assert_eq!(pick_game_base(&[stale, live], &[]), Some(stale));
+        assert_eq!(pick_game_base(&[], &[live]), None);
     }
 
     #[test]
