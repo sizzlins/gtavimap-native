@@ -81,6 +81,24 @@
 2. Any update downloads and checks size plus SHA-256 before staging.
 3. The new exe swaps in on your next exit. Set `GTAVIMAP_NO_UPDATE=1` to opt out.
 
+## Linux (Wine)
+
+`GTAVIMap.exe` is a Windows x86-64 program, but it runs under Wine when GTA VI (VODKA or LarpCity) runs under Wine too. Start it in the **same 64-bit `WINEPREFIX`** as the runner: live tracking reads the runner's process memory, save sync reads its `data` folder, and the mod installer writes to its scripts and plugins folders. A different prefix cannot see the game.
+
+1. Install 64-bit Wine (package name varies by distro; on Debian/Ubuntu: `sudo apt install wine64`) and check `wine --version`.
+2. Start the exe with your runner's prefix:
+   ```sh
+   WINEPREFIX="$HOME/.wine" ./scripts/run-wine.sh /path/to/GTAVIMap.exe
+   ```
+   Replace `$HOME/.wine` with the prefix where VODKA or LarpCity is installed. On Steam Proton, launch `GTAVIMap.exe` inside the game's Proton prefix instead (for example with `protontricks-launch --appid <game-app-id> /path/to/GTAVIMap.exe`); in Lutris, use the runner's Wine prefix.
+3. Inside the prefix, Wine's `C:` and `D:` drives map to the prefix's drives (and `Z:` to `/`). The map checks the usual runner locations (`C:\Games\Vodka`, `D:\Games\Vodka`, `C:\Games\Larp`, `D:\Games\Larp`, `%LOCALAPPDATA%\vodka`, `%LOCALAPPDATA%\larp`). For another location, set `LARP_DIR` to the runner folder's Windows path inside the prefix, for example:
+   ```sh
+   LARP_DIR='Z:\home\me\Games\Larp' WINEPREFIX="$HOME/.wine" ./scripts/run-wine.sh /path/to/GTAVIMap.exe
+   ```
+   Launching the map while the runner is running also locates the runner from its live process.
+4. `scripts/run-wine.sh` sets `GTAVIMAP_NO_UPDATE=1` because the in-app update swap uses `powershell.exe`, which stock Wine does not have. Update by replacing the exe from a new release, or set `GTAVIMAP_NO_UPDATE=0` if your prefix provides PowerShell.
+5. The in-game `gtavimap_route.asi` and `gtavimap_sync.luau` depend on the game itself loading VISE/ASI mods under Wine or Proton; the map's one-click installer writes them to the same runner folders it detects as on Windows.
+
 ## What it tracks
 
 Pin counts below come from the 2026-12-15 Open GTA 6 Map snapshot: 64 categories and 9,299 pins. Cached datasets older than a day refresh on the next launch, and `Refresh` forces every dataset to update right away. Collectible pins snap 1-to-1 to native RPF coordinates where available.
