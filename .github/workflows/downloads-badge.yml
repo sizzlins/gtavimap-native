@@ -2,7 +2,8 @@ name: Downloads badge
 
 on:
   schedule:
-    - cron: "23 * * * *"
+    # Every 5 minutes, the shortest interval GitHub Actions allows.
+    - cron: "*/5 * * * *"
   workflow_dispatch:
 
 permissions:
