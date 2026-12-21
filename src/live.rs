@@ -9,10 +9,12 @@ use std::ptr;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+use windows_sys::core::PWSTR;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
     STILL_ACTIVE,
 };
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
@@ -26,6 +28,10 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+};
+use windows_sys::Win32::UI::Shell::{
+    SHGetKnownFolderPath, FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs,
+    FOLDERID_PublicDesktop, FOLDERID_QuickLaunch, FOLDERID_Recent,
 };
 
 /// Supported runner executables (VODKA and upstream LarpCity).
@@ -273,7 +279,9 @@ impl LiveTracker {
                     .chain(cwd)
                     .chain(default_runner_roots(local.as_deref()));
                 find_first_game_root(candidates)
-            });
+            })
+            .or_else(runner_root_from_vodka_launcher_config)
+            .or_else(|| runner_root_from_shortcuts(&shortcut_folders()));
         let (scan_tx, scan_rx) = std::sync::mpsc::channel();
         Self {
             proc_handle: None,
@@ -1062,6 +1070,311 @@ fn has_game_data(root: &Path) -> bool {
 /// First candidate folder that holds the game's `data\7952987A` save tree.
 fn find_first_game_root(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
     candidates.into_iter().find(|p| has_game_data(p))
+}
+
+fn strip_verbatim_prefix(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// Runner root for any path that points at or inside a runner folder (exe,
+/// .cmd, folder, file): the path itself when it is a folder, else its parent,
+/// then up to three ancestors; the first one holding `data\7952987A` wins.
+fn runner_root_from_path(path: &Path) -> Option<PathBuf> {
+    let mut dir = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent()?.to_path_buf()
+    };
+    for _ in 0..4 {
+        if has_game_data(&dir) {
+            return Some(strip_verbatim_prefix(&dir));
+        }
+        let parent = dir.parent()?.to_path_buf();
+        if parent == dir {
+            break;
+        }
+        dir = parent;
+    }
+    None
+}
+
+/// Non-portable VODKA keeps `launcher-config.json` in `%APPDATA%\app.skuza.vodka`
+/// (portable installs keep it beside the exe, covered by shortcut detection).
+/// Its `paths.larpExe` / `paths.dataDir` lead to the install folder.
+fn runner_root_from_vodka_launcher_config() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from)?;
+    let bytes = fs::read(appdata.join("app.skuza.vodka").join("launcher-config.json")).ok()?;
+    runner_root_from_config_json(&bytes)
+}
+
+fn runner_root_from_config_json(bytes: &[u8]) -> Option<PathBuf> {
+    let doc: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let paths = doc.get("paths")?;
+    ["larpExe", "dataDir", "cacheDir"]
+        .iter()
+        .filter_map(|key| paths.get(*key).and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())
+        .find_map(|s| runner_root_from_path(Path::new(s)))
+}
+
+/// Windows folders whose shortcuts a player is likely to use to start the
+/// runner: desktop, recent items, Start Menu programs and the pinned taskbar.
+fn shortcut_folders() -> Vec<PathBuf> {
+    fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+        unsafe {
+            let mut ptr: PWSTR = ptr::null_mut();
+            if SHGetKnownFolderPath(id, 0, ptr::null_mut(), &mut ptr) < 0 || ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < 32_768 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let path = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            CoTaskMemFree(ptr as *const core::ffi::c_void);
+            (!path.is_empty()).then(|| PathBuf::from(path))
+        }
+    }
+    let mut dirs = Vec::new();
+    for id in [
+        &FOLDERID_Desktop,
+        &FOLDERID_PublicDesktop,
+        &FOLDERID_Recent,
+        &FOLDERID_Programs,
+        &FOLDERID_CommonPrograms,
+    ] {
+        if let Some(dir) = known_folder(id) {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    if let Some(quick_launch) = known_folder(&FOLDERID_QuickLaunch) {
+        let pinned = quick_launch.join("User Pinned").join("TaskBar");
+        if pinned.is_dir() && !dirs.contains(&pinned) {
+            dirs.push(pinned);
+        }
+    }
+    dirs
+}
+
+/// Paths stored in a Windows `.lnk` (MS-SHLLINK): target, relative path,
+/// working directory and command-line arguments.
+#[derive(Debug, Default, PartialEq)]
+struct LnkInfo {
+    target: Option<String>,
+    relative: Option<String>,
+    working_dir: Option<String>,
+    arguments: Option<String>,
+}
+
+fn read_u16_le(b: &[u8], off: usize) -> Option<u16> {
+    b.get(off..off + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn read_u32_le(b: &[u8], off: usize) -> Option<u32> {
+    b.get(off..off + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn ansi_nul_string(b: &[u8]) -> Option<String> {
+    let end = b.iter().position(|&c| c == 0)?;
+    let s: String = b[..end].iter().map(|&c| c as char).collect();
+    (!s.is_empty()).then_some(s)
+}
+
+fn utf16_nul_string(b: &[u8]) -> Option<String> {
+    let mut units = Vec::new();
+    for chunk in b.chunks_exact(2) {
+        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
+}
+
+/// Pure parser for the parts of a `.lnk` we need. Malformed input returns None.
+fn parse_lnk(bytes: &[u8]) -> Option<LnkInfo> {
+    const HAS_ID_LIST: u32 = 0x01;
+    const HAS_LINK_INFO: u32 = 0x02;
+    const HAS_NAME: u32 = 0x04;
+    const HAS_RELATIVE: u32 = 0x08;
+    const HAS_WORKING_DIR: u32 = 0x10;
+    const HAS_ARGUMENTS: u32 = 0x20;
+    const IS_UNICODE: u32 = 0x80;
+    if read_u32_le(bytes, 0)? != 0x4C {
+        return None;
+    }
+    let flags = read_u32_le(bytes, 0x14)?;
+    let mut at = 0x4Cusize;
+    if flags & HAS_ID_LIST != 0 {
+        let size = read_u16_le(bytes, at)? as usize;
+        at = at.checked_add(2 + size)?;
+        if at > bytes.len() {
+            return None;
+        }
+    }
+    let mut info = LnkInfo::default();
+    if flags & HAS_LINK_INFO != 0 {
+        let li = at;
+        let li_size = read_u32_le(bytes, li)? as usize;
+        let header = read_u32_le(bytes, li + 4)? as usize;
+        let li_flags = read_u32_le(bytes, li + 8)?;
+        let end = li.checked_add(li_size)?;
+        if li_size < 0x1C || header < 0x1C || end > bytes.len() {
+            return None;
+        }
+        if li_flags & 1 != 0 {
+            let block = &bytes[li..end];
+            // Unicode LocalBasePath (header >= 0x24) is preferred when present.
+            if header >= 0x24 {
+                if let Some(off) = read_u32_le(block, 28).map(|v| v as usize) {
+                    if off > 0 && off < block.len() {
+                        info.target = utf16_nul_string(&block[off..]);
+                    }
+                }
+            }
+            if info.target.is_none() {
+                if let Some(off) = read_u32_le(block, 16).map(|v| v as usize) {
+                    if off > 0 && off < block.len() {
+                        info.target = ansi_nul_string(&block[off..]);
+                    }
+                }
+            }
+        }
+        at = end;
+    }
+    let unicode = flags & IS_UNICODE != 0;
+    for (present, slot) in [
+        (flags & HAS_NAME != 0, 0u8),
+        (flags & HAS_RELATIVE != 0, 1),
+        (flags & HAS_WORKING_DIR != 0, 2),
+        (flags & HAS_ARGUMENTS != 0, 3),
+    ] {
+        if !present {
+            continue;
+        }
+        let count = read_u16_le(bytes, at)? as usize;
+        at += 2;
+        let byte_len = if unicode { count.checked_mul(2)? } else { count };
+        let raw = bytes.get(at..at + byte_len)?;
+        at += byte_len;
+        let text = if unicode {
+            let units: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            raw.iter().map(|&c| c as char).collect()
+        };
+        match slot {
+            1 => info.relative = (!text.is_empty()).then_some(text),
+            2 => info.working_dir = (!text.is_empty()).then_some(text),
+            3 => info.arguments = (!text.is_empty()).then_some(text),
+            _ => {}
+        }
+    }
+    Some(info)
+}
+
+fn split_cmd_tokens(args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in args.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Runner root reached from a shortcut's target, relative path, working
+/// folder or arguments (in that order). The shortcut name is never used, so
+/// renamed shortcuts still count.
+fn runner_root_from_shortcut_file(lnk: &Path) -> Option<PathBuf> {
+    let bytes = fs::read(lnk).ok()?;
+    let info = parse_lnk(&bytes)?;
+    let base = lnk.parent()?;
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(t) = info.target.as_deref() {
+        candidates.push(PathBuf::from(t));
+    }
+    if let Some(w) = info.working_dir.as_deref() {
+        candidates.push(PathBuf::from(w));
+    }
+    if let Some(r) = info.relative.as_deref() {
+        let joined = base.join(r);
+        candidates.push(fs::canonicalize(&joined).unwrap_or(joined));
+    }
+    if let Some(args) = info.arguments.as_deref() {
+        for tok in split_cmd_tokens(args) {
+            let p = PathBuf::from(&tok);
+            let resolved = if p.is_absolute() { p } else { base.join(p) };
+            if resolved.exists() {
+                candidates.push(resolved);
+            }
+        }
+    }
+    candidates.iter().find_map(|p| runner_root_from_path(p))
+}
+
+/// Walk shortcut folders (bounded depth and file count) and return the first
+/// shortcut that leads to a runner root.
+fn runner_root_from_shortcuts(dirs: &[PathBuf]) -> Option<PathBuf> {
+    fn walk(dir: &Path, depth: u32, budget: &mut usize, out: &mut Option<PathBuf>) {
+        if out.is_some() || depth > 3 || *budget == 0 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else { return; };
+        for entry in entries.flatten() {
+            if out.is_some() || *budget == 0 {
+                return;
+            }
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else { continue; };
+            if ft.is_dir() {
+                walk(&path, depth + 1, budget, out);
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+            {
+                *budget -= 1;
+                if let Some(root) = runner_root_from_shortcut_file(&path) {
+                    *out = Some(root);
+                }
+            }
+        }
+    }
+    let mut budget = 2000usize;
+    let mut found = None;
+    for dir in dirs {
+        walk(dir, 0, &mut budget, &mut found);
+        if found.is_some() {
+            break;
+        }
+    }
+    found
 }
 
 /// Find the runner process, open it, and resolve the game image base. Runs on a
@@ -2184,6 +2497,121 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         // A stale/bad remembered folder does not override auto-detection.
         let t3 = LiveTracker::with_config(None, Some(bad));
         assert_ne!(t3.runner_root(), Some(base.join("NotARunner").as_path()));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Minimal MS-SHLLINK builder: header + LinkInfo (Unicode LocalBasePath)
+    /// + one Unicode WorkingDir string.
+    fn make_lnk(target: &str, working_dir: &str) -> Vec<u8> {
+        let mut b = vec![0u8; 0x4C];
+        b[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        let flags: u32 = 0x02 | 0x10 | 0x80; // HasLinkInfo | HasWorkingDir | IsUnicode
+        b[0x14..0x18].copy_from_slice(&flags.to_le_bytes());
+        let mut li = vec![0u8; 0x24];
+        let vol_off = 0x24usize;
+        let vol = vec![0u8; 0x14];
+        let mut unicode = Vec::new();
+        for u in target.encode_utf16() {
+            unicode.extend_from_slice(&u.to_le_bytes());
+        }
+        unicode.extend_from_slice(&0u16.to_le_bytes());
+        let unicode_off = vol_off + vol.len();
+        let ansi_off = unicode_off + unicode.len();
+        let ansi = b"x\0".to_vec(); // ANSI fallback must not win over Unicode
+        let li_size = ansi_off + ansi.len();
+        li[0..4].copy_from_slice(&(li_size as u32).to_le_bytes());
+        li[4..8].copy_from_slice(&0x24u32.to_le_bytes());
+        li[8..12].copy_from_slice(&1u32.to_le_bytes()); // VolumeIDAndLocalBasePath
+        li[12..16].copy_from_slice(&(vol_off as u32).to_le_bytes());
+        li[16..20].copy_from_slice(&(ansi_off as u32).to_le_bytes());
+        li[28..32].copy_from_slice(&(unicode_off as u32).to_le_bytes());
+        let mut link_info = li;
+        link_info.extend_from_slice(&vol);
+        link_info.extend_from_slice(&unicode);
+        link_info.extend_from_slice(&ansi);
+        b.extend_from_slice(&link_info);
+        let wd: Vec<u16> = working_dir.encode_utf16().collect();
+        b.extend_from_slice(&(wd.len() as u16).to_le_bytes());
+        for u in wd {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn lnk_parser_reads_unicode_target_and_working_dir() {
+        let lnk = make_lnk(r"D:\Some Folder\Vodka\Play VODKA.cmd", r"D:\Some Folder\Vodka");
+        let info = parse_lnk(&lnk).expect("valid synthetic shortcut");
+        assert_eq!(info.target.as_deref(), Some(r"D:\Some Folder\Vodka\Play VODKA.cmd"));
+        assert_eq!(info.working_dir.as_deref(), Some(r"D:\Some Folder\Vodka"));
+        assert!(info.relative.is_none() && info.arguments.is_none());
+        assert!(parse_lnk(b"not a shortcut").is_none());
+        assert!(parse_lnk(&[0x4C, 0, 0, 0]).is_none());
+        assert!(parse_lnk(&[]).is_none());
+        assert_eq!(
+            split_cmd_tokens(r#"/c "D:\My Games\Larp\series-s.cmd" --fast"#),
+            vec![r"/c".to_string(), r"D:\My Games\Larp\series-s.cmd".to_string(), "--fast".to_string()]
+        );
+    }
+
+    #[test]
+    fn custom_runner_roots_found_from_paths_and_vodka_config() {
+        let base = std::env::temp_dir().join(format!("gtavimap_cfg_roots_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let runner = base.join("Portable").join("VODKA");
+        fs::create_dir_all(runner.join("data").join("7952987A")).unwrap();
+        fs::create_dir_all(runner.join("bin")).unwrap();
+        let exe = runner.join("bin").join("larp.exe");
+        fs::write(&exe, b"x").unwrap();
+        assert_eq!(runner_root_from_path(&exe), Some(runner.clone()));
+        assert_eq!(runner_root_from_path(&runner.join("data")), Some(runner.clone()));
+        assert_eq!(runner_root_from_path(&runner), Some(runner.clone()));
+        assert_eq!(runner_root_from_path(&base.join("missing").join("x.exe")), None);
+        let cfg = serde_json::json!({
+            "paths": { "larpExe": exe, "dataDir": runner.join("data") }
+        });
+        assert_eq!(runner_root_from_config_json(cfg.to_string().as_bytes()), Some(runner.clone()));
+        // dataDir alone (data folder somewhere under a parent) also resolves.
+        let cfg_data_only = serde_json::json!({ "paths": { "dataDir": runner.join("data") } });
+        assert_eq!(runner_root_from_config_json(cfg_data_only.to_string().as_bytes()), Some(runner.clone()));
+        assert_eq!(runner_root_from_config_json(b"{}"), None);
+        assert_eq!(runner_root_from_config_json(b"not json"), None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shortcut_scan_finds_custom_runner_whatever_the_folder_or_shortcut_name() {
+        let base = std::env::temp_dir().join(format!("gtavimap_lnk_scan_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let runner = base.join("RandomFolder").join("Whatever");
+        fs::create_dir_all(runner.join("data").join("7952987A")).unwrap();
+        let script = runner.join("start.cmd");
+        fs::write(&script, b"@echo off").unwrap();
+        let desktop = base.join("Desktop");
+        fs::create_dir_all(&desktop).unwrap();
+        fs::write(
+            desktop.join("My Game.lnk"),
+            make_lnk(script.to_str().unwrap(), runner.to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(runner_root_from_shortcuts(&[desktop]), Some(runner.clone()));
+
+        // The working folder alone is enough (target gone), e.g. a moved exe.
+        let desktop2 = base.join("Desktop2");
+        fs::create_dir_all(&desktop2).unwrap();
+        fs::write(desktop2.join("x.lnk"), make_lnk(r"Z:\nowhere\gone.exe", runner.to_str().unwrap())).unwrap();
+        assert_eq!(runner_root_from_shortcuts(&[desktop2]), Some(runner.clone()));
+
+        // Unrelated shortcuts do not match.
+        let other = base.join("Other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("other.lnk"), make_lnk(r"C:\Windows\notepad.exe", r"C:\Windows")).unwrap();
+        assert_eq!(runner_root_from_shortcuts(&[other]), None);
+        // Garbage .lnk files are skipped without panicking.
+        let junk = base.join("Junk");
+        fs::create_dir_all(&junk).unwrap();
+        fs::write(junk.join("broken.lnk"), b"\x4c\x00\x00\x00junkjunk").unwrap();
+        assert_eq!(runner_root_from_shortcuts(&[junk]), None);
         let _ = fs::remove_dir_all(&base);
     }
 
