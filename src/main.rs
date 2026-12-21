@@ -17,7 +17,7 @@ use coords::{
 use data::{
     is_permanent_category, load_map_data, migrate_enabled_categories, next_default_preset_name,
     parked_enabled_categories, upsert_category_preset, CategoryPreset, CustomPin, LoadQa, MapData,
-    UserProgress, MAX_CUSTOM_PINS,
+    UserProgress, CACHE_TTL, MAX_CUSTOM_PINS,
 };
 use http::HttpClient;
 use live::{ram_category_matches, LivePlayer, LiveTracker, LiveWishlistCar};
@@ -793,6 +793,9 @@ struct AppState {
     /// that follows it re-fetches its cached datasets too.
     data_force_refresh: bool,
     data_load_in_flight: bool,
+    /// When the last data load finished (ok or failed). Used to re-run the
+    /// non-forced load once the cache TTL expires while the app stays open.
+    data_loaded_at: Option<Instant>,
     loading_msg: String,
 
     exe_dir: PathBuf,
@@ -1985,10 +1988,23 @@ impl AppState {
         });
     }
 
+    /// True once the 24 h cache window has rolled over while the app stays
+    /// open. The reload is non-forced (fresh files are reused, stale ones are
+    /// re-fetched) and waits while a load is running or the map is being dragged.
+    fn auto_refresh_due(&self, now: Instant) -> bool {
+        let Some(loaded) = self.data_loaded_at else {
+            return false;
+        };
+        !self.data_load_in_flight
+            && !self.dragging
+            && now.saturating_duration_since(loaded) >= CACHE_TTL
+    }
+
     fn apply_loaded_data(&mut self) {
         let taken = self.pending_data.lock().unwrap().take();
         let Some(res) = taken else { return };
         self.data_load_in_flight = false;
+        self.data_loaded_at = Some(Instant::now());
         match res {
             Ok(map_data) => {
                 let total_markers = map_data.markers.len();
@@ -5020,6 +5036,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 state.sync_live_collectibles();
                 state.maybe_start_save_sync();
+                if state.auto_refresh_due(Instant::now()) {
+                    state.start_data_load(false);
+                }
                 if let Some((pu, pv)) = state.live.player.as_ref().map(|p| (p.u, p.v)) {
                     if state.trail.record(pu, pv) {
                         dirty = true;
@@ -5738,6 +5757,7 @@ fn main() {
         pending_data: Arc::new(Mutex::new(None)),
         data_force_refresh: false,
         data_load_in_flight: false,
+        data_loaded_at: None,
         loading_msg: load_warning
             .clone()
             .unwrap_or_else(|| "Starting...".into()),
@@ -6519,6 +6539,7 @@ mod state_tests {
             pending_data: Arc::new(Mutex::new(None)),
             data_force_refresh: false,
             data_load_in_flight: false,
+            data_loaded_at: None,
             loading_msg: String::new(),
             exe_dir: dir.clone(),
             progress_path: dir.join("progress.json"),
@@ -8200,6 +8221,32 @@ mod state_tests {
         assert_eq!(st.loading_msg, "Data load failed: network offline");
         assert!(st.pending_data.lock().unwrap().is_none());
         assert!(st.data.markers.is_empty());
+        assert!(st.data_loaded_at.is_some(), "completed load records its time");
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn auto_refresh_due_fires_after_cache_ttl_and_waits_for_idle() {
+        let mut st = test_state("auto_refresh");
+        let now = Instant::now();
+        assert!(!st.auto_refresh_due(now), "no completed load yet");
+        st.data_loaded_at = Some(now);
+        assert!(!st.auto_refresh_due(now + CACHE_TTL - Duration::from_secs(1)));
+        let due = now + CACHE_TTL + Duration::from_secs(1);
+        assert!(st.auto_refresh_due(due));
+        st.data_load_in_flight = true;
+        assert!(!st.auto_refresh_due(due), "in-flight load blocks another");
+        st.data_load_in_flight = false;
+        st.dragging = true;
+        assert!(!st.auto_refresh_due(due), "map drag defers the reload");
+        st.dragging = false;
+        // A completed load (even a failed one) restarts the 24 h window.
+        *st.pending_data.lock().unwrap() = Some(Err("offline".into()));
+        st.apply_loaded_data();
+        let loaded = st.data_loaded_at.expect("load time recorded");
+        assert!(!st.auto_refresh_due(loaded + CACHE_TTL - Duration::from_secs(1)));
+        assert!(st.auto_refresh_due(loaded + CACHE_TTL));
         st.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&st.exe_dir);
     }
