@@ -83,21 +83,29 @@
 
 ## Linux (Wine)
 
-`GTAVIMap.exe` is a Windows x86-64 program, but it runs under Wine when GTA VI (VODKA or LarpCity) runs under Wine too. Start it in the **same 64-bit `WINEPREFIX`** as the runner: live tracking reads the runner's process memory, save sync reads its `data` folder, and the mod installer writes to its scripts and plugins folders. A different prefix cannot see the game.
+Start `GTAVIMap.exe` in the **same 64-bit `WINEPREFIX`** as VODKA or LarpCity. Live tracking reads the runner's process memory, save sync reads its `data` folder, and the mod installer writes to its `scripts` and `plugins` folders. A different prefix can't see the game.
 
-1. Install 64-bit Wine (package name varies by distro; on Debian/Ubuntu: `sudo apt install wine64`) and check `wine --version`.
-2. Start the exe with your runner's prefix:
+Setup takes about 2 minutes once Wine is installed.
+
+1. Install 64-bit Wine (package name varies by distro; Debian/Ubuntu: `sudo apt install wine64`) and check it:
+   ```sh
+   wine --version
+   ```
+2. Start GTAVIMap with your runner's prefix:
    ```sh
    WINEPREFIX="$HOME/.wine" ./scripts/run-wine.sh /path/to/GTAVIMap.exe
    ```
-   Replace `$HOME/.wine` with the prefix where VODKA or LarpCity is installed. On Steam Proton, launch `GTAVIMap.exe` inside the game's Proton prefix instead (for example with `protontricks-launch --appid <game-app-id> /path/to/GTAVIMap.exe`); in Lutris, use the runner's Wine prefix.
-3. Inside the prefix, Wine's `C:` and `D:` drives map to the prefix's drives (and `Z:` to `/`). The map checks the usual runner locations (`C:\Games\Vodka`, `D:\Games\Vodka`, `C:\Games\Larp`, `D:\Games\Larp`, `%LOCALAPPDATA%\vodka`, `%LOCALAPPDATA%\larp`). For another location, set `LARP_DIR` to the runner folder's Windows path inside the prefix, for example:
+   Replace `$HOME/.wine` with the prefix containing VODKA or LarpCity.
+   - **Steam Proton:** run it inside the game's Proton prefix, for example `protontricks-launch --appid <game-app-id> /path/to/GTAVIMap.exe`.
+   - **Lutris:** use the runner's Wine prefix.
+3. For a runner in another folder, set `LARP_DIR` to its Windows path inside the prefix:
    ```sh
    LARP_DIR='Z:\home\me\Games\Larp' WINEPREFIX="$HOME/.wine" ./scripts/run-wine.sh /path/to/GTAVIMap.exe
    ```
-   Launching the map while the runner is running also locates the runner from its live process.
-4. `scripts/run-wine.sh` sets `GTAVIMAP_NO_UPDATE=1` because the in-app update swap uses `powershell.exe`, which stock Wine does not have. Update by replacing the exe from a new release, or set `GTAVIMAP_NO_UPDATE=0` if your prefix provides PowerShell.
-5. The in-game `gtavimap_route.asi` and `gtavimap_sync.luau` depend on the game itself loading VISE/ASI mods under Wine or Proton; the map's one-click installer writes them to the same runner folders it detects as on Windows.
+   Wine's `C:` and `D:` map to the prefix's drives, and `Z:` maps to `/`. GTAVIMap checks `C:\Games\Vodka`, `D:\Games\Vodka`, `C:\Games\Larp`, `D:\Games\Larp`, `%LOCALAPPDATA%\vodka`, and `%LOCALAPPDATA%\larp`. If the runner is already running, GTAVIMap also finds it from the live process.
+4. Update GTAVIMap by replacing `GTAVIMap.exe` with the new release. `scripts/run-wine.sh` sets `GTAVIMAP_NO_UPDATE=1` because the in-app update needs `powershell.exe`, which stock Wine doesn't have. If your prefix provides PowerShell, set `GTAVIMAP_NO_UPDATE=0`.
+
+The in-game `gtavimap_route.asi` and `gtavimap_sync.luau` need the game to load VISE/ASI mods under Wine or Proton. The map's one-click installer writes them to the same runner folders it detects on Windows.
 
 ## What it tracks
 
