@@ -799,6 +799,9 @@ struct AppState {
     progress_path: PathBuf,
     /// Optional custom runner .exe name from progress.json (None = vodka.exe / larp.exe).
     watch_exe: Option<String>,
+    /// Runner root remembered in progress.json; filled in automatically when a
+    /// custom install is discovered, so offline launches find its saves/scripts.
+    runner_dir: Option<String>,
     collected: HashSet<String>,
     save_synced: HashSet<String>,
     enabled_cats: HashSet<String>,
@@ -1448,6 +1451,22 @@ impl AppState {
         self.invalidate();
     }
 
+    /// Persist the runner root the live tracker resolved (for example from a
+    /// running game installed in a custom folder) into `progress.json`, so the
+    /// next offline launch finds that folder's saves and scripts. Returns true
+    /// when it changed.
+    fn adopt_live_runner_root(&mut self) -> bool {
+        let Some(root) = self.live.runner_root().map(|p| p.to_string_lossy().into_owned()) else {
+            return false;
+        };
+        if self.runner_dir.as_deref() == Some(root.as_str()) {
+            return false;
+        }
+        self.runner_dir = Some(root);
+        self.save_progress();
+        true
+    }
+
     fn save_progress(&mut self) {
         if self.save_blocked {
             return;
@@ -1490,6 +1509,7 @@ impl AppState {
             wishlist_over_game: self.wishlist_over_game,
             wishlist_snooze_seq: self.wishlist_snooze_seq,
             watch_exe: self.watch_exe.clone(),
+            runner_dir: self.runner_dir.clone(),
             skipped_update: self.skipped_update.clone(),
         };
         if let Err(e) = p.save(&self.progress_path) {
@@ -4974,6 +4994,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_TIMER => {
             if wparam == IDT_LIVE_POLL {
                 let mut dirty = state.live.poll();
+                state.adopt_live_runner_root();
                 if state.live.game_running && !state.was_game_running {
                     state.was_game_running = true;
                     state.refresh_install_prompt();
@@ -5696,6 +5717,7 @@ fn main() {
     unsafe { GetClientRect(hwnd, &mut rc) };
     let update_slot = Arc::new(Mutex::new(None::<String>));
     let startup_skipped_update = progress.skipped_update.clone();
+    let startup_runner_dir = progress.runner_dir.clone();
 
     let mut state = Box::new(AppState {
         hwnd,
@@ -5722,6 +5744,7 @@ fn main() {
         exe_dir,
         progress_path,
         watch_exe: progress.watch_exe.clone(),
+        runner_dir: progress.runner_dir,
         collected: progress.collected,
         save_synced: progress.save_synced,
         enabled_cats_unset: progress.enabled_categories.is_none(),
@@ -5755,7 +5778,10 @@ fn main() {
         hovered_stack: 0,
         selected_marker: None,
         hovered_row: None,
-        live: LiveTracker::with_watch_exe(progress.watch_exe.clone()),
+        live: LiveTracker::with_config(
+            progress.watch_exe.clone(),
+            startup_runner_dir.map(PathBuf::from),
+        ),
         follow_player: false,
         auto_followed_session: false,
         show_follow_tip: false,
@@ -6497,6 +6523,7 @@ mod state_tests {
             exe_dir: dir.clone(),
             progress_path: dir.join("progress.json"),
             watch_exe: None,
+            runner_dir: None,
             collected: HashSet::new(),
             save_synced: HashSet::new(),
             enabled_cats: HashSet::new(),
@@ -8341,6 +8368,24 @@ mod state_tests {
         st.apply_bulk_category_action(BTN_ALL);
         assert!(st.parked_cats.is_empty());
 
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn live_runner_root_from_custom_folder_is_persisted_to_progress() {
+        let mut st = test_state("runner_root");
+        let root = st.exe_dir.join("CustomVodka");
+        std::fs::create_dir_all(root.join("data").join("7952987A")).unwrap();
+        st.live.set_runner_root(Some(root.clone()));
+        assert!(st.adopt_live_runner_root());
+        assert_eq!(st.runner_dir.as_deref(), Some(root.to_string_lossy().as_ref()));
+        let (prog, _) = UserProgress::load(&st.progress_path);
+        assert_eq!(prog.runner_dir.as_deref(), st.runner_dir.as_deref());
+        assert!(!st.adopt_live_runner_root(), "unchanged root does not rewrite progress");
+        // An invalid folder is ignored and leaves the remembered root alone.
+        st.live.set_runner_root(Some(st.exe_dir.join("missing")));
+        assert_eq!(st.live.runner_root().map(|p| p.to_path_buf()), Some(root));
         st.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&st.exe_dir);
     }

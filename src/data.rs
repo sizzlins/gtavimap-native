@@ -279,6 +279,11 @@ pub struct UserProgress {
     /// Optional exact runner process name to watch (e.g. "mygame.exe") for GTA VI forks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_exe: Option<String>,
+    /// Runner root folder (the folder holding `data\7952987A`) when it is not
+    /// one of the default locations. Auto-filled once the map attaches to a
+    /// running game; can also be set by hand for offline save sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_dir: Option<String>,
     /// Update tag the user clicked Skip on; the updater stays quiet until a newer tag appears.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_update: Option<String>,
@@ -368,6 +373,7 @@ impl Default for UserProgress {
             wishlist_over_game: false,
             wishlist_snooze_seq: 0,
             watch_exe: None,
+            runner_dir: None,
             skipped_update: None,
         }
     }
@@ -2604,10 +2610,12 @@ mod tests {
         assert!(!d.wishlist_over_game);
         assert_eq!(d.wishlist_snooze_seq, 0);
         assert!(d.watch_exe.is_none());
+        assert!(d.runner_dir.is_none());
         assert!(d.skipped_update.is_none());
         let default_json = serde_json::to_string(&d).unwrap();
         assert!(!default_json.contains("hide_star"));
         assert!(!default_json.contains("watch_exe"));
+        assert!(!default_json.contains("runner_dir"));
         assert!(!default_json.contains("skipped_update"));
         assert!(!default_json.contains("wishlist_over_game"));
         assert_eq!(wishlist_model_for_hash(0xe2db_600c_92ac_9f01), Some("zorrusso"));
@@ -2642,6 +2650,7 @@ mod tests {
         p.wishlist_over_game = true;
         p.wishlist_snooze_seq = 7;
         p.watch_exe = Some("custom-runner.exe".into());
+        p.runner_dir = Some(r"D:\MyGames\Vodka".into());
         p.skipped_update = Some("0.6.13".into());
         p.category_presets = vec![CategoryPreset {
             name: "Night".into(),
@@ -2661,6 +2670,7 @@ mod tests {
         assert!(q.categories_migrated);
         assert!(q.wishlist_radar_prompted && q.wishlist_radar_enabled);
         assert_eq!(q.skipped_update.as_deref(), Some("0.6.13"));
+        assert_eq!(q.runner_dir.as_deref(), Some(r"D:\MyGames\Vodka"));
         assert_eq!((q.wishlist_win_x, q.wishlist_win_y), (Some(-12), Some(34)));
         assert!(q.wishlist_over_game);
         assert_eq!(q.wishlist_snooze_seq, 7);

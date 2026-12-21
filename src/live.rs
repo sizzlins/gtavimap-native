@@ -229,15 +229,33 @@ impl Drop for LiveTracker {
 }
 
 impl LiveTracker {
-    pub fn with_watch_exe(watch_exe: Option<String>) -> Self {
+    /// Build a tracker with an optional custom process name and a remembered
+    /// (or hand-set) runner root, used before auto-detection.
+    pub fn with_config(watch_exe: Option<String>, runner_dir: Option<PathBuf>) -> Self {
         let mut tracker = Self::new();
         tracker.set_watch_exe(watch_exe);
+        tracker.set_runner_root(runner_dir);
         tracker
     }
 
     /// Override the runner process name to watch (None keeps vodka.exe / larp.exe).
     pub fn set_watch_exe(&mut self, watch_exe: Option<String>) {
         self.watch_exe = normalize_watch_exe(watch_exe.as_deref());
+    }
+
+    /// Override the runner root (folder holding `data\7952987A`). Ignored when
+    /// the folder does not contain the game's data tree, so a wrong or stale
+    /// `runner_dir` falls back to auto-detection.
+    pub fn set_runner_root(&mut self, root: Option<PathBuf>) {
+        if let Some(root) = root.filter(|p| has_game_data(p)) {
+            self.larp_root = Some(root);
+        }
+    }
+
+    /// Runner root currently known (remembered, resolved from the running game,
+    /// or auto-detected). The UI persists it so custom folders work offline.
+    pub fn runner_root(&self) -> Option<&Path> {
+        self.larp_root.as_deref()
     }
 
     pub fn new() -> Self {
@@ -2142,8 +2160,31 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert_eq!(matched_process_exe("vodka.exe", Some("MyGame.exe")), None);
         assert_eq!(matched_process_exe("vodka.exe", None).unwrap().0, 0);
         assert_eq!(matched_process_exe("larp.exe", None).unwrap().0, 1);
-        let tracker = LiveTracker::with_watch_exe(Some("MyGame".into()));
+        let tracker = LiveTracker::with_config(Some("MyGame".into()), None);
         assert_eq!(tracker.watch_exe.as_deref(), Some("MyGame.exe"));
+    }
+
+    #[test]
+    fn runner_root_override_accepts_only_folders_with_game_data() {
+        let base = std::env::temp_dir().join(format!("gtavimap_runner_root_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let good = base.join("CustomVodka");
+        let bad = base.join("NotARunner");
+        fs::create_dir_all(good.join("data").join("7952987A")).unwrap();
+        fs::create_dir_all(&bad).unwrap();
+        let mut t = LiveTracker::new();
+        t.larp_root = None;
+        t.set_runner_root(Some(bad.clone()));
+        assert!(t.runner_root().is_none(), "a folder without data\\7952987A is ignored");
+        t.set_runner_root(Some(good.clone()));
+        assert_eq!(t.runner_root(), Some(good.as_path()));
+        let t2 = LiveTracker::with_config(Some("fork.exe".into()), Some(good.clone()));
+        assert_eq!(t2.runner_root(), Some(good.as_path()));
+        assert_eq!(t2.watch_exe.as_deref(), Some("fork.exe"));
+        // A stale/bad remembered folder does not override auto-detection.
+        let t3 = LiveTracker::with_config(None, Some(bad));
+        assert_ne!(t3.runner_root(), Some(base.join("NotARunner").as_path()));
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
