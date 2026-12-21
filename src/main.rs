@@ -171,6 +171,16 @@ fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
         .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
 }
 
+fn tooltip_screenshot_note(has_image: bool, has_path: bool, failed: bool) -> &'static str {
+    if has_image {
+        ""
+    } else if has_path && !failed {
+        "Loading screenshot..."
+    } else {
+        "No image"
+    }
+}
+
 #[derive(Clone, Copy)]
 struct BtnRect {
     id: u32,
@@ -3569,14 +3579,13 @@ impl AppState {
         } else {
             None
         };
-        let shot_loading = !m.screenshot.is_empty()
-            && shot_img.is_none()
-            && !self.screenshots.is_failed(&m.screenshot);
+        let shot_failed = !m.screenshot.is_empty() && self.screenshots.is_failed(&m.screenshot);
+        let shot_note = tooltip_screenshot_note(shot_img.is_some(), !m.screenshot.is_empty(), shot_failed);
         let shot_h = if let Some(ref img) = shot_img {
             ((inner_w as f64) * (img.height as f64 / img.width.max(1) as f64))
                 .round()
                 .clamp(80.0, 196.0) as i32
-        } else if shot_loading {
+        } else if !shot_note.is_empty() {
             self.scaled(18)
         } else {
             0
@@ -3710,9 +3719,9 @@ impl AppState {
             SetStretchBltMode(hdc, prev_mode);
             frame_rect_rgb(hdc, tx + pad, y, tx + pad + inner_w, y + shot_h, COL_BORDER);
             y += shot_h + 6;
-        } else if shot_loading {
+        } else if !shot_note.is_empty() {
             SetTextColor(hdc, rgb_to_colorref(COL_MUTED));
-            draw_text_line(hdc, "Loading screenshot...", tx + pad, y, tx + card_w - pad, y + self.scaled(18), DT_LEFT);
+            draw_text_line(hdc, shot_note, tx + pad, y, tx + card_w - pad, y + self.scaled(18), DT_LEFT);
             y += self.scaled(18) + 6;
         }
 
@@ -8179,5 +8188,14 @@ mod state_tests {
         assert!(p.wishlist_over_game);
         st.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn tooltip_screenshot_note_labels_missing_loading_and_failed_images() {
+        assert_eq!(tooltip_screenshot_note(true, true, false), "");
+        assert_eq!(tooltip_screenshot_note(false, true, false), "Loading screenshot...");
+        assert_eq!(tooltip_screenshot_note(false, false, false), "No image");
+        assert_eq!(tooltip_screenshot_note(false, true, true), "No image");
+        assert_eq!(tooltip_screenshot_note(false, false, true), "No image");
     }
 }
