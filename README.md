@@ -2,7 +2,7 @@
 
 <h1 align="center">GTAVIMap Native</h1>
 
-<p align="center">Native Windows companion map for GTA VI on LarpCity and VODKA. One 2.2 MB Rust <code>.exe</code> rendered on the CPU: 0 MB GPU VRAM, about 21 to 35 MB RAM, safe to <code>Alt+Tab</code> on 8 GB GPUs.</p>
+<p align="center">Native Windows companion map for GTA VI on LarpCity and VODKA. One 2.3 MB Rust <code>.exe</code> rendered on the CPU: 0 MB GPU VRAM, about 17 to 30 MB RAM, and about 1% of one CPU core idle. Safe to <code>Alt+Tab</code> on 8 GB GPUs.</p>
 
 <p align="center">
   <a href="https://github.com/sizzlins/gtavimap-native/releases/latest"><img src="https://img.shields.io/github/v/release/sizzlins/gtavimap-native?style=for-the-badge&logo=github&label=release&color=B7410E" alt="Latest release"></a>
@@ -14,6 +14,19 @@
 </p>
 
 <p align="center"><a href="https://github.com/sizzlins/gtavimap-native/releases/latest">Download the latest release</a> · <a href="https://fluxer.com/channels/1578808364215840768/1580864011774197761">Fluxer community</a></p>
+
+## Footprint
+
+Measured on v0.6.12 with a warm cache on an i7-13650HX (20 threads) and RTX 4060 Laptop.
+
+| State | CPU, % of one core | GPU | RAM, private bytes | Working set |
+| --- | ---: | ---: | ---: | ---: |
+| Idle | about 1% | 0 MB, 0% | 17–22 MB | 2.4–18 MB |
+| Continuous drag and zoom (20 s) | about 39% (43% max) | 0 MB, 0% | 24–27 MB | 19–24 MB |
+
+On this 20-thread CPU, active drag and zoom used under 2% of total CPU. Idle working set drops after Windows trims unused pages; private memory stays allocated.
+
+On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 MB. Tiles and screenshots are optional and the cache is capped near 320 MB.
 
 ## Start in 20 seconds
 
