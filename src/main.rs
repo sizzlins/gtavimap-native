@@ -38,7 +38,7 @@ use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -154,6 +154,21 @@ const COL_ROW_HOVER: u32 = 0x232C3D;
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn contains_ci(hay: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_ascii() {
+        let n = needle_lower.as_bytes();
+        n.is_empty() || hay.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+    } else {
+        hay.to_lowercase().contains(needle_lower)
+    }
+}
+
+fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
 }
 
 #[derive(Clone, Copy)]
@@ -276,6 +291,7 @@ fn apply_one_time_onboarding_reset(progress: &mut UserProgress) {
         progress.seen_tips_v2 = false;
         progress.seen_star_reminder = false;
         progress.declined_mod_install = false;
+        progress.declined_mod_version = None;
     }
     if !progress.fastest_gps_default_migrated {
         progress.fastest_gps_default_migrated = true;
@@ -771,6 +787,7 @@ struct AppState {
     /// Optional custom runner .exe name from progress.json (None = vodka.exe / larp.exe).
     watch_exe: Option<String>,
     collected: HashSet<String>,
+    save_synced: HashSet<String>,
     enabled_cats: HashSet<String>,
     /// Previous category selection captured before a bulk change (All/None/Collectibles/Solo/Preset).
     prev_enabled_cats: Option<HashSet<String>>,
@@ -817,6 +834,7 @@ struct AppState {
     github_starred: bool,
     seen_star_reminder: bool,
     declined_mod_install: bool,
+    declined_mod_version: Option<String>,
     onboarding_rev: u32,
     install_targets: Vec<PathBuf>,
     install_yes_btn: Option<BtnRect>,
@@ -1422,6 +1440,8 @@ impl AppState {
             github_starred: self.github_starred,
             seen_star_reminder: self.seen_star_reminder,
             declined_mod_install: self.declined_mod_install,
+            declined_mod_version: self.declined_mod_version.clone(),
+            save_synced: self.save_synced.clone(),
             onboarding_rev: self.onboarding_rev,
             custom_pins: self.custom_pins.clone(),
             auto_open: self.auto_open,
@@ -1537,6 +1557,7 @@ impl AppState {
                 .missing_script_targets(EMBEDDED_SYNC_LUAU.as_bytes(), EMBEDDED_ROUTE_ASI);
             if !missing.is_empty() {
                 self.declined_mod_install = false;
+                self.declined_mod_version = None;
                 self.install_targets = missing;
                 self.loading_msg =
                     "Randy's Wish List radar enabled · install/update VISE script below to activate".into();
@@ -1624,7 +1645,9 @@ impl AppState {
     }
 
     fn refresh_install_prompt(&mut self) {
-        if self.declined_mod_install {
+        let declined_this_version = self.declined_mod_install
+            && self.declined_mod_version.as_deref() == Some(env!("CARGO_PKG_VERSION"));
+        if declined_this_version {
             self.install_targets.clear();
             self.install_yes_btn = None;
             self.install_no_btn = None;
@@ -1663,6 +1686,7 @@ impl AppState {
 
     fn decline_mod_install(&mut self) {
         self.declined_mod_install = true;
+        self.declined_mod_version = Some(env!("CARGO_PKG_VERSION").to_string());
         self.install_targets.clear();
         self.install_yes_btn = None;
         self.install_no_btn = None;
@@ -1794,18 +1818,15 @@ impl AppState {
                 .filter_map(|(i, c)| {
                     let money_hit = c.pays_money && (q == "money" || q == "cash" || q == "$");
                     (money_hit
-                        || c.name.to_lowercase().contains(&q)
-                        || c.group.to_lowercase().contains(&q)
-                        || c.reward.to_lowercase().contains(&q)
-                        || c.unlock_note.to_lowercase().contains(&q))
+                        || contains_ci(&c.name, &q)
+                        || contains_ci(&c.group, &q)
+                        || contains_ci(c.reward, &q)
+                        || contains_ci(c.unlock_note, &q))
                     .then_some(i)
                 })
                 .collect();
             matched_cats.sort_by(|&a, &b| {
-                self.data.categories[a]
-                    .name
-                    .to_ascii_lowercase()
-                    .cmp(&self.data.categories[b].name.to_ascii_lowercase())
+                cmp_ascii_ci(&self.data.categories[a].name, &self.data.categories[b].name)
             });
             for i in matched_cats {
                 self.list_rows.push(ListRow::Category(i));
@@ -1824,12 +1845,12 @@ impl AppState {
                 .enumerate()
                 .filter_map(|(i, m)| {
                     let money_hit = m.pays_money && (q == "money" || q == "cash" || q == "$");
-                    let cat_name = self.data.categories[m.cat_idx].name.to_lowercase();
+                    let cat_name = &self.data.categories[m.cat_idx].name;
                     if money_hit
-                        || m.name.to_lowercase().contains(&q)
-                        || cat_name.contains(&q)
-                        || m.area.to_lowercase().contains(&q)
-                        || m.desc.to_lowercase().contains(&q)
+                        || contains_ci(&m.name, &q)
+                        || contains_ci(cat_name, &q)
+                        || contains_ci(&m.area, &q)
+                        || contains_ci(&m.desc, &q)
                     {
                         let dx = m.game_x - ref_x;
                         let dy = m.game_y - ref_y;
@@ -1840,10 +1861,7 @@ impl AppState {
                 })
                 .collect();
             matched_markers.sort_by(|&(ia, d2a), &(ib, d2b)| {
-                self.data.markers[ia]
-                    .name
-                    .to_ascii_lowercase()
-                    .cmp(&self.data.markers[ib].name.to_ascii_lowercase())
+                cmp_ascii_ci(&self.data.markers[ia].name, &self.data.markers[ib].name)
                     .then_with(|| d2a.total_cmp(&d2b))
             });
             for (i, _) in matched_markers.into_iter().take(120) {
@@ -2066,20 +2084,36 @@ impl AppState {
                 self.sync_wishlist_window();
             }
         }
+        let synced = outcome.synced.is_some();
         let mut added = 0usize;
-        for key in outcome.matched {
-            if self.collected.insert(key) {
-                added += 1;
+        let mut removed = 0usize;
+        if synced {
+            let mut auto = HashSet::new();
+            for key in &outcome.matched {
+                if self.save_synced.contains(key) || !self.collected.contains(key) {
+                    if self.collected.insert(key.clone()) {
+                        added += 1;
+                    }
+                    auto.insert(key.clone());
+                }
             }
+            for key in self.save_synced.difference(&outcome.matched) {
+                if self.collected.remove(key) {
+                    removed += 1;
+                }
+            }
+            self.save_synced = auto;
         }
-        if added > 0 {
+        if added > 0 || removed > 0 {
             self.recompute_found_counts();
+            let change = match (added, removed) {
+                (a, 0) => format!("+{a} found item(s)"),
+                (0, r) => format!("-{r} stale item(s)"),
+                (a, r) => format!("+{a} / -{r} item(s)"),
+            };
             self.loading_msg = match self.save_summary {
-                Some(s) => format!(
-                    "Auto-synced +{added} found item(s) from save · {}",
-                    save_summary_text(&s)
-                ),
-                None => format!("Auto-synced +{added} found item(s) from save"),
+                Some(s) => format!("Auto-synced {change} from save · {}", save_summary_text(&s)),
+                None => format!("Auto-synced {change} from save"),
             };
             self.save_progress();
             self.invalidate();
@@ -2153,27 +2187,30 @@ impl AppState {
                     continue;
                 }
                 let mut best: Option<(usize, f64)> = None;
+                let mut candidates = 0usize;
                 for (i, m) in self.data.markers.iter().enumerate() {
                     if self.collected.contains(&m.key) {
                         continue;
                     }
                     let cat = &self.data.categories[m.cat_idx];
-                    if !ram_category_matches(p.meta_38, p.meta_30, &cat.key, cat.collectible) {
+                    if !ram_category_matches(p.meta_38, p.meta_30, &cat.key) {
                         continue;
                     }
                     let dx = m.game_x - p.x;
                     let dy = m.game_y - p.y;
                     let d2 = dx * dx + dy * dy;
-                    if d2 <= 30.0 * 30.0 && best.map_or(true, |(_, bd2)| d2 < bd2) {
-                        best = Some((i, d2));
+                    if d2 <= 30.0 * 30.0 {
+                        candidates += 1;
+                        if best.map_or(true, |(_, bd2)| d2 < bd2) {
+                            best = Some((i, d2));
+                        }
                     }
                 }
-                if let Some((mi, _)) = best {
-                    let m = &self.data.markers[mi];
-                    if self.collected.insert(m.key.clone()) {
-                        added += 1;
-                        last_name = Some(m.name.clone());
-                    }
+                let Some((mi, _)) = best.filter(|_| candidates == 1) else { continue };
+                let m = &self.data.markers[mi];
+                if self.collected.insert(m.key.clone()) {
+                    added += 1;
+                    last_name = Some(m.name.clone());
                 }
             }
         }
@@ -2320,6 +2357,7 @@ impl AppState {
     fn toggle_marker_found(&mut self, mi: usize, record_undo: bool) {
         if let Some(m) = self.data.markers.get(mi) {
             let key = m.key.clone();
+            self.save_synced.remove(&key);
             if !self.collected.remove(&key) {
                 self.collected.insert(key.clone());
             }
@@ -3978,22 +4016,6 @@ fn install_mods_to_targets(targets: &[PathBuf], asi_bytes: &[u8]) -> Result<(usi
     let mut written = 0usize;
     let mut asi_written = 0usize;
     for scripts in targets {
-        let sync_dst = scripts.join("gtavimap_sync.luau");
-        let existing_sync = std::fs::read(&sync_dst).ok();
-        let sync_up_to_date = existing_sync.as_deref() == Some(EMBEDDED_SYNC_LUAU.as_bytes());
-        if !sync_up_to_date {
-            if let Some(old) = existing_sync.as_deref() {
-                let _ = std::fs::write(scripts.join("gtavimap_sync.luau.bak"), old);
-            }
-            let tmp = scripts.join("gtavimap_sync.luau.tmp");
-            std::fs::write(&tmp, EMBEDDED_SYNC_LUAU)
-                .map_err(|e| format!("{}: {e}", sync_dst.display()))?;
-            if let Err(e) = std::fs::rename(&tmp, &sync_dst) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(format!("{}: {e}", sync_dst.display()));
-            }
-            written += 1;
-        }
         if !asi_bytes.is_empty() {
             if let Some(plugins) = scripts.parent().map(|p| p.join("plugins")) {
                 if plugins.is_dir() {
@@ -4012,6 +4034,22 @@ fn install_mods_to_targets(targets: &[PathBuf], asi_bytes: &[u8]) -> Result<(usi
                     }
                 }
             }
+        }
+        let sync_dst = scripts.join("gtavimap_sync.luau");
+        let existing_sync = std::fs::read(&sync_dst).ok();
+        let sync_up_to_date = existing_sync.as_deref() == Some(EMBEDDED_SYNC_LUAU.as_bytes());
+        if !sync_up_to_date {
+            if let Some(old) = existing_sync.as_deref() {
+                let _ = std::fs::write(scripts.join("gtavimap_sync.luau.bak"), old);
+            }
+            let tmp = scripts.join("gtavimap_sync.luau.tmp");
+            std::fs::write(&tmp, EMBEDDED_SYNC_LUAU)
+                .map_err(|e| format!("{}: {e}", sync_dst.display()))?;
+            if let Err(e) = std::fs::rename(&tmp, &sync_dst) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("{}: {e}", sync_dst.display()));
+            }
+            written += 1;
         }
     }
     Ok((written, asi_written))
@@ -5021,6 +5059,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 0x52 => {
                     // R -> Reset camera
+                    state.follow_player = false;
                     state.cam = Camera::default();
                     state.update_compass_rotation(None);
                     state.save_progress();
@@ -5273,6 +5312,26 @@ unsafe extern "system" fn wishlist_wnd_proc(
 }
 
 fn main() {
+    unsafe { SetLastError(0) };
+    let instance_mutex = unsafe {
+        CreateMutexW(ptr::null(), 0, to_wide("Local\\GTAVIMapNative").as_ptr())
+    };
+    if instance_mutex.is_null() {
+        return;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        let class_name = to_wide("GTAVIMapNativeClass");
+        let existing = unsafe { FindWindowW(class_name.as_ptr(), ptr::null()) };
+        if !existing.is_null() {
+            unsafe {
+                ShowWindow(existing, SW_RESTORE);
+                SetForegroundWindow(existing);
+            }
+        }
+        unsafe { CloseHandle(instance_mutex) };
+        return;
+    }
+    let _instance_mutex = instance_mutex;
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -5495,6 +5554,7 @@ fn main() {
         progress_path,
         watch_exe: progress.watch_exe.clone(),
         collected: progress.collected,
+        save_synced: progress.save_synced,
         enabled_cats_unset: progress.enabled_categories.is_none(),
         enabled_cats: progress.enabled_categories.unwrap_or_default(),
         prev_enabled_cats: None,
@@ -5535,6 +5595,7 @@ fn main() {
         github_starred: progress.github_starred,
         seen_star_reminder: progress.seen_star_reminder,
         declined_mod_install: progress.declined_mod_install,
+        declined_mod_version: progress.declined_mod_version,
         onboarding_rev: progress.onboarding_rev,
         install_targets: Vec::new(),
         install_yes_btn: None,
@@ -6248,6 +6309,7 @@ mod state_tests {
             progress_path: dir.join("progress.json"),
             watch_exe: None,
             collected: HashSet::new(),
+            save_synced: HashSet::new(),
             enabled_cats: HashSet::new(),
             prev_enabled_cats: None,
             category_presets: Vec::new(),
@@ -6287,6 +6349,7 @@ mod state_tests {
             github_starred: false,
             seen_star_reminder: false,
             declined_mod_install: true,
+            declined_mod_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             onboarding_rev: ONBOARDING_REV,
             install_targets: Vec::new(),
             install_yes_btn: None,
@@ -7414,6 +7477,15 @@ mod state_tests {
         assert!(st.declined_mod_install && st.install_targets.is_empty());
         let (p, _) = UserProgress::load(&st.progress_path);
         assert!(p.declined_mod_install);
+        assert_eq!(p.declined_mod_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        // A new app version prompts again for an outdated installed mod.
+        std::fs::write(runner.join("scripts").join("gtavimap_sync.luau"), b"OLD_SYNC").unwrap();
+        st.declined_mod_version = Some("0.0.0".into());
+        st.refresh_install_prompt();
+        assert!(!st.install_targets.is_empty());
+        st.declined_mod_version = Some(env!("CARGO_PKG_VERSION").into());
+        st.refresh_install_prompt();
+        assert!(st.install_targets.is_empty());
         st.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&st.exe_dir);
 
@@ -7554,8 +7626,8 @@ mod state_tests {
 
         // Live proximity pickups snap to the nearest matching marker within 30 m.
         st.live.pending_pickups = vec![
-            LivePickup { hash: 0, meta_30: 1, meta_38: 2, x: 105.0, y: 100.0 },
-            LivePickup { hash: 0, meta_30: 1, meta_38: 2, x: 500.0, y: 500.0 },
+            LivePickup { hash: 0, meta_30: 0, meta_38: 0x68DF_C7F8, x: 105.0, y: 100.0 },
+            LivePickup { hash: 0, meta_30: 0, meta_38: 0x68DF_C7F8, x: 500.0, y: 500.0 },
         ];
         st.sync_live_collectibles();
         assert_eq!(st.collected, HashSet::from(["near".to_string()]));
@@ -7565,8 +7637,8 @@ mod state_tests {
         assert!(prog.collected.contains("near"));
 
         st.live.pending_pickups = vec![
-            LivePickup { hash: 0, meta_30: 1, meta_38: 2, x: 201.0, y: 200.0 },
-            LivePickup { hash: 0, meta_30: 1, meta_38: 2, x: 300.0, y: 301.0 },
+            LivePickup { hash: 0, meta_30: 0, meta_38: 0x68DF_C7F8, x: 201.0, y: 200.0 },
+            LivePickup { hash: 0, meta_30: 0, meta_38: 0x68DF_C7F8, x: 300.0, y: 301.0 },
             // Magazine metadata does not match a card marker, so this pickup is skipped.
             LivePickup { hash: 0, meta_30: 1, meta_38: 0x4CB8_F167, x: 400.0, y: 400.0 },
         ];
@@ -7685,10 +7757,16 @@ mod state_tests {
             wishlist: None,
             synced: Some(stamp2.clone()),
         });
+        st.collected.insert("manual".to_string());
         st.apply_save_sync();
         assert_eq!(st.last_synced_save, Some(stamp2));
         assert!(st.save_sync_retry_at.is_none());
-        assert!(st.loading_msg.contains("Save synced"));
+        assert_eq!(
+            st.collected,
+            HashSet::from(["near".to_string(), "manual".to_string()]),
+            "stale save-synced keys are removed, manual pins stay"
+        );
+        assert!(st.loading_msg.contains("Auto-synced -1 stale item(s)"));
         assert!(st.loading_msg.contains("62.5%"));
         assert_eq!(st.save_summary.unwrap().completion_pct, 62.5);
 

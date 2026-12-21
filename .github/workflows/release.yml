@@ -35,6 +35,18 @@ jobs:
             Write-Error "Release tag '$($env:TAG)' does not match Cargo.toml version 'v$ver'"
             exit 1
           }
+      - name: Verify Windows version resources match Cargo.toml
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $quad = (($ver.Split('.') + '0')[0..3]) -join ','
+          $full = "$ver.0"
+          $rc = Get-Content app.rc -Raw
+          $manifest = Get-Content app.manifest -Raw
+          if (-not ($rc.Contains("FILEVERSION $quad") -and $rc.Contains("PRODUCTVERSION $quad") -and $rc.Contains("`"$full`"") -and $manifest.Contains("version=`"$full`""))) {
+            Write-Error "app.rc/app.manifest version metadata does not match Cargo.toml $ver"
+            exit 1
+          }
       - run: cargo test --workspace --locked
       - run: cargo build --release -p gtavimap_route --locked
       - name: Build GTAVIMap.exe with embedded route plugin

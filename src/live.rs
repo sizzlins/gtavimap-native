@@ -120,6 +120,7 @@ pub struct LiveTracker {
     last_proc_scan: Option<Instant>,
     last_save_scan: Option<Instant>,
     last_collectible_scan: Option<Instant>,
+    last_collectible_scan_player: Option<(f64, f64)>,
     mod_file: Option<PathBuf>,
     mod_file_mtime: Option<SystemTime>,
     /// Lower bound for mod writes from the current game session (game process
@@ -211,6 +212,7 @@ impl LiveTracker {
             last_proc_scan: None,
             last_save_scan: None,
             last_collectible_scan: None,
+            last_collectible_scan_player: None,
             vtable_kind: HashMap::new(),
             collectibles_seeded: false,
             player: None,
@@ -248,6 +250,8 @@ impl LiveTracker {
         self.pid = 0;
         self.exe_name.clear();
         self.game_base = 0;
+        self.last_collectible_scan = None;
+        self.last_collectible_scan_player = None;
         self.vtable_kind.clear();
         self.collectibles_seeded = false;
         self.player = None;
@@ -305,6 +309,10 @@ impl LiveTracker {
                     }
                     if self.last_collectible_scan.map_or(true, |t| now.duration_since(t) >= Duration::from_millis(1500)) {
                         self.last_collectible_scan = Some(now);
+                        let proximity_ok = self
+                            .last_collectible_scan_player
+                            .is_none_or(|(lx, ly)| (px - lx).hypot(py - ly) <= 25.0);
+                        self.last_collectible_scan_player = Some((px, py));
                         if let Some(snapshot) = self.read_live_collectibles() {
                             let new_metas: Vec<(u32, u64)> = snapshot
                                 .iter()
@@ -319,20 +327,24 @@ impl LiveTracker {
                                 &mut self.live_found_dirty,
                                 counts,
                             );
-                            for key in pickups {
-                                let meta_ptr = new_metas
-                                    .iter()
-                                    .find(|&&(k, _)| k == key)
-                                    .map(|&(_, mp)| mp)
-                                    .unwrap_or(0);
-                                let (meta_30, meta_38) = self.read_meta_cats(meta_ptr);
-                                self.pending_pickups.push(LivePickup {
-                                    hash: key,
-                                    meta_30,
-                                    meta_38,
-                                    x: px,
-                                    y: py,
-                                });
+                            // Proximity matching uses the scan-time player position; at driving
+                            // speed that is too far from the pickup, so leave those to exact hashes.
+                            if proximity_ok {
+                                for key in pickups {
+                                    let meta_ptr = new_metas
+                                        .iter()
+                                        .find(|&&(k, _)| k == key)
+                                        .map(|&(_, mp)| mp)
+                                        .unwrap_or(0);
+                                    let (meta_30, meta_38) = self.read_meta_cats(meta_ptr);
+                                    self.pending_pickups.push(LivePickup {
+                                        hash: key,
+                                        meta_30,
+                                        meta_38,
+                                        x: px,
+                                        y: py,
+                                    });
+                                }
                             }
                         }
                     }
@@ -479,6 +491,9 @@ impl LiveTracker {
         };
         let body = if clear {
             format!("{seq} clear\n")
+        } else if let Some(z) = self.player.as_ref().map(|p| p.z).filter(|z| z.is_finite()) {
+            // shortcut: player height stands in for ground height at the pin (no ground-z native RVA yet); hilly or elevated pins far from the player can still sit off-ground.
+            format!("{seq} set {gx:.1} {gy:.1} {z:.1}\n")
         } else {
             format!("{seq} set {gx:.1} {gy:.1}\n")
         };
@@ -501,8 +516,12 @@ impl LiveTracker {
         self.waypoint_cmd_file = path;
     }
 
-    /// True if `gtavimap_route.asi` (or `.dll`) is present in the runner's plugins or mods folder.
+    /// True if `gtavimap_route.asi` (or `.dll`) is present in the current runner's plugins or mods folder.
     pub fn route_plugin_installed(&self) -> bool {
+        let has_plugin = |root: &Path| {
+            root.join("plugins").join("gtavimap_route.asi").is_file()
+                || root.join("mods").join("gtavimap_route.dll").is_file()
+        };
         if let Some(scripts) = self
             .mod_file
             .as_ref()
@@ -510,44 +529,24 @@ impl LiveTracker {
             .and_then(|d| d.parent())
         {
             if let Some(runner) = scripts.parent() {
-                if runner.join("plugins").join("gtavimap_route.asi").is_file()
-                    || runner.join("mods").join("gtavimap_route.dll").is_file()
-                {
-                    return true;
-                }
-            }
-            if self.larp_root.is_none() {
-                return false;
+                return has_plugin(runner);
             }
         }
-        let mut roots: Vec<PathBuf> = Vec::new();
         if let Some(root) = self.larp_root.as_ref() {
-            roots.push(root.clone());
-        } else {
-            for p in [r"C:\Games\Vodka", r"D:\Games\Vodka", r"D:\Games\Larp", r"C:\Games\Larp"] {
-                roots.push(PathBuf::from(p));
+            return has_plugin(root) || has_plugin(&root.join("bin"));
+        }
+        for root in [r"C:\Games\Vodka", r"D:\Games\Vodka", r"D:\Games\Larp", r"C:\Games\Larp"] {
+            let root = Path::new(root);
+            if has_plugin(root) || has_plugin(&root.join("bin")) {
+                return true;
             }
         }
-        for root in roots {
-            for p in [
-                root.join("plugins").join("gtavimap_route.asi"),
-                root.join("bin").join("plugins").join("gtavimap_route.asi"),
-                root.join("mods").join("gtavimap_route.dll"),
-                root.join("bin").join("mods").join("gtavimap_route.dll"),
-            ] {
-                if p.is_file() {
-                    return true;
-                }
-            }
-        }
-        if self.larp_root.is_none() {
-            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-                let mods = PathBuf::from(local).join("larp").join("mods");
-                if mods.join("gtavimap_route.dll").is_file()
-                    || mods.join("gtavimap_route.asi").is_file()
-                {
-                    return true;
-                }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let mods = PathBuf::from(local).join("larp").join("mods");
+            if mods.join("gtavimap_route.dll").is_file()
+                || mods.join("gtavimap_route.asi").is_file()
+            {
+                return true;
             }
         }
         false
@@ -1202,7 +1201,7 @@ fn collectable_found_count(kind: u8, obj: &[u8; 0x30]) -> u32 {
 
 /// Match GTA VI `CCollectableMetadata` category hashes (`+0x38`, `+0x30`) to Open GTA 6 Map
 /// category keys so live proximity matching never marks a neighboring wrong-category pin.
-pub fn ram_category_matches(meta_38: u32, meta_30: u32, cat_key: &str, cat_collectible: bool) -> bool {
+pub fn ram_category_matches(meta_38: u32, meta_30: u32, cat_key: &str) -> bool {
     match (meta_38, meta_30) {
         (0x4CB8_F167, _) | (_, 0xF00D_FD81) => cat_key == "magazine",
         (0x68DF_C7F8, 0x2F6D_591B) => cat_key == "doubloon",
@@ -1212,7 +1211,7 @@ pub fn ram_category_matches(meta_38: u32, meta_30: u32, cat_key: &str, cat_colle
         (_, 0x8C65_C9C9) => cat_key == "bookswap",
         (0xAA50_CECE, _) => matches!(cat_key, "waink" | "mural" | "streetart" | "magazine"),
         (_, 0xAEDA_7008) => cat_key == "hoop", // basketball hoops (verified live: 100 items)
-        _ => cat_collectible,
+        _ => false,
     }
 }
 
@@ -1885,11 +1884,11 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert_eq!(collectable_found_count(0, &obj), 0);
 
         // Verified live: RX Men magazine (m30=0xF00DFD81) matches magazine, not nearby card.
-        assert!(ram_category_matches(0, 0xF00D_FD81, "magazine", true));
-        assert!(!ram_category_matches(0, 0xF00D_FD81, "card", true));
+        assert!(ram_category_matches(0, 0xF00D_FD81, "magazine"));
+        assert!(!ram_category_matches(0, 0xF00D_FD81, "card"));
         // Verified live: Marquise card (m38=0x68DFC7F8) matches card/loot, not magazine.
-        assert!(ram_category_matches(0x68DF_C7F8, 0xC8CB_CEF0, "card", true));
-        assert!(!ram_category_matches(0x68DF_C7F8, 0xC8CB_CEF0, "magazine", true));
+        assert!(ram_category_matches(0x68DF_C7F8, 0xC8CB_CEF0, "card"));
+        assert!(!ram_category_matches(0x68DF_C7F8, 0xC8CB_CEF0, "magazine"));
     }
 
     #[test]
@@ -2331,24 +2330,24 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
 
     #[test]
     fn ram_metadata_mapping_covers_live_collectible_categories() {
-        assert!(ram_category_matches(0x4CB8_F167, 0, "magazine", true));
-        assert!(ram_category_matches(0, 0xF00D_FD81, "magazine", true));
-        assert!(!ram_category_matches(0x4CB8_F167, 0, "card", true));
-        assert!(ram_category_matches(0x68DF_C7F8, 0x2F6D_591B, "doubloon", true));
-        assert!(!ram_category_matches(0x68DF_C7F8, 0x2F6D_591B, "card", true));
+        assert!(ram_category_matches(0x4CB8_F167, 0, "magazine"));
+        assert!(ram_category_matches(0, 0xF00D_FD81, "magazine"));
+        assert!(!ram_category_matches(0x4CB8_F167, 0, "card"));
+        assert!(ram_category_matches(0x68DF_C7F8, 0x2F6D_591B, "doubloon"));
+        assert!(!ram_category_matches(0x68DF_C7F8, 0x2F6D_591B, "card"));
         for key in ["card", "package", "loot"] {
-            assert!(ram_category_matches(0x68DF_C7F8, 0, key, true));
+            assert!(ram_category_matches(0x68DF_C7F8, 0, key));
         }
-        assert!(!ram_category_matches(0x68DF_C7F8, 0, "magazine", true));
-        assert!(ram_category_matches(0x04AF_1D65, 0, "flamingo", true));
-        assert!(ram_category_matches(0xFFD7_38EE, 0, "watch", true));
-        assert!(ram_category_matches(0, 0x8C65_C9C9, "bookswap", true));
+        assert!(!ram_category_matches(0x68DF_C7F8, 0, "magazine"));
+        assert!(ram_category_matches(0x04AF_1D65, 0, "flamingo"));
+        assert!(ram_category_matches(0xFFD7_38EE, 0, "watch"));
+        assert!(ram_category_matches(0, 0x8C65_C9C9, "bookswap"));
         for key in ["waink", "mural", "streetart", "magazine"] {
-            assert!(ram_category_matches(0xAA50_CECE, 0, key, true));
+            assert!(ram_category_matches(0xAA50_CECE, 0, key));
         }
-        assert!(ram_category_matches(0, 0xAEDA_7008, "hoop", true));
-        assert!(ram_category_matches(1, 2, "anything", true));
-        assert!(!ram_category_matches(1, 2, "anything", false));
+        assert!(ram_category_matches(0, 0xAEDA_7008, "hoop"));
+        assert!(!ram_category_matches(1, 2, "anything"));
+        assert!(!ram_category_matches(0, 0, "card"));
     }
 
     #[test]
@@ -2414,5 +2413,50 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert!(lua.contains("snooze = 3"));
         assert!(lua.contains("\"dubsta\",\"zorrusso\""));
         assert!(!lua.contains("bad"));
+    }
+
+    #[test]
+    fn waypoint_cmd_carries_player_z_only_when_finite() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_wp_z_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut tracker = LiveTracker::new();
+        tracker.test_set_waypoint_cmd_path(dir.join("cmd.txt"));
+        tracker.player = Some(LivePlayer {
+            x: 1.0,
+            y: 2.0,
+            z: 31.5,
+            fwd_x: 0.0,
+            fwd_y: 1.0,
+            u: 0.0,
+            v: 0.0,
+        });
+        tracker.write_waypoint_cmd(-5953.0, 1632.0, false).unwrap();
+        assert!(fs::read_to_string(dir.join("cmd.txt")).unwrap().ends_with(" set -5953.0 1632.0 31.5\n"));
+        tracker.player.as_mut().unwrap().z = f64::NAN;
+        tracker.write_waypoint_cmd(1.0, 2.0, false).unwrap();
+        assert!(fs::read_to_string(dir.join("cmd.txt")).unwrap().ends_with(" set 1.0 2.0\n"));
+        tracker.write_waypoint_cmd(0.0, 0.0, true).unwrap();
+        assert!(fs::read_to_string(dir.join("cmd.txt")).unwrap().ends_with(" clear\n"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_plugin_is_checked_only_in_the_current_runner() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_plugin_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let current = dir.join("Current");
+        let scripts = current.join("scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        fs::create_dir_all(current.join("plugins")).unwrap();
+        let other = dir.join("Other");
+        fs::create_dir_all(other.join("plugins")).unwrap();
+        fs::write(other.join("plugins").join("gtavimap_route.asi"), b"asi").unwrap();
+        let mut tracker = LiveTracker::new();
+        tracker.test_set_mod_roots(Some(scripts.join(".data").join("gtavimap_sync.json")), Some(other));
+        assert!(!tracker.route_plugin_installed());
+        fs::write(current.join("plugins").join("gtavimap_route.asi"), b"asi").unwrap();
+        assert!(tracker.route_plugin_installed());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

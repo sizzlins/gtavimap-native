@@ -3,7 +3,7 @@ members = [".", "route-mod"]
 
 [package]
 name = "gtavimap"
-version = "0.6.10"
+version = "0.6.11"
 edition = "2021"
 license = "MIT"
 
@@ -24,6 +24,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
+    "Win32_Security",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",

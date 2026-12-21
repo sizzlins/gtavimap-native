@@ -222,7 +222,7 @@ fn reset_log() {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum WaypointCmd {
-    Set(u64, f32, f32),
+    Set(u64, f32, f32, f32),
     Clear(u64),
 }
 
@@ -233,8 +233,10 @@ fn parse_waypoint_cmd(text: &str) -> Option<WaypointCmd> {
         "set" => {
             let x: f32 = parts.next()?.parse().ok()?;
             let y: f32 = parts.next()?.parse().ok()?;
+            // Optional height from GTAVIMap (player z); older apps send none -> 0.
+            let z = parts.next().and_then(|s| s.parse::<f32>().ok()).filter(|z| z.is_finite()).unwrap_or(0.0);
             if x.is_finite() && y.is_finite() {
-                Some(WaypointCmd::Set(seq, x, y))
+                Some(WaypointCmd::Set(seq, x, y, z))
             } else {
                 None
             }
@@ -360,6 +362,15 @@ fn can_claim_trial_slot(trial_owned: bool, preempted: bool, slot_busy: bool) -> 
     !preempted && (trial_owned || !slot_busy)
 }
 
+fn can_claim_trial_state(
+    trial_owned: bool,
+    trial_slot_ours: bool,
+    preempted: bool,
+    slot_busy: bool,
+) -> bool {
+    can_claim_trial_slot(trial_owned || trial_slot_ours, preempted, slot_busy)
+}
+
 fn should_stop_trial_slot(trial_owned: bool, preempted: bool) -> bool {
     trial_owned && !preempted
 }
@@ -377,7 +388,7 @@ unsafe fn title_base() -> usize {
     {
         return 0;
     }
-    let count = (bytes as usize) / std::mem::size_of::<HMODULE>();
+    let count = ((bytes as usize) / std::mem::size_of::<HMODULE>()).min(modules.len());
     for &m in &modules[..count] {
         let mut info: MODULEINFO = std::mem::zeroed();
         if GetModuleInformation(
@@ -727,11 +738,11 @@ unsafe fn waypoint_active() -> bool {
     c.run(N_WAYPOINT_ACTIVE) && (c.returns.0[0] & 0xFF) != 0
 }
 
-unsafe fn set_in_game_waypoint(x: f32, y: f32) {
+unsafe fn set_in_game_waypoint(x: f32, y: f32, z: f32) {
     let mut c = Call::new();
     c.push_f32(x);
     c.push_f32(y);
-    c.push_f32(0.0);
+    c.push_f32(z);
     c.push_i32(0);
     c.run(N_SET_WAYPOINT);
 }
@@ -841,6 +852,9 @@ struct TickState {
     game_fastest: bool,
     cfg_initialized: bool,
     trial_owned: bool,
+    // Slot 3 was last filled by us and no game script took it since; a leftover
+    // busy state (stop on a still-pending request) is our orphan, not the game's.
+    trial_slot_ours: bool,
 }
 
 impl TickState {
@@ -872,6 +886,7 @@ impl TickState {
             game_fastest: true,
             cfg_initialized: false,
             trial_owned: false,
+            trial_slot_ours: false,
         }
     }
 
@@ -890,14 +905,20 @@ impl TickState {
     unsafe fn try_ask_trial(&mut self, to: i32) -> bool {
         let preempted = TRIAL_SLOT_PREEMPTED.load(Ordering::Acquire);
         let busy = slot_busy(K_TRIAL_SLOT);
-        if !can_claim_trial_slot(self.trial_owned, preempted, busy) {
+        if !can_claim_trial_state(
+            self.trial_owned,
+            self.trial_slot_ours,
+            preempted,
+            busy,
+        ) {
             return false;
         }
-        if self.trial_owned {
+        if self.trial_owned || busy {
             stop_route(K_TRIAL_SLOT);
         }
         ask(&self.job, K_TRIAL_SLOT, to, true);
         self.trial_owned = true;
+        self.trial_slot_ours = true;
         true
     }
 
@@ -991,7 +1012,7 @@ impl TickState {
             return;
         };
         let seq = match cmd {
-            WaypointCmd::Set(s, _, _) | WaypointCmd::Clear(s) => s,
+            WaypointCmd::Set(s, ..) | WaypointCmd::Clear(s) => s,
         };
         // Ignore stale commands left in %TEMP% from an earlier session before this game started.
         if !self.wp_cmd_seeded {
@@ -1004,9 +1025,9 @@ impl TickState {
         }
         self.last_wp_cmd_seq = seq;
         match cmd {
-            WaypointCmd::Set(_, x, y) => {
-                set_in_game_waypoint(x, y);
-                log_line(&format!("waypoint cmd set ({x:.1}, {y:.1})"));
+            WaypointCmd::Set(_, x, y, z) => {
+                set_in_game_waypoint(x, y, z);
+                log_line(&format!("waypoint cmd set ({x:.1}, {y:.1}, z {z:.1})"));
             }
             WaypointCmd::Clear(_) => {
                 clear_in_game_waypoint();
@@ -1033,6 +1054,7 @@ impl TickState {
 
         if TRIAL_SLOT_PREEMPTED.load(Ordering::Acquire) {
             self.trial_owned = false;
+            self.trial_slot_ours = false;
             if matches!(self.phase, Phase::AppBaseline | Phase::Trial | Phase::AppRefresh) {
                 self.phase = Phase::Idle;
             }
@@ -1484,7 +1506,9 @@ mod tests {
 
     #[test]
     fn parse_waypoint_cmd_handles_set_clear_and_invalid() {
-        assert_eq!(parse_waypoint_cmd("42 set -1364.5 570.2\n"), Some(WaypointCmd::Set(42, -1364.5, 570.2)));
+        assert_eq!(parse_waypoint_cmd("42 set -1364.5 570.2\n"), Some(WaypointCmd::Set(42, -1364.5, 570.2, 0.0)));
+        assert_eq!(parse_waypoint_cmd("45 set 1.0 2.0 31.5"), Some(WaypointCmd::Set(45, 1.0, 2.0, 31.5)));
+        assert_eq!(parse_waypoint_cmd("46 set 1.0 2.0 inf"), Some(WaypointCmd::Set(46, 1.0, 2.0, 0.0)));
         assert_eq!(parse_waypoint_cmd("43 clear\n"), Some(WaypointCmd::Clear(43)));
         assert_eq!(parse_waypoint_cmd("44 set NaN 1.0"), None);
         assert_eq!(parse_waypoint_cmd("bad"), None);
@@ -1508,6 +1532,11 @@ mod tests {
         assert!(!can_claim_trial_slot(false, false, true)); // game already using slot
         assert!(can_claim_trial_slot(true, false, true)); // we own the active slot
         assert!(!can_claim_trial_slot(true, true, true)); // game preempted us
+        // A busy slot left by our own stopped request is reclaimable; a game-used slot is not.
+        assert!(can_claim_trial_state(false, true, false, true));
+        assert!(!can_claim_trial_state(false, false, false, true));
+        assert!(!can_claim_trial_state(false, true, true, true));
+        assert!(can_claim_trial_state(false, true, false, false));
         assert!(should_stop_trial_slot(true, false));
         assert!(!should_stop_trial_slot(false, false));
         assert!(!should_stop_trial_slot(true, true));

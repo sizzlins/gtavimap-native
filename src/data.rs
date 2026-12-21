@@ -212,6 +212,12 @@ pub struct UserProgress {
     /// True if the user clicked No on the one-click VISE script installer card.
     #[serde(default)]
     pub declined_mod_install: bool,
+    /// App version for which the installer card was declined; a new version prompts again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declined_mod_version: Option<String>,
+    /// Pins added automatically from the active save, so another save can clear stale ones.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub save_synced: HashSet<String>,
     /// Onboarding reset revision; bump `ONBOARDING_REV` in a future release to re-run onboarding once.
     #[serde(default)]
     pub onboarding_rev: u32,
@@ -337,6 +343,8 @@ impl Default for UserProgress {
             github_starred: false,
             seen_star_reminder: false,
             declined_mod_install: false,
+            declined_mod_version: None,
+            save_synced: HashSet::new(),
             onboarding_rev: 0,
             custom_pins: Vec::new(),
             auto_open: false,
@@ -1394,23 +1402,32 @@ fn snap_to_rpf_coords(
     }
     // Cold start or Refresh: fetch missing RPF files in parallel (capped at 6
     // workers) so a virgin launch doesn't block on ~19 sequential HTTPS calls.
-    let mut warmed: HashSet<&str> = HashSet::new();
+    let mut warmed: HashMap<&str, RpfGroups> = HashMap::new();
+    let mut warm_failed: HashSet<&str> = HashSet::new();
     if to_warm.len() > 1 {
+        let attempted = to_warm.clone();
         let queue = std::sync::Mutex::new(to_warm);
-        let done = std::sync::Mutex::new(Vec::<&str>::new());
+        let done = std::sync::Mutex::new(Vec::<(&str, RpfGroups)>::new());
         let workers = 6usize;
         std::thread::scope(|s| {
             for _ in 0..workers {
                 s.spawn(|| loop {
                     let next = queue.lock().unwrap().pop();
                     let Some(f) = next else { break };
-                    if fetch_or_cache_rpf(client, cache_dir, f, force_refresh).is_some() {
-                        done.lock().unwrap().push(f);
+                    if let Some(groups) = fetch_or_cache_rpf(client, cache_dir, f, force_refresh) {
+                        done.lock().unwrap().push((f, groups));
                     }
                 });
             }
         });
-        warmed.extend(done.into_inner().unwrap());
+        for (f, groups) in done.into_inner().unwrap() {
+            warmed.insert(f, groups);
+        }
+        for f in attempted {
+            if !warmed.contains_key(f) {
+                warm_failed.insert(f);
+            }
+        }
     }
     let mut file_cache: HashMap<&str, Option<RpfGroups>> = HashMap::new();
     let mut failed: Vec<&str> = Vec::new();
@@ -1422,21 +1439,32 @@ fn snap_to_rpf_coords(
         let failed_before = failed.len();
         let mut rpf_pts = Vec::new();
         for &(f, groups) in files {
-            let need_refresh = force_refresh && !warmed.contains(f);
             let shared = uses.get(f).copied().unwrap_or(0) > 1;
-            let loaded_once;
-            let doc_opt = if shared {
-                file_cache
-                    .entry(f)
-                    .or_insert_with(|| fetch_or_cache_rpf(client, cache_dir, f, need_refresh))
-                    .as_ref()
-            } else {
-                loaded_once = fetch_or_cache_rpf(client, cache_dir, f, need_refresh);
-                loaded_once.as_ref()
-            };
-            match doc_opt.map(|doc| select_rpf_points(doc, groups)) {
-                Some(Some(pts)) => rpf_pts.extend_from_slice(&pts),
-                Some(None) => {
+            let (doc_exists, selected): (bool, Option<Vec<NativePoint>>) =
+                if let Some(doc) = warmed.get(f) {
+                    (true, select_rpf_points(doc, groups))
+                } else if warm_failed.contains(f) {
+                    (false, None)
+                } else {
+                    let need_refresh = force_refresh && !warmed.contains_key(f);
+                    let single;
+                    let fetched = if shared {
+                        file_cache
+                            .entry(f)
+                            .or_insert_with(|| fetch_or_cache_rpf(client, cache_dir, f, need_refresh))
+                            .as_ref()
+                    } else {
+                        single = fetch_or_cache_rpf(client, cache_dir, f, need_refresh);
+                        single.as_ref()
+                    };
+                    match fetched {
+                        Some(doc) => (true, select_rpf_points(doc, groups)),
+                        None => (false, None),
+                    }
+                };
+            match selected {
+                Some(pts) => rpf_pts.extend(pts),
+                None if doc_exists => {
                     failed.push(f);
                     // Bad/unexpected structure for this group: drop the cached copy so it heals.
                     let _ = fs::remove_file(cache_dir.join("data").join("gtavi").join(f));
