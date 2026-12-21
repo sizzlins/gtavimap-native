@@ -6,6 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
@@ -108,8 +110,63 @@ pub struct LiveWishlistState {
     pub cars: Vec<LiveWishlistCar>,
 }
 
+/// Owns one game process handle. Cloned into background scan jobs through an
+/// `Arc`, so closing is deferred until the last in-flight scan finishes.
+struct ProcessHandle(HANDLE);
+
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+// SAFETY: Win32 process handles are kernel objects that may be used from any thread.
+unsafe impl Send for ProcessHandle {}
+unsafe impl Sync for ProcessHandle {}
+
+struct AttachedGame {
+    handle: Arc<ProcessHandle>,
+    pid: u32,
+    exe_name: String,
+    game_base: usize,
+    title_id: String,
+    root: Option<PathBuf>,
+    session_started_at: SystemTime,
+}
+
+struct AttachOutcome {
+    game: Option<AttachedGame>,
+    access_denied: bool,
+}
+
+struct CollectibleScanJob {
+    gen: u64,
+    handle: Arc<ProcessHandle>,
+    game_base: usize,
+    vtable_kind: HashMap<u64, u8>,
+    scan_pos: (f64, f64),
+    proximity_ok: bool,
+}
+
+struct CollectibleScanOutcome {
+    gen: u64,
+    vtable_kind: HashMap<u64, u8>,
+    snapshot: Option<HashMap<u32, (u32, u64)>>,
+    scan_pos: (f64, f64),
+    proximity_ok: bool,
+}
+
+enum ScanResult {
+    Attach(AttachOutcome),
+    Collectibles(CollectibleScanOutcome),
+}
+
 pub struct LiveTracker {
-    proc_handle: HANDLE,
+    proc_handle: Option<Arc<ProcessHandle>>,
     pid: u32,
     exe_name: String,
     /// Optional exact runner process name override (for GTA VI forks).
@@ -156,6 +213,13 @@ pub struct LiveTracker {
     pub live_found_dirty: bool,
     pub game_running: bool,
     pub access_denied: bool,
+    attach_in_flight: bool,
+    scan_tx: Sender<ScanResult>,
+    scan_rx: Receiver<ScanResult>,
+    /// Bumped on every detach so results from an earlier game session are dropped.
+    scan_gen: u64,
+    /// Generation of the collectible scan currently running, 0 when none.
+    collectible_scan_in_flight: u64,
 }
 
 impl Drop for LiveTracker {
@@ -177,31 +241,24 @@ impl LiveTracker {
     }
 
     pub fn new() -> Self {
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
         let default_root = std::env::var_os("LARP_DIR")
             .map(PathBuf::from)
             .filter(|p| p.exists())
             .or_else(|| {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(Path::to_path_buf))
-                    .filter(|p| p.join("data").join("7952987A").exists())
-            })
-            .or_else(|| {
-                std::env::current_dir()
-                    .ok()
-                    .filter(|p| p.join("data").join("7952987A").exists())
-            })
-            .or_else(|| {
-                let p = PathBuf::from(r"D:\Games\Larp");
-                p.exists().then_some(p)
-            })
-            .or_else(|| {
-                std::env::var_os("LOCALAPPDATA")
-                    .map(|d| PathBuf::from(d).join("larp"))
-                    .filter(|p| p.join("data").join("7952987A").exists())
+                let cwd = std::env::current_dir().ok();
+                let candidates = exe_dir
+                    .into_iter()
+                    .chain(cwd)
+                    .chain(default_runner_roots(local.as_deref()));
+                find_first_game_root(candidates)
             });
+        let (scan_tx, scan_rx) = std::sync::mpsc::channel();
         Self {
-            proc_handle: ptr::null_mut(),
+            proc_handle: None,
             pid: 0,
             exe_name: String::new(),
             watch_exe: None,
@@ -237,16 +294,24 @@ impl LiveTracker {
             waypoint_cmd_file: std::env::temp_dir().join("gtavimap_waypoint_cmd.txt"),
             route: None,
             access_denied: false,
+            attach_in_flight: false,
+            scan_tx,
+            scan_rx,
+            scan_gen: 1,
+            collectible_scan_in_flight: 0,
         }
     }
 
+    fn handle(&self) -> HANDLE {
+        self.proc_handle.as_ref().map_or(ptr::null_mut(), |h| h.0)
+    }
+
     fn detach(&mut self) {
-        if !self.proc_handle.is_null() && self.proc_handle != INVALID_HANDLE_VALUE {
-            unsafe {
-                CloseHandle(self.proc_handle);
-            }
-        }
-        self.proc_handle = ptr::null_mut();
+        // Dropping our Arc leaves any in-flight scan holding its own handle
+        // until it finishes; bumping the generation makes its result stale.
+        self.proc_handle = None;
+        self.scan_gen = self.scan_gen.wrapping_add(1).max(1);
+        self.collectible_scan_in_flight = 0;
         self.pid = 0;
         self.exe_name.clear();
         self.game_base = 0;
@@ -272,24 +337,150 @@ impl LiveTracker {
         self.last_route_scan = None;
     }
 
+    fn start_attach_scan(&mut self) {
+        if self.attach_in_flight {
+            return;
+        }
+        self.attach_in_flight = true;
+        let tx = self.scan_tx.clone();
+        let watch = self.watch_exe.clone();
+        let root = self.larp_root.clone();
+        std::thread::spawn(move || {
+            let outcome = attach_game(watch.as_deref(), root.as_deref());
+            let _ = tx.send(ScanResult::Attach(outcome));
+        });
+    }
+
+    /// Adopt a finished background attach. Returns true when visible state changed.
+    fn apply_attach_outcome(&mut self, outcome: AttachOutcome) -> bool {
+        let prev_denied = self.access_denied;
+        self.access_denied = outcome.access_denied;
+        let mut changed = self.access_denied != prev_denied;
+        if let Some(game) = outcome.game {
+            self.proc_handle = Some(game.handle);
+            self.pid = game.pid;
+            self.exe_name = game.exe_name;
+            self.game_base = game.game_base;
+            self.title_id = game.title_id;
+            if let Some(r) = game.root {
+                self.larp_root = Some(r);
+            }
+            self.game_running = true;
+            self.access_denied = false;
+            self.session_started_at = Some(game.session_started_at);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Apply a finished background collectible snapshot. Stale results from an
+    /// earlier session are dropped.
+    fn apply_collectible_outcome(&mut self, out: CollectibleScanOutcome) {
+        if out.gen != self.scan_gen {
+            return;
+        }
+        if self.collectible_scan_in_flight == out.gen {
+            self.collectible_scan_in_flight = 0;
+        }
+        self.vtable_kind = out.vtable_kind;
+        let Some(snapshot) = out.snapshot else { return; };
+        let (px, py) = out.scan_pos;
+        let new_metas: Vec<(u32, u64)> = snapshot
+            .iter()
+            .filter(|(&k, &(c, _))| c > self.live_found_counts.get(&k).copied().unwrap_or(0))
+            .map(|(&k, &(_, meta_ptr))| (k, meta_ptr))
+            .collect();
+        let counts: HashMap<u32, u32> =
+            snapshot.into_iter().map(|(k, (c, _))| (k, c)).collect();
+        let pickups = apply_collectible_snapshot(
+            &mut self.collectibles_seeded,
+            &mut self.live_found_counts,
+            &mut self.live_found_dirty,
+            counts,
+        );
+        // Proximity matching uses the scan-time player position; at driving
+        // speed that is too far from the pickup, so leave those to exact hashes.
+        if out.proximity_ok {
+            for key in pickups {
+                let meta_ptr = new_metas
+                    .iter()
+                    .find(|&&(k, _)| k == key)
+                    .map(|&(_, mp)| mp)
+                    .unwrap_or(0);
+                let (meta_30, meta_38) = self.read_meta_cats(meta_ptr);
+                self.pending_pickups.push(LivePickup {
+                    hash: key,
+                    meta_30,
+                    meta_38,
+                    x: px,
+                    y: py,
+                });
+            }
+        }
+    }
+
+    /// Drain finished background scans without blocking.
+    fn drain_scan_results(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        while let Ok(result) = self.scan_rx.try_recv() {
+            match result {
+                ScanResult::Attach(outcome) => {
+                    self.attach_in_flight = false;
+                    self.last_proc_scan = Some(now);
+                    changed |= self.apply_attach_outcome(outcome);
+                }
+                ScanResult::Collectibles(outcome) => self.apply_collectible_outcome(outcome),
+            }
+        }
+        changed
+    }
+
+    fn start_collectible_scan(&mut self, px: f64, py: f64) {
+        let Some(handle) = self.proc_handle.clone() else { return; };
+        let gen = self.scan_gen;
+        let proximity_ok = self
+            .last_collectible_scan_player
+            .is_none_or(|(lx, ly)| (px - lx).hypot(py - ly) <= 25.0);
+        self.last_collectible_scan_player = Some((px, py));
+        self.collectible_scan_in_flight = gen;
+        let tx = self.scan_tx.clone();
+        let mut job = CollectibleScanJob {
+            gen,
+            handle,
+            game_base: self.game_base,
+            vtable_kind: std::mem::take(&mut self.vtable_kind),
+            scan_pos: (px, py),
+            proximity_ok,
+        };
+        std::thread::spawn(move || {
+            let snapshot = scan_live_collectibles(job.handle.0, job.game_base, &mut job.vtable_kind);
+            let _ = tx.send(ScanResult::Collectibles(CollectibleScanOutcome {
+                gen: job.gen,
+                vtable_kind: job.vtable_kind,
+                snapshot,
+                scan_pos: job.scan_pos,
+                proximity_ok: job.proximity_ok,
+            }));
+        });
+    }
+
     /// Poll live player position (every call) and latest save header (every 3s).
     /// Returns `true` if any visible live/save state changed and the UI should repaint.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         let now = Instant::now();
+        changed |= self.drain_scan_results(now);
 
-        // 1. Live larp.exe telemetry
-        if self.proc_handle.is_null() {
+        // 1. Live larp.exe telemetry. Attaching (process scan + PE header walk) and the
+        // 1.5 s collectible table walk run on worker threads; the UI thread only does
+        // the two small player and camera reads here.
+        if self.proc_handle.is_none() {
             if self.last_proc_scan.map_or(true, |t| now.duration_since(t) >= Duration::from_secs(2)) {
-                self.last_proc_scan = Some(now);
-                let prev_denied = self.access_denied;
-                if self.try_attach() || self.access_denied != prev_denied {
-                    changed = true;
-                }
+                self.start_attach_scan();
             }
         }
 
-        if !self.proc_handle.is_null() {
+        if self.proc_handle.is_some() {
             match self.read_live_player() {
                 ReadStatus::Ok(p) => {
                     let moved = match &self.player {
@@ -307,46 +498,12 @@ impl LiveTracker {
                         self.player = Some(p);
                         changed = true;
                     }
-                    if self.last_collectible_scan.map_or(true, |t| now.duration_since(t) >= Duration::from_millis(1500)) {
+                    let scan_due = self
+                        .last_collectible_scan
+                        .map_or(true, |t| now.duration_since(t) >= Duration::from_millis(1500));
+                    if scan_due && self.collectible_scan_in_flight == 0 {
                         self.last_collectible_scan = Some(now);
-                        let proximity_ok = self
-                            .last_collectible_scan_player
-                            .is_none_or(|(lx, ly)| (px - lx).hypot(py - ly) <= 25.0);
-                        self.last_collectible_scan_player = Some((px, py));
-                        if let Some(snapshot) = self.read_live_collectibles() {
-                            let new_metas: Vec<(u32, u64)> = snapshot
-                                .iter()
-                                .filter(|(&k, &(c, _))| c > self.live_found_counts.get(&k).copied().unwrap_or(0))
-                                .map(|(&k, &(_, meta_ptr))| (k, meta_ptr))
-                                .collect();
-                            let counts: HashMap<u32, u32> =
-                                snapshot.into_iter().map(|(k, (c, _))| (k, c)).collect();
-                            let pickups = apply_collectible_snapshot(
-                                &mut self.collectibles_seeded,
-                                &mut self.live_found_counts,
-                                &mut self.live_found_dirty,
-                                counts,
-                            );
-                            // Proximity matching uses the scan-time player position; at driving
-                            // speed that is too far from the pickup, so leave those to exact hashes.
-                            if proximity_ok {
-                                for key in pickups {
-                                    let meta_ptr = new_metas
-                                        .iter()
-                                        .find(|&&(k, _)| k == key)
-                                        .map(|&(_, mp)| mp)
-                                        .unwrap_or(0);
-                                    let (meta_30, meta_38) = self.read_meta_cats(meta_ptr);
-                                    self.pending_pickups.push(LivePickup {
-                                        hash: key,
-                                        meta_30,
-                                        meta_38,
-                                        x: px,
-                                        y: py,
-                                    });
-                                }
-                            }
-                        }
+                        self.start_collectible_scan(px, py);
                     }
                 }
                 ReadStatus::NotInPlay => {
@@ -362,7 +519,7 @@ impl LiveTracker {
                     changed = true;
                 }
             }
-            if !self.proc_handle.is_null() {
+            if self.proc_handle.is_some() {
                 let sample = self.read_memory_cam_fwd();
                 changed |= self.apply_memory_cam_sample(sample);
             }
@@ -460,14 +617,7 @@ impl LiveTracker {
 
     /// Persist the in-game Fastest GPS toggle so `gtavimap_route.asi` picks it up live.
     pub fn write_fastest_gps_setting(&self, enabled: bool) -> std::io::Result<()> {
-        let body = if enabled { "1\n" } else { "0\n" };
-        let tmp = self.route_cfg_file.with_extension("tmp");
-        fs::write(&tmp, body)?;
-        if fs::rename(&tmp, &self.route_cfg_file).is_err() {
-            let _ = fs::remove_file(&tmp);
-            fs::write(&self.route_cfg_file, body)?;
-        }
-        Ok(())
+        write_atomic(&self.route_cfg_file, if enabled { "1\n" } else { "0\n" })
     }
 
     /// Send a direct waypoint set or clear command to `gtavimap_route.asi`.
@@ -497,13 +647,7 @@ impl LiveTracker {
         } else {
             format!("{seq} set {gx:.1} {gy:.1}\n")
         };
-        let tmp = self.waypoint_cmd_file.with_extension("tmp");
-        fs::write(&tmp, &body)?;
-        if fs::rename(&tmp, &self.waypoint_cmd_file).is_err() {
-            let _ = fs::remove_file(&tmp);
-            fs::write(&self.waypoint_cmd_file, &body)?;
-        }
-        Ok(())
+        write_atomic(&self.waypoint_cmd_file, &body)
     }
 
     #[cfg(test)]
@@ -565,14 +709,8 @@ impl LiveTracker {
         if let Some(r) = self.larp_root.as_ref() {
             roots.push(r.clone());
         }
-        for p in [r"C:\Games\Vodka", r"D:\Games\Vodka", r"D:\Games\Larp", r"C:\Games\Larp"] {
-            roots.push(PathBuf::from(p));
-        }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let l = PathBuf::from(local);
-            roots.push(l.join("larp"));
-            roots.push(l.join("vodka"));
-        }
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        roots.extend(default_runner_roots(local.as_deref()));
         roots
     }
 
@@ -626,13 +764,7 @@ impl LiveTracker {
             if fs::read_to_string(&path).ok().as_deref() == Some(body.as_str()) {
                 continue;
             }
-            let tmp = path.with_extension("tmp");
-            if fs::write(&tmp, &body).is_ok() {
-                if fs::rename(&tmp, &path).is_err() {
-                    let _ = fs::remove_file(&tmp);
-                    let _ = fs::write(&path, &body);
-                }
-            }
+            let _ = write_atomic(&path, &body);
         }
     }
 
@@ -658,81 +790,14 @@ impl LiveTracker {
             .find(|p| p.is_file())
     }
 
-    fn try_attach(&mut self) -> bool {
-        let Some((pid, exe_name)) = find_game_process(self.watch_exe.as_deref()) else {
-            self.access_denied = false;
-            return false;
-        };
-        let handle = unsafe {
-            let h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, 0, pid);
-            if h.is_null() || h == INVALID_HANDLE_VALUE {
-                OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-            } else {
-                h
-            }
-        };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            self.access_denied = unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
-            return false;
-        }
-        self.access_denied = false;
-        let exe_path = query_process_path(handle);
-        let root = exe_path
-            .as_deref()
-            .and_then(resolve_root_from_exe)
-            .or_else(|| self.larp_root.clone());
-
-        // 1. Try LarpCity's logs/play.log first, but verify the logged base against live memory
-        //    so a stale log from an earlier run never pins a dead address.
-        let from_log = root.as_deref().and_then(|r| {
-            let log_path = r.join("logs").join("play.log");
-            let log_txt = read_prefix_utf8(&log_path, 8192).ok()?;
-            let parsed = parse_play_log(&log_txt)?;
-            verify_game_base(handle, parsed.mapped_base).then_some(parsed)
-        });
-
-        // 2. Fallback (required for VODKA and stale/missing logs):
-        //    scan the target process's virtual memory for the mapped GTA VI 1.0.2.1 PE image.
-        let (mapped_base, title_id) = if let Some(parsed) = from_log {
-            (parsed.mapped_base, parsed.title_id)
-        } else if let Some(base) = find_game_base_in_memory(handle, pid) {
-            (base, "7952987A".to_string())
-        } else {
-            unsafe { CloseHandle(handle) };
-            return false;
-        };
-
-        self.proc_handle = handle;
-        self.pid = pid;
-        self.exe_name = exe_name;
-        self.game_base = mapped_base;
-        self.title_id = title_id;
-        if let Some(r) = root {
-            self.larp_root = Some(r);
-        }
-        self.game_running = true;
-        self.session_started_at = Some(process_start_time(handle).unwrap_or_else(SystemTime::now));
-        true
-    }
-
     fn read_mem(&self, addr: usize, buf: &mut [u8]) -> bool {
-        let mut read_n: usize = 0;
-        let ok = unsafe {
-            ReadProcessMemory(
-                self.proc_handle,
-                addr as *const _,
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                &mut read_n,
-            )
-        };
-        ok != 0 && read_n == buf.len()
+        read_mem_at(self.handle(), addr, buf)
     }
 
     /// Fast read-only sample of the player position and direct camera heading,
     /// used by the display-refresh present loop. Heavy scans stay in `poll`.
     pub fn sample_motion(&self) -> Option<MotionSample> {
-        if self.proc_handle.is_null() {
+        if self.proc_handle.is_none() {
             return None;
         }
         let ReadStatus::Ok(p) = self.read_live_player() else { return None; };
@@ -745,7 +810,7 @@ impl LiveTracker {
 
     /// Read the final rendered camera basis directly from game memory (60 Hz).
     fn read_memory_cam_fwd(&self) -> Option<(f64, f64)> {
-        if self.proc_handle.is_null() {
+        if self.proc_handle.is_none() {
             return None;
         }
         let addr = self.game_base.checked_add(FINAL_RENDERED_CAM_BASIS_RVA)?;
@@ -780,8 +845,7 @@ impl LiveTracker {
     }
 
     fn read_u64(&self, addr: usize) -> Option<u64> {
-        let mut b = [0u8; 8];
-        self.read_mem(addr, &mut b).then(|| u64::from_le_bytes(b))
+        read_u64_at(self.handle(), addr)
     }
 
     fn read_live_player(&self) -> ReadStatus {
@@ -790,7 +854,7 @@ impl LiveTracker {
         };
         let Some(player_ptr) = self.read_u64(addr) else {
             // Confirm whether the process actually exited or game_base wasn't mapped yet.
-            return if process_is_alive(self.proc_handle) {
+            return if process_is_alive(self.handle()) {
                 ReadStatus::NotInPlay
             } else {
                 ReadStatus::ProcessGone
@@ -816,73 +880,6 @@ impl LiveTracker {
         ReadStatus::NotInPlay
     }
 
-    /// Walk `CCollectableManager`'s live `atMap` hash table in `larp.exe` RAM (read-only).
-    /// Returns `hash -> (found_count, metadata_ptr)` for every collectible currently marked found.
-    fn read_live_collectibles(&mut self) -> Option<HashMap<u32, (u32, u64)>> {
-        let mgr_addr = self.game_base.checked_add(COLLECTABLE_MGR_RVA)?;
-        let mgr_ptr = self.read_u64(mgr_addr)?;
-        if !ptr_ok(mgr_ptr) {
-            return None;
-        }
-        let mut mgr_hdr = [0u8; 0x58];
-        if !self.read_mem(mgr_ptr as usize, &mut mgr_hdr) {
-            return None;
-        }
-        let buckets_ptr = u64::from_le_bytes(mgr_hdr[0x48..0x50].try_into().ok()?);
-        let bucket_count = u32::from_le_bytes(mgr_hdr[0x50..0x54].try_into().ok()?) as usize;
-        if !ptr_ok(buckets_ptr) || bucket_count == 0 || bucket_count > 65536 {
-            return None;
-        }
-        let mut btable = vec![0u8; bucket_count * 8];
-        if !self.read_mem(buckets_ptr as usize, &mut btable) {
-            return None;
-        }
-
-        let mut found = HashMap::new();
-        let mut node_buf = [0u8; 24];
-        let mut obj_buf = [0u8; 0x30];
-        let mut total_nodes = 0u32;
-        for chunk in btable.chunks_exact(8) {
-            let mut node = u64::from_le_bytes(chunk.try_into().unwrap());
-            let mut guard = 0u32;
-            while ptr_ok(node) && guard < 64 {
-                total_nodes += 1;
-                if total_nodes > 8192 {
-                    return None;
-                }
-                if !self.read_mem(node as usize, &mut node_buf) {
-                    // Partial snapshot: the caller must keep its old baseline,
-                    // or missing entries look like un-collect then re-collect.
-                    return None;
-                }
-                let key = u32::from_le_bytes(node_buf[0..4].try_into().unwrap());
-                let val = u64::from_le_bytes(node_buf[8..16].try_into().unwrap());
-                let next = u64::from_le_bytes(node_buf[16..24].try_into().unwrap());
-                if ptr_ok(val) {
-                    if !self.read_mem(val as usize, &mut obj_buf) {
-                        return None;
-                    }
-                    let vt = u64::from_le_bytes(obj_buf[0..8].try_into().unwrap());
-                    let kind = self.classify_collectable_vtable(vt)?;
-                    let cnt = collectable_found_count(kind, &obj_buf);
-                    if cnt > 0 {
-                        let meta_ptr = u64::from_le_bytes(obj_buf[8..16].try_into().unwrap());
-                        found.insert(key, (cnt, meta_ptr));
-                    }
-                } else if val != 0 {
-                    return None;
-                }
-                node = next;
-                guard += 1;
-            }
-            if node != 0 {
-                // Chain too long or a garbage non-null pointer: snapshot would be partial.
-                return None;
-            }
-        }
-        Some(found)
-    }
-
     fn read_meta_cats(&self, meta_ptr: u64) -> (u32, u32) {
         if !ptr_ok(meta_ptr) {
             return (0, 0);
@@ -896,27 +893,224 @@ impl LiveTracker {
             u32::from_le_bytes(buf[8..12].try_into().unwrap()),
         )
     }
+}
 
-    fn classify_collectable_vtable(&mut self, vt: u64) -> Option<u8> {
-        if let Some(&k) = self.vtable_kind.get(&vt) {
-            return Some(k);
+fn read_mem_at(handle: HANDLE, addr: usize, buf: &mut [u8]) -> bool {
+    let mut read_n: usize = 0;
+    let ok = unsafe {
+        ReadProcessMemory(
+            handle,
+            addr as *const _,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut read_n,
+        )
+    };
+    ok != 0 && read_n == buf.len()
+}
+
+fn read_u64_at(handle: HANDLE, addr: usize) -> Option<u64> {
+    let mut b = [0u8; 8];
+    read_mem_at(handle, addr, &mut b).then(|| u64::from_le_bytes(b))
+}
+
+/// Walk `CCollectableManager`'s live `atMap` hash table in the game process (read-only).
+/// Returns `hash -> (found_count, metadata_ptr)` for every collectible currently marked found.
+/// Runs on a worker thread; `vtable_kind` is the caller's vtable classification cache.
+fn scan_live_collectibles(
+    handle: HANDLE,
+    game_base: usize,
+    vtable_kind: &mut HashMap<u64, u8>,
+) -> Option<HashMap<u32, (u32, u64)>> {
+    let mgr_addr = game_base.checked_add(COLLECTABLE_MGR_RVA)?;
+    let mgr_ptr = read_u64_at(handle, mgr_addr)?;
+    if !ptr_ok(mgr_ptr) {
+        return None;
+    }
+    let mut mgr_hdr = [0u8; 0x58];
+    if !read_mem_at(handle, mgr_ptr as usize, &mut mgr_hdr) {
+        return None;
+    }
+    let buckets_ptr = u64::from_le_bytes(mgr_hdr[0x48..0x50].try_into().ok()?);
+    let bucket_count = u32::from_le_bytes(mgr_hdr[0x50..0x54].try_into().ok()?) as usize;
+    if !ptr_ok(buckets_ptr) || bucket_count == 0 || bucket_count > 65536 {
+        return None;
+    }
+    let mut btable = vec![0u8; bucket_count * 8];
+    if !read_mem_at(handle, buckets_ptr as usize, &mut btable) {
+        return None;
+    }
+
+    let mut found = HashMap::new();
+    let mut node_buf = [0u8; 24];
+    let mut obj_buf = [0u8; 0x30];
+    let mut total_nodes = 0u32;
+    for chunk in btable.chunks_exact(8) {
+        let mut node = u64::from_le_bytes(chunk.try_into().unwrap());
+        let mut guard = 0u32;
+        while ptr_ok(node) && guard < 64 {
+            total_nodes += 1;
+            if total_nodes > 8192 {
+                return None;
+            }
+            if !read_mem_at(handle, node as usize, &mut node_buf) {
+                // Partial snapshot: the caller must keep its old baseline,
+                // or missing entries look like un-collect then re-collect.
+                return None;
+            }
+            let key = u32::from_le_bytes(node_buf[0..4].try_into().unwrap());
+            let val = u64::from_le_bytes(node_buf[8..16].try_into().unwrap());
+            let next = u64::from_le_bytes(node_buf[16..24].try_into().unwrap());
+            if ptr_ok(val) {
+                if !read_mem_at(handle, val as usize, &mut obj_buf) {
+                    return None;
+                }
+                let vt = u64::from_le_bytes(obj_buf[0..8].try_into().unwrap());
+                let kind = classify_collectable_vtable(handle, vtable_kind, vt)?;
+                let cnt = collectable_found_count(kind, &obj_buf);
+                if cnt > 0 {
+                    let meta_ptr = u64::from_le_bytes(obj_buf[8..16].try_into().unwrap());
+                    found.insert(key, (cnt, meta_ptr));
+                }
+            } else if val != 0 {
+                return None;
+            }
+            node = next;
+            guard += 1;
         }
-        if !ptr_ok(vt) {
+        if node != 0 {
+            // Chain too long or a garbage non-null pointer: snapshot would be partial.
             return None;
         }
-        let fn_ptr = self.read_u64((vt as usize).wrapping_add(0x20))?;
-        if !ptr_ok(fn_ptr) {
-            return None;
+    }
+    Some(found)
+}
+
+fn classify_collectable_vtable(handle: HANDLE, cache: &mut HashMap<u64, u8>, vt: u64) -> Option<u8> {
+    if let Some(&k) = cache.get(&vt) {
+        return Some(k);
+    }
+    if !ptr_ok(vt) {
+        return None;
+    }
+    let fn_ptr = read_u64_at(handle, (vt as usize).wrapping_add(0x20))?;
+    if !ptr_ok(fn_ptr) {
+        return None;
+    }
+    let mut stub = [0u8; 4];
+    if !read_mem_at(handle, fn_ptr as usize, &mut stub) {
+        return None;
+    }
+    let kind = classify_get_num_found_stub(&stub);
+    if cache.len() < 1024 {
+        cache.insert(vt, kind);
+    }
+    Some(kind)
+}
+
+/// Write through `<path>.tmp` + rename so a game-side reader never sees a torn file;
+/// falls back to a direct write if the rename is blocked.
+fn write_atomic(path: &Path, body: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, body)?;
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        fs::write(path, body)?;
+    }
+    Ok(())
+}
+
+/// Runner folders checked for VODKA / LarpCity installs (data, scripts, plugins).
+const COMMON_RUNNER_ROOTS: [&str; 4] = [
+    r"C:\Games\Vodka",
+    r"D:\Games\Vodka",
+    r"D:\Games\Larp",
+    r"C:\Games\Larp",
+];
+
+fn default_runner_roots(local: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = COMMON_RUNNER_ROOTS.iter().map(PathBuf::from).collect();
+    if let Some(l) = local {
+        roots.push(l.join("larp"));
+        roots.push(l.join("vodka"));
+    }
+    roots
+}
+
+fn has_game_data(root: &Path) -> bool {
+    root.join("data").join("7952987A").exists()
+}
+
+/// First candidate folder that holds the game's `data\7952987A` save tree.
+fn find_first_game_root(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    candidates.into_iter().find(|p| has_game_data(p))
+}
+
+/// Find the runner process, open it, and resolve the game image base. Runs on a
+/// worker thread (attaching walks the process list and, without a valid play.log,
+/// scans the game's address space for the 1.0.2.1 PE image).
+fn attach_game(watch_exe: Option<&str>, larp_root: Option<&Path>) -> AttachOutcome {
+    let Some((pid, exe_name)) = find_game_process(watch_exe) else {
+        return AttachOutcome {
+            game: None,
+            access_denied: false,
+        };
+    };
+    let handle = unsafe {
+        let h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, 0, pid);
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        } else {
+            h
         }
-        let mut stub = [0u8; 4];
-        if !self.read_mem(fn_ptr as usize, &mut stub) {
-            return None;
-        }
-        let kind = classify_get_num_found_stub(&stub);
-        if self.vtable_kind.len() < 1024 {
-            self.vtable_kind.insert(vt, kind);
-        }
-        Some(kind)
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return AttachOutcome {
+            game: None,
+            access_denied: unsafe { GetLastError() } == ERROR_ACCESS_DENIED,
+        };
+    }
+    // Owns the handle from here on; early returns below close it.
+    let handle = Arc::new(ProcessHandle(handle));
+    let exe_path = query_process_path(handle.0);
+    let root = exe_path
+        .as_deref()
+        .and_then(resolve_root_from_exe)
+        .or_else(|| larp_root.map(Path::to_path_buf));
+
+    // 1. Try LarpCity's logs/play.log first, but verify the logged base against live memory
+    //    so a stale log from an earlier run never pins a dead address.
+    let from_log = root.as_deref().and_then(|r| {
+        let log_path = r.join("logs").join("play.log");
+        let log_txt = read_prefix_utf8(&log_path, 8192).ok()?;
+        let parsed = parse_play_log(&log_txt)?;
+        verify_game_base(handle.0, parsed.mapped_base).then_some(parsed)
+    });
+
+    // 2. Fallback (required for VODKA and stale/missing logs):
+    //    scan the target process's virtual memory for the mapped GTA VI 1.0.2.1 PE image.
+    let (mapped_base, title_id) = if let Some(parsed) = from_log {
+        (parsed.mapped_base, parsed.title_id)
+    } else if let Some(base) = find_game_base_in_memory(handle.0, pid) {
+        (base, "7952987A".to_string())
+    } else {
+        return AttachOutcome {
+            game: None,
+            access_denied: false,
+        };
+    };
+    let session_started_at = process_start_time(handle.0).unwrap_or_else(SystemTime::now);
+    AttachOutcome {
+        game: Some(AttachedGame {
+            pid,
+            exe_name,
+            game_base: mapped_base,
+            title_id,
+            root,
+            session_started_at,
+            handle,
+        }),
+        access_denied: false,
     }
 }
 
@@ -2094,7 +2288,7 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         t.game_running = true;
         t.access_denied = true;
         t.detach();
-        assert!(t.proc_handle.is_null());
+        assert!(t.proc_handle.is_none());
         assert_eq!(t.pid, 0);
         assert!(t.exe_name.is_empty());
         assert_eq!(t.game_base, 0);
@@ -2111,6 +2305,98 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert!(!t.live_found_dirty);
         assert!(!t.game_running);
         assert!(!t.access_denied);
+    }
+
+    #[test]
+    fn default_runner_roots_cover_documented_folders_and_pick_first_with_game_data() {
+        let local = Path::new(r"L:\LocalAppData");
+        let roots = default_runner_roots(Some(local));
+        for want in [
+            r"C:\Games\Vodka",
+            r"D:\Games\Vodka",
+            r"D:\Games\Larp",
+            r"C:\Games\Larp",
+            r"L:\LocalAppData\larp",
+            r"L:\LocalAppData\vodka",
+        ] {
+            assert!(roots.contains(&PathBuf::from(want)), "missing {want}");
+        }
+        assert!(!default_runner_roots(None).iter().any(|p| p.starts_with(r"L:")));
+
+        let base = std::env::temp_dir().join(format!("gtavimap_roots_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let empty = base.join("empty");
+        let vodka = base.join("vodka");
+        fs::create_dir_all(&empty).unwrap();
+        fs::create_dir_all(vodka.join("data").join("7952987A")).unwrap();
+        let found = find_first_game_root(vec![empty.clone(), vodka.clone()]);
+        assert_eq!(found, Some(vodka.clone()));
+        assert_eq!(find_first_game_root(vec![empty]), None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn attach_outcome_populates_fields_and_stale_collectible_results_are_dropped() {
+        let mut t = LiveTracker::new();
+        // A null handle holder is enough for the state-only checks below (Drop skips null).
+        let fake_handle = || Arc::new(ProcessHandle(ptr::null_mut()));
+        assert!(t.apply_attach_outcome(AttachOutcome {
+            game: Some(AttachedGame {
+                handle: fake_handle(),
+                pid: 4242,
+                exe_name: "vodka.exe".into(),
+                game_base: 0x7FF6_0000_0000,
+                title_id: "7952987A".into(),
+                root: Some(PathBuf::from(r"C:\Games\Vodka")),
+                session_started_at: SystemTime::UNIX_EPOCH,
+            }),
+            access_denied: false,
+        }));
+        assert_eq!(t.pid, 4242);
+        assert_eq!(t.exe_name, "vodka.exe");
+        assert_eq!(t.game_base, 0x7FF6_0000_0000);
+        assert_eq!(t.larp_root.as_deref(), Some(Path::new(r"C:\Games\Vodka")));
+        assert!(t.game_running && !t.access_denied);
+        assert_eq!(t.session_started_at, Some(SystemTime::UNIX_EPOCH));
+        assert_eq!(t.handle(), ptr::null_mut());
+
+        let gen = t.scan_gen;
+        t.collectibles_seeded = true;
+        t.live_found_counts.insert(7, 1);
+        t.collectible_scan_in_flight = gen;
+        t.vtable_kind.insert(0x1111, 2);
+
+        // Current-generation snapshot: new count becomes a pending pickup at the scan-time position.
+        t.apply_collectible_outcome(CollectibleScanOutcome {
+            gen,
+            vtable_kind: HashMap::from([(0x2222, 1)]),
+            snapshot: Some(HashMap::from([(7, (2, 0x1000))])),
+            scan_pos: (1.0, 2.0),
+            proximity_ok: true,
+        });
+        assert_eq!(t.collectible_scan_in_flight, 0);
+        assert_eq!(t.live_found_counts.get(&7), Some(&2));
+        assert!(t.live_found_dirty);
+        assert_eq!(t.vtable_kind, HashMap::from([(0x2222, 1)]));
+        assert_eq!(
+            t.pending_pickups,
+            vec![LivePickup { hash: 7, meta_30: 0, meta_38: 0, x: 1.0, y: 2.0 }]
+        );
+
+        // A late result from an earlier generation (after detach) must be ignored.
+        t.detach();
+        let stale_gen = gen;
+        assert_ne!(t.scan_gen, stale_gen);
+        t.apply_collectible_outcome(CollectibleScanOutcome {
+            gen: stale_gen,
+            vtable_kind: HashMap::from([(0x3333, 1)]),
+            snapshot: Some(HashMap::from([(7, (99, 0x1000))])),
+            scan_pos: (0.0, 0.0),
+            proximity_ok: true,
+        });
+        assert!(t.live_found_counts.is_empty(), "stale snapshot must not refill counts after detach");
+        assert!(t.vtable_kind.is_empty());
+        assert!(t.pending_pickups.is_empty());
     }
 
     #[test]

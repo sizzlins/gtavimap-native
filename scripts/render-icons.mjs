@@ -37,6 +37,8 @@ async function loadIconsSource() {
   return res.text();
 }
 
+// Upstream icons.js is JavaScript and is executed below. CI runs this script
+// only in the credential-free build job, and only assets/icons.webp leaves it.
 const src = await loadIconsSource();
 const window = {};
 new Function("window", src)(window);

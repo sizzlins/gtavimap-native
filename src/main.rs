@@ -16,8 +16,8 @@ use coords::{
 };
 use data::{
     is_permanent_category, load_map_data, migrate_enabled_categories, next_default_preset_name,
-    upsert_category_preset, CategoryPreset, CustomPin, LoadQa, MapData, UserProgress,
-    MAX_CUSTOM_PINS,
+    parked_enabled_categories, upsert_category_preset, CategoryPreset, CustomPin, LoadQa, MapData,
+    UserProgress, MAX_CUSTOM_PINS,
 };
 use http::HttpClient;
 use live::{ram_category_matches, LivePlayer, LiveTracker, LiveWishlistCar};
@@ -54,6 +54,7 @@ const WM_TILE_READY: u32 = WM_APP + 1;
 const WM_DATA_READY: u32 = WM_APP + 2;
 const WM_SAVE_SYNC: u32 = WM_APP + 3;
 const WM_BRIDGE_READY: u32 = WM_APP + 4;
+const WM_UPDATE_READY: u32 = WM_APP + 5;
 const IDT_LIVE_POLL: usize = 1;
 
 const IDC_SEARCH_EDIT: isize = 101;
@@ -225,6 +226,8 @@ struct PendingSaveSync {
     wishlist: Option<WishlistSaveState>,
     /// The save stamp that actually decoded successfully, if any.
     synced: Option<(PathBuf, SystemTime)>,
+    /// The save stamp whose decode attempt failed, if any.
+    failed: Option<(PathBuf, SystemTime)>,
 }
 
 fn save_summary_text(s: &SaveSummary) -> String {
@@ -799,6 +802,10 @@ struct AppState {
     collected: HashSet<String>,
     save_synced: HashSet<String>,
     enabled_cats: HashSet<String>,
+    /// Saved category keys missing from the current upstream dataset (partial
+    /// or renamed data). Kept out of the visible selection but still saved, and
+    /// merged back if the category returns.
+    parked_cats: HashSet<String>,
     /// Previous category selection captured before a bulk change (All/None/Collectibles/Solo/Preset).
     prev_enabled_cats: Option<HashSet<String>>,
     category_presets: Vec<CategoryPreset>,
@@ -845,10 +852,16 @@ struct AppState {
     seen_star_reminder: bool,
     declined_mod_install: bool,
     declined_mod_version: Option<String>,
+    skipped_update: Option<String>,
     onboarding_rev: u32,
     install_targets: Vec<PathBuf>,
     install_yes_btn: Option<BtnRect>,
     install_no_btn: Option<BtnRect>,
+    update_slot: Arc<Mutex<Option<String>>>,
+    pending_update: Option<String>,
+    update_yes_btn: Option<BtnRect>,
+    update_no_btn: Option<BtnRect>,
+    update_install_approved: bool,
     pending_bulk_action: Option<u32>,
     bulk_yes_btn: Option<BtnRect>,
     bulk_no_btn: Option<BtnRect>,
@@ -864,7 +877,8 @@ struct AppState {
     save_sync_in_flight: bool,
     bridge_init_in_flight: bool,
     bridge_init_recheck: bool,
-    save_sync_retry_at: Option<Instant>,
+    /// Save stamp whose decode failed; it is not retried until the save file changes.
+    save_sync_failed: Option<(PathBuf, SystemTime)>,
     save_summary: Option<SaveSummary>,
     save_blocked: bool,
     load_warning: Option<String>,
@@ -966,7 +980,6 @@ impl AppState {
         (x, t.slider_y, (self.sidebar_w() - x - self.scaled(8)).max(self.scaled(40)), t.slider_h)
     }
 
-    /// Recreate the UI fonts at a new scale and repaint everything through it.
     /// Recreate the three UI fonts at the current text × DPI scale.
     unsafe fn refresh_fonts(&mut self) {
         let s = self.text_scale * self.dpi_scale;
@@ -978,6 +991,9 @@ impl AppState {
         self.font_regular = regular;
         self.font_bold = bold;
         self.font_small = small;
+        // Drop the cached sidebar bitmap first: its DC still has the old fonts selected,
+        // and DeleteObject fails on a font that is selected into a DC.
+        self.rows_cache = None;
         // Reassign the EDIT control's font before deleting the old HFONT.
         SendMessageW(self.search_hwnd, WM_SETFONT, self.font_regular as WPARAM, 1);
         DeleteObject(old_regular);
@@ -1438,7 +1454,9 @@ impl AppState {
         }
         let p = UserProgress {
             collected: self.collected.clone(),
-            enabled_categories: Some(self.enabled_cats.clone()),
+            // Parked keys (categories missing from the current upstream data) stay
+            // in progress.json so a partial or renamed dataset never erases them.
+            enabled_categories: Some(self.enabled_cats.union(&self.parked_cats).cloned().collect()),
             hide_collected: self.hide_collected,
             night_mode: self.night_mode,
             center_u: Some(self.cam.center_u),
@@ -1472,6 +1490,7 @@ impl AppState {
             wishlist_over_game: self.wishlist_over_game,
             wishlist_snooze_seq: self.wishlist_snooze_seq,
             watch_exe: self.watch_exe.clone(),
+            skipped_update: self.skipped_update.clone(),
         };
         if let Err(e) = p.save(&self.progress_path) {
             self.loading_msg = format!("Progress save failed: {e}");
@@ -1704,6 +1723,39 @@ impl AppState {
         self.invalidate();
     }
 
+    fn apply_update_checked(&mut self) {
+        if let Some(tag) = self.update_slot.lock().unwrap().take() {
+            self.pending_update = Some(tag);
+            self.invalidate();
+        }
+    }
+
+    fn accept_update(&mut self) {
+        if let Some(tag) = self.pending_update.take() {
+            self.update_install_approved = true;
+            self.update_yes_btn = None;
+            self.update_no_btn = None;
+            self.loading_msg = format!("GTAVIMap v{tag} will install when you exit");
+            self.invalidate();
+        }
+    }
+
+    fn decline_update(&mut self) {
+        if let Some(tag) = self.pending_update.take() {
+            self.update_install_approved = false;
+            self.update_yes_btn = None;
+            self.update_no_btn = None;
+            self.skipped_update = Some(tag.clone());
+            if let Ok(exe) = std::env::current_exe() {
+                update::discard_staged(&exe);
+            }
+            self.save_progress();
+            self.loading_msg =
+                format!("Update skipped; v{tag} will not be offered again unless a newer release appears");
+            self.invalidate();
+        }
+    }
+
     fn dismiss_follow_tip(&mut self) {
         if self.show_follow_tip || self.tip_step.is_some() {
             let step = self.tip_step;
@@ -1922,14 +1974,20 @@ impl AppState {
                 let total_markers = map_data.markers.len();
                 let total_cats = map_data.categories.len();
                 // Expand pre-v0.4.0 parent keys (weapon/other/vehicle/gang) once.
+                // Keys missing from this dataset are parked, not dropped, and merged
+                // back in automatically if upstream returns them later.
                 let legacy_cats = !self.categories_migrated;
-                let migrated = migrate_enabled_categories(
-                    &self.enabled_cats,
+                let mut saved = self.enabled_cats.clone();
+                saved.extend(self.parked_cats.iter().cloned());
+                let (migrated, parked) = split_enabled_categories(
+                    &saved,
+                    &self.parked_cats,
                     &map_data.categories,
                     legacy_cats,
                 );
                 let mut progress_dirty = legacy_cats || migrated != self.enabled_cats;
                 self.enabled_cats = migrated;
+                self.parked_cats = parked;
                 self.categories_migrated = true;
                 self.loading_msg = loaded_status_message(
                     total_markers,
@@ -2022,10 +2080,9 @@ impl AppState {
             return;
         };
         let stamp = (s.path.clone(), s.modified);
-        if self.last_synced_save.as_ref() == Some(&stamp) {
-            return;
-        }
-        if self.save_sync_retry_at.is_some_and(|t| Instant::now() < t) {
+        if self.last_synced_save.as_ref() == Some(&stamp)
+            || self.save_sync_failed.as_ref() == Some(&stamp)
+        {
             return;
         }
         let bridge = self.save_bridge.lock().unwrap().clone();
@@ -2037,25 +2094,29 @@ impl AppState {
         let pending_slot = Arc::clone(&self.pending_save_sync);
         let hwnd_val = self.hwnd as isize;
         std::thread::spawn(move || {
-            let outcome = std::fs::read(&stamp.0)
+            let outcome = match std::fs::read(&stamp.0)
                 .ok()
                 .and_then(|raw| read_save_collectibles(&params, &raw).ok())
-                .map(|dec| {
+            {
+                Some(dec) => {
                     let matched = bridge.match_save(&dec);
                     let summary = dec.summary(matched.len());
                     PendingSaveSync {
                         matched,
                         summary: Some(summary),
                         wishlist: Some(dec.wishlist),
-                        synced: Some(stamp.clone()),
+                        synced: Some(stamp),
+                        failed: None,
                     }
-                })
-                .unwrap_or(PendingSaveSync {
+                }
+                None => PendingSaveSync {
                     matched: HashSet::new(),
                     summary: None,
                     wishlist: None,
                     synced: None,
-                });
+                    failed: Some(stamp),
+                },
+            };
             *pending_slot.lock().unwrap() = Some(outcome);
             unsafe {
                 PostMessageW(hwnd_val as HWND, WM_SAVE_SYNC, 0, 0);
@@ -2074,9 +2135,16 @@ impl AppState {
         }
         if let Some(stamp) = outcome.synced.clone() {
             self.last_synced_save = Some(stamp);
-            self.save_sync_retry_at = None;
+            self.save_sync_failed = None;
         } else {
-            self.save_sync_retry_at = Some(Instant::now() + Duration::from_secs(5));
+            // Do not retry the same broken save every few seconds; wait until
+            // the save file actually changes (new write or game patch save).
+            let newly_failed = self.save_sync_failed != outcome.failed;
+            self.save_sync_failed = outcome.failed.clone();
+            if newly_failed {
+                self.loading_msg = "Save sync failed; waiting for the save file to change".into();
+                self.invalidate();
+            }
         }
         let had_summary = outcome.summary.is_some();
         if let Some(summary) = outcome.summary {
@@ -2532,6 +2600,7 @@ impl AppState {
 
     fn apply_bulk_category_action(&mut self, btn_id: u32) {
         self.clear_bulk_confirm();
+        self.parked_cats.clear();
         match btn_id {
             BTN_COLLECTIBLES => {
                 self.prev_enabled_cats = Some(self.enabled_cats.clone());
@@ -2589,6 +2658,16 @@ impl AppState {
                 .wishlist_prompt_rect
                 .is_some_and(|(x0, y0, x1, y1)| x >= x0 && x < x1 && y >= y0 && y < y1)
             {
+                return ClickAction::None;
+            }
+        }
+        if !right_click && self.pending_update.is_some() {
+            if self.update_yes_btn.is_some_and(|b| hit_rect(b, x, y)) {
+                self.accept_update();
+                return ClickAction::None;
+            }
+            if self.update_no_btn.is_some_and(|b| hit_rect(b, x, y)) {
+                self.decline_update();
                 return ClickAction::None;
             }
         }
@@ -2707,6 +2786,7 @@ impl AppState {
                     match *row {
                         ListRow::Category(ci) => {
                             let key = self.data.categories[ci].key.clone();
+                            self.parked_cats.clear();
                             if right_click {
                                 self.prev_enabled_cats = Some(self.enabled_cats.clone());
                                 // Right-click solos category; right-clicking soloed category resets to collectibles.
@@ -3041,7 +3121,6 @@ impl AppState {
                 let gap = self.scaled(6);
                 let max_cw = (mw - self.scaled(16)).max(self.scaled(200));
                 let cw = self.scaled(370).min(max_cw);
-                let inner_w = (cw - pad * 2).max(self.scaled(140));
                 let title = "Install Live Mods Automatically?";
                 let places: Vec<String> = self
                     .install_targets
@@ -3071,46 +3150,19 @@ impl AppState {
                     "Install or update {what} in {} for live tracking, double-click waypoints, Fastest GPS, and Randy's Wish List radar.",
                     places.join(", ")
                 );
-                SelectObject(mem_dc, self.font_bold);
-                let title_h = measure_wrapped_height(mem_dc, title, inner_w).max(self.scaled(18));
-                SelectObject(mem_dc, self.font_small);
-                let body_h = measure_wrapped_height(mem_dc, &body, inner_w).max(self.scaled(28));
-                let ch = pad + title_h + gap + body_h + gap + btn_h + pad;
+                let style = CardStyle {
+                    title_rgb: COL_TEXT,
+                    body_rgb: COL_MUTED,
+                    border_rgb: COL_BTN_ACTIVE,
+                    min_title_h: self.scaled(18),
+                    min_body_h: self.scaled(28),
+                };
+                let ch = consent_card_height(mem_dc, self.font_bold, self.font_small, cw, title, &body, &style, pad, gap, btn_h);
                 let cx = mx + self.scaled(8);
                 let cy = (bottom_card_top - ch).max(my + self.scaled(48));
                 bottom_card_top = cy - self.scaled(8);
-                fill_rect_rgb(mem_dc, cx, cy, cx + cw, cy + ch, 0x111622);
-                frame_rect_rgb(mem_dc, cx, cy, cx + cw, cy + ch, COL_BTN_ACTIVE);
-                SelectObject(mem_dc, self.font_bold);
-                SetTextColor(mem_dc, rgb_to_colorref(COL_TEXT));
-                draw_text_wrapped(mem_dc, title, cx + pad, cy + pad, cx + cw - pad, cy + pad + title_h);
-                SelectObject(mem_dc, self.font_small);
-                SetTextColor(mem_dc, rgb_to_colorref(COL_MUTED));
-                draw_text_wrapped(
-                    mem_dc,
-                    &body,
-                    cx + pad,
-                    cy + pad + title_h + gap,
-                    cx + cw - pad,
-                    cy + pad + title_h + gap + body_h,
-                );
-                let by = cy + ch - pad - btn_h;
-                let yes_btn = BtnRect {
-                    id: 0,
-                    x: cx + pad,
-                    y: by,
-                    w: self.scaled(96),
-                    h: btn_h,
-                    label: "Yes, Install",
-                };
-                let no_btn = BtnRect {
-                    id: 0,
-                    x: yes_btn.x + yes_btn.w + self.scaled(8),
-                    y: by,
-                    w: self.scaled(56),
-                    h: btn_h,
-                    label: "No",
-                };
+                let card = draw_consent_card(mem_dc, self.font_bold, self.font_small, cx, cw, cy, title, &body, &style, pad, gap, btn_h);
+                let (yes_btn, no_btn) = card_buttons(&card, self.scaled(96), self.scaled(56), self.scaled(8), "Yes, Install", "No");
                 draw_button(mem_dc, yes_btn, true, self.font_small);
                 draw_button(mem_dc, no_btn, false, self.font_small);
                 self.install_yes_btn = Some(yes_btn);
@@ -3120,6 +3172,37 @@ impl AppState {
                 self.install_no_btn = None;
             }
 
+            // 2b-i. Explicit consent card for a downloaded and verified app update.
+            if let Some(tag) = self.pending_update.clone() {
+                let pad = self.scaled(10);
+                let btn_h = self.scaled(26);
+                let gap = self.scaled(6);
+                let max_cw = (mw - self.scaled(16)).max(self.scaled(200));
+                let cw = self.scaled(360).min(max_cw);
+                let title = format!("Install GTAVIMap v{tag}?");
+                let body = "Downloaded and SHA-256 verified. It will replace GTAVIMap.exe when you exit.";
+                let style = CardStyle {
+                    title_rgb: COL_TEXT,
+                    body_rgb: COL_MUTED,
+                    border_rgb: COL_BTN_ACTIVE,
+                    min_title_h: self.scaled(18),
+                    min_body_h: self.scaled(28),
+                };
+                let ch = consent_card_height(mem_dc, self.font_bold, self.font_small, cw, &title, body, &style, pad, gap, btn_h);
+                let cx = mx + self.scaled(8);
+                let cy = (bottom_card_top - ch).max(my + self.scaled(48));
+                bottom_card_top = cy - self.scaled(8);
+                let card = draw_consent_card(mem_dc, self.font_bold, self.font_small, cx, cw, cy, &title, body, &style, pad, gap, btn_h);
+                let (yes_btn, no_btn) = card_buttons(&card, self.scaled(80), self.scaled(60), self.scaled(8), "Install", "Skip");
+                draw_button(mem_dc, yes_btn, true, self.font_small);
+                draw_button(mem_dc, no_btn, false, self.font_small);
+                self.update_yes_btn = Some(yes_btn);
+                self.update_no_btn = Some(no_btn);
+            } else {
+                self.update_yes_btn = None;
+                self.update_no_btn = None;
+            }
+
             // 2b-ii. One-time first-open Yes / No card for Randy's Wish List live radar.
             if self.should_show_wishlist_prompt() {
                 let pad = self.scaled(10);
@@ -3127,49 +3210,21 @@ impl AppState {
                 let gap = self.scaled(6);
                 let max_cw = (mw - self.scaled(16)).max(self.scaled(200));
                 let cw = self.scaled(360).min(max_cw);
-                let inner_w = (cw - pad * 2).max(self.scaled(140));
                 let title = "Enable Randy's Wish List Radar?";
                 let body = "Highlights undelivered Wish List cars spawned in your area in-game and opens a mini floating list. Stays hidden until you unlock the mission and turns off once complete.";
-                SelectObject(mem_dc, self.font_bold);
-                let title_h = measure_wrapped_height(mem_dc, title, inner_w).max(self.scaled(18));
-                SelectObject(mem_dc, self.font_small);
-                let body_h = measure_wrapped_height(mem_dc, body, inner_w).max(self.scaled(34));
-                let ch = pad + title_h + gap + body_h + gap + btn_h + pad;
+                let style = CardStyle {
+                    title_rgb: 0xF5B82E,
+                    body_rgb: COL_MUTED,
+                    border_rgb: 0xF5B82E,
+                    min_title_h: self.scaled(18),
+                    min_body_h: self.scaled(34),
+                };
+                let ch = consent_card_height(mem_dc, self.font_bold, self.font_small, cw, title, body, &style, pad, gap, btn_h);
                 let cx = mx + self.scaled(8);
                 let cy = (bottom_card_top - ch).max(my + self.scaled(48));
-                self.wishlist_prompt_rect = Some((cx, cy, cx + cw, cy + ch));
-                fill_rect_rgb(mem_dc, cx, cy, cx + cw, cy + ch, 0x111622);
-                frame_rect_rgb(mem_dc, cx, cy, cx + cw, cy + ch, 0xF5B82E);
-                SelectObject(mem_dc, self.font_bold);
-                SetTextColor(mem_dc, rgb_to_colorref(0xF5B82E));
-                draw_text_wrapped(mem_dc, title, cx + pad, cy + pad, cx + cw - pad, cy + pad + title_h);
-                SelectObject(mem_dc, self.font_small);
-                SetTextColor(mem_dc, rgb_to_colorref(COL_MUTED));
-                draw_text_wrapped(
-                    mem_dc,
-                    body,
-                    cx + pad,
-                    cy + pad + title_h + gap,
-                    cx + cw - pad,
-                    cy + pad + title_h + gap + body_h,
-                );
-                let by = cy + ch - pad - btn_h;
-                let yes_btn = BtnRect {
-                    id: 0,
-                    x: cx + pad,
-                    y: by,
-                    w: self.scaled(76),
-                    h: btn_h,
-                    label: "Yes",
-                };
-                let no_btn = BtnRect {
-                    id: 0,
-                    x: yes_btn.x + yes_btn.w + self.scaled(8),
-                    y: by,
-                    w: self.scaled(76),
-                    h: btn_h,
-                    label: "No",
-                };
+                let card = draw_consent_card(mem_dc, self.font_bold, self.font_small, cx, cw, cy, title, body, &style, pad, gap, btn_h);
+                self.wishlist_prompt_rect = Some((card.x, card.y, card.x + card.w, card.y + card.h));
+                let (yes_btn, no_btn) = card_buttons(&card, self.scaled(76), self.scaled(76), self.scaled(8), "Yes", "No");
                 draw_button(mem_dc, yes_btn, true, self.font_small);
                 draw_button(mem_dc, no_btn, false, self.font_small);
                 self.wishlist_prompt_yes_btn = Some(yes_btn);
@@ -3187,53 +3242,24 @@ impl AppState {
                 let gap = self.scaled(6);
                 let max_cw = (mw - self.scaled(16)).max(self.scaled(200));
                 let cw = self.scaled(320).min(max_cw);
-                let inner_w = (cw - pad * 2).max(self.scaled(140));
                 let title = match act {
                     BTN_COLLECTIBLES => "Show Collectibles Only?",
                     BTN_ALL => "Enable All Categories?",
                     _ => "Hide All Categories?",
                 };
                 let body = "Replace your current category checkboxes? You can undo anytime from Presets.";
-                SelectObject(mem_dc, self.font_bold);
-                let title_h = measure_wrapped_height(mem_dc, title, inner_w).max(self.scaled(18));
-                SelectObject(mem_dc, self.font_small);
-                let body_h = measure_wrapped_height(mem_dc, body, inner_w).max(self.scaled(28));
-                let ch = pad + title_h + gap + body_h + gap + btn_h + pad;
+                let style = CardStyle {
+                    title_rgb: COL_TEXT,
+                    body_rgb: COL_MUTED,
+                    border_rgb: COL_BTN_ACTIVE,
+                    min_title_h: self.scaled(18),
+                    min_body_h: self.scaled(28),
+                };
                 let cx = mx + self.scaled(8);
                 let cy = all_btns_bottom + self.scaled(8);
-                self.bulk_card_rect = Some((cx, cy, cx + cw, cy + ch));
-                fill_rect_rgb(mem_dc, cx, cy, cx + cw, cy + ch, 0x111622);
-                frame_rect_rgb(mem_dc, cx, cy, cx + cw, cy + ch, COL_BTN_ACTIVE);
-                SelectObject(mem_dc, self.font_bold);
-                SetTextColor(mem_dc, rgb_to_colorref(COL_TEXT));
-                draw_text_wrapped(mem_dc, title, cx + pad, cy + pad, cx + cw - pad, cy + pad + title_h);
-                SelectObject(mem_dc, self.font_small);
-                SetTextColor(mem_dc, rgb_to_colorref(COL_MUTED));
-                draw_text_wrapped(
-                    mem_dc,
-                    body,
-                    cx + pad,
-                    cy + pad + title_h + gap,
-                    cx + cw - pad,
-                    cy + pad + title_h + gap + body_h,
-                );
-                let by = cy + ch - pad - btn_h;
-                let yes_btn = BtnRect {
-                    id: 0,
-                    x: cx + pad,
-                    y: by,
-                    w: self.scaled(76),
-                    h: btn_h,
-                    label: "Yes",
-                };
-                let no_btn = BtnRect {
-                    id: 0,
-                    x: yes_btn.x + yes_btn.w + self.scaled(8),
-                    y: by,
-                    w: self.scaled(76),
-                    h: btn_h,
-                    label: "No",
-                };
+                let card = draw_consent_card(mem_dc, self.font_bold, self.font_small, cx, cw, cy, title, body, &style, pad, gap, btn_h);
+                self.bulk_card_rect = Some((card.x, card.y, card.x + card.w, card.y + card.h));
+                let (yes_btn, no_btn) = card_buttons(&card, self.scaled(76), self.scaled(76), self.scaled(8), "Yes", "No");
                 draw_button(mem_dc, yes_btn, true, self.font_small);
                 draw_button(mem_dc, no_btn, false, self.font_small);
                 self.bulk_yes_btn = Some(yes_btn);
@@ -3425,6 +3451,10 @@ impl AppState {
             self.rows_cache = SidebarRowsCache::new(hdc, sw, rows_h, key);
             let cdc = self.rows_cache.as_ref().map_or(ptr::null_mut(), |c| c.dc);
             if !cdc.is_null() {
+                // Fonts selected into this cached DC must be unselected before the
+                // cache is replaced or the app swaps fonts; otherwise the old fonts
+                // stay selected in a DC and DeleteObject cannot free them.
+                let old_font = SelectObject(cdc, self.font_small);
                 fill_rect_rgb(cdc, 0, 0, sw, rows_h, COL_PANEL);
                 // Transparent glyph backgrounds, matching the backbuffer DC's text mode.
                 SetBkMode(cdc, TRANSPARENT as i32);
@@ -3525,6 +3555,7 @@ impl AppState {
                         }
                     }
                 }
+                SelectObject(cdc, old_font);
             }
         }
         if let Some(cdc) = self.rows_cache.as_ref().map(|c| c.dc) {
@@ -3988,6 +4019,109 @@ unsafe fn draw_text_wrapped(hdc: HDC, s: &str, l: i32, t: i32, r: i32, b: i32) {
     DrawTextW(hdc, w.as_ptr(), -1, &mut rc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
 }
 
+/// Colours and minimum text heights for one consent / prompt card.
+struct CardStyle {
+    title_rgb: u32,
+    body_rgb: u32,
+    border_rgb: u32,
+    min_title_h: i32,
+    min_body_h: i32,
+}
+
+struct CardBox {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    pad: i32,
+    btn_y: i32,
+    btn_h: i32,
+}
+
+/// Height the shared card needs; bottom-anchored cards subtract this from their floor.
+#[allow(clippy::too_many_arguments)]
+unsafe fn consent_card_height(
+    hdc: HDC,
+    font_bold: HFONT,
+    font_small: HFONT,
+    w: i32,
+    title: &str,
+    body: &str,
+    style: &CardStyle,
+    pad: i32,
+    gap: i32,
+    btn_h: i32,
+) -> i32 {
+    let inner_w = (w - pad * 2).max(1);
+    SelectObject(hdc, font_bold);
+    let title_h = measure_wrapped_height(hdc, title, inner_w).max(style.min_title_h);
+    SelectObject(hdc, font_small);
+    let body_h = measure_wrapped_height(hdc, body, inner_w).max(style.min_body_h);
+    pad + title_h + gap + body_h + gap + btn_h + pad
+}
+
+/// Paint the shared card (frame, bold title, wrapped body) and return its geometry;
+/// callers draw their own buttons at `btn_y`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_consent_card(
+    hdc: HDC,
+    font_bold: HFONT,
+    font_small: HFONT,
+    x: i32,
+    w: i32,
+    y: i32,
+    title: &str,
+    body: &str,
+    style: &CardStyle,
+    pad: i32,
+    gap: i32,
+    btn_h: i32,
+) -> CardBox {
+    let inner_w = (w - pad * 2).max(1);
+    SelectObject(hdc, font_bold);
+    let title_h = measure_wrapped_height(hdc, title, inner_w).max(style.min_title_h);
+    SelectObject(hdc, font_small);
+    let body_h = measure_wrapped_height(hdc, body, inner_w).max(style.min_body_h);
+    let h = pad + title_h + gap + body_h + gap + btn_h + pad;
+    fill_rect_rgb(hdc, x, y, x + w, y + h, 0x111622);
+    frame_rect_rgb(hdc, x, y, x + w, y + h, style.border_rgb);
+    SelectObject(hdc, font_bold);
+    SetTextColor(hdc, rgb_to_colorref(style.title_rgb));
+    draw_text_wrapped(hdc, title, x + pad, y + pad, x + w - pad, y + pad + title_h);
+    SelectObject(hdc, font_small);
+    SetTextColor(hdc, rgb_to_colorref(style.body_rgb));
+    draw_text_wrapped(
+        hdc,
+        body,
+        x + pad,
+        y + pad + title_h + gap,
+        x + w - pad,
+        y + pad + title_h + gap + body_h,
+    );
+    CardBox {
+        x,
+        y,
+        w,
+        h,
+        pad,
+        btn_y: y + h - pad - btn_h,
+        btn_h,
+    }
+}
+
+fn card_buttons(
+    card: &CardBox,
+    yes_w: i32,
+    no_w: i32,
+    gap: i32,
+    yes_label: &'static str,
+    no_label: &'static str,
+) -> (BtnRect, BtnRect) {
+    let yes_btn = BtnRect { id: 0, x: card.x + card.pad, y: card.btn_y, w: yes_w, h: card.btn_h, label: yes_label };
+    let no_btn = BtnRect { id: 0, x: yes_btn.x + yes_btn.w + gap, y: card.btn_y, w: no_w, h: card.btn_h, label: no_label };
+    (yes_btn, no_btn)
+}
+
 /// The waypoint bridge script with the clicked coordinates baked in. VISE
 /// hot-reloads it on change and the fresh copy places the waypoint once.
 /// Keep the body in sync with `mod/gtavimap_waypoint.luau`.
@@ -4101,6 +4235,24 @@ unsafe fn make_font(height: i32, bold: bool) -> HFONT {
         CLEARTYPE_QUALITY as u32,
         FF_DONTCARE as u32,
         face.as_ptr(),
+    )
+}
+
+/// Split saved category keys into the visible selection (valid keys plus
+/// legacy parent expansion) and parked keys that the current dataset lacks.
+/// Parked legacy parents (`weapon`, `other`, `vehicle`, `gang`) expand as soon
+/// as their child categories reappear, even after the one-time legacy pass.
+fn split_enabled_categories(
+    saved: &HashSet<String>,
+    parked: &HashSet<String>,
+    categories: &[data::Category],
+    run_legacy: bool,
+) -> (HashSet<String>, HashSet<String>) {
+    let expand_legacy =
+        run_legacy || parked.iter().any(|k| data::SPLIT_PARENTS.contains(&k.as_str()));
+    (
+        migrate_enabled_categories(saved, categories, expand_legacy),
+        parked_enabled_categories(saved, categories),
     )
 }
 
@@ -4489,6 +4641,7 @@ unsafe fn run_click_action(hwnd: HWND, cell: &RefCell<AppState>, action: ClickAc
                     if let Some(prev) = state.prev_enabled_cats.take() {
                         let cur = std::mem::replace(&mut state.enabled_cats, prev);
                         state.prev_enabled_cats = Some(cur);
+                        state.parked_cats.clear();
                         state.enabled_cats_unset = false;
                         state.loading_msg = format!(
                             "Restored previous selection ({} categories)",
@@ -4509,6 +4662,7 @@ unsafe fn run_click_action(hwnd: HWND, cell: &RefCell<AppState>, action: ClickAc
                         } else {
                             migrate_enabled_categories(&raw, &state.data.categories, false)
                         };
+                        state.parked_cats.clear();
                         state.enabled_cats_unset = false;
                         state.loading_msg = format!(
                             "Loaded preset \"{}\" ({} categories)",
@@ -4718,8 +4872,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_CLOSE => {
             KillTimer(hwnd, IDT_LIVE_POLL);
+            let mut update_approved = false;
             {
                 if let Ok(mut state) = cell.try_borrow_mut() {
+                    update_approved = state.update_install_approved;
                     if state.show_follow_tip || state.tip_step.is_some() {
                         state.seen_follow_tip = true;
                         state.seen_tips_v2 = true;
@@ -4738,7 +4894,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
             }
             if let Ok(exe) = std::env::current_exe() {
-                update::spawn_swap_on_exit(&exe);
+                if update_approved {
+                    update::spawn_swap_on_exit(&exe);
+                } else {
+                    update::discard_staged(&exe);
+                }
             }
             DestroyWindow(hwnd);
             return 0;
@@ -4805,6 +4965,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_BRIDGE_READY => {
             state.apply_bridge_ready();
+            0
+        }
+        WM_UPDATE_READY => {
+            state.apply_update_checked();
             0
         }
         WM_TIMER => {
@@ -5359,12 +5523,6 @@ fn main() {
     icons::set_new_icons(progress.new_icons);
 
     let client = Arc::new(HttpClient::new().expect("WinHTTP init failed"));
-    if let Ok(exe_path) = std::env::current_exe() {
-        let version = env!("CARGO_PKG_VERSION").to_string();
-        std::thread::spawn(move || {
-            let _ = update::check_and_stage(&exe_path, &version);
-        });
-    }
 
     let class_name = to_wide("GTAVIMapNativeClass");
     let title = to_wide(concat!("GTA VI Collectible Tracker v", env!("CARGO_PKG_VERSION")));
@@ -5536,6 +5694,8 @@ fn main() {
 
     let mut rc = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
     unsafe { GetClientRect(hwnd, &mut rc) };
+    let update_slot = Arc::new(Mutex::new(None::<String>));
+    let startup_skipped_update = progress.skipped_update.clone();
 
     let mut state = Box::new(AppState {
         hwnd,
@@ -5566,6 +5726,7 @@ fn main() {
         save_synced: progress.save_synced,
         enabled_cats_unset: progress.enabled_categories.is_none(),
         enabled_cats: progress.enabled_categories.unwrap_or_default(),
+        parked_cats: HashSet::new(),
         prev_enabled_cats: None,
         category_presets: progress.category_presets,
         hide_collected: progress.hide_collected,
@@ -5605,10 +5766,16 @@ fn main() {
         seen_star_reminder: progress.seen_star_reminder,
         declined_mod_install: progress.declined_mod_install,
         declined_mod_version: progress.declined_mod_version,
+        skipped_update: progress.skipped_update,
         onboarding_rev: progress.onboarding_rev,
         install_targets: Vec::new(),
         install_yes_btn: None,
         install_no_btn: None,
+        update_slot: Arc::clone(&update_slot),
+        pending_update: None,
+        update_yes_btn: None,
+        update_no_btn: None,
+        update_install_approved: false,
         pending_bulk_action: None,
         bulk_yes_btn: None,
         bulk_no_btn: None,
@@ -5623,7 +5790,7 @@ fn main() {
         save_sync_in_flight: false,
         bridge_init_in_flight: false,
         bridge_init_recheck: false,
-        save_sync_retry_at: None,
+        save_sync_failed: None,
         save_summary: None,
         save_blocked: load_warning.is_some(),
         load_warning,
@@ -5712,6 +5879,19 @@ fn main() {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         if !wishlist_hwnd.is_null() {
             SetWindowLongPtrW(wishlist_hwnd, GWLP_USERDATA, state_ptr as isize);
+        }
+        let update_slot_thread = Arc::clone(&update_slot);
+        if let Ok(exe_path) = std::env::current_exe() {
+            let version = env!("CARGO_PKG_VERSION").to_string();
+            let hwnd_val = hwnd as isize;
+            std::thread::spawn(move || {
+                if let Ok(Some(tag)) =
+                    update::check_and_stage(&exe_path, &version, startup_skipped_update.as_deref())
+                {
+                    *update_slot_thread.lock().unwrap() = Some(tag);
+                    PostMessageW(hwnd_val as HWND, WM_UPDATE_READY, 0, 0);
+                }
+            });
         }
         // ~60 Hz logic/telemetry poll; live-follow frames are paced in the present loop below.
         SetTimer(hwnd, IDT_LIVE_POLL, 16, None);
@@ -5804,7 +5984,6 @@ fn main() {
         // Clear GWLP_USERDATA before freeing AppState so late messages cannot UAF.
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         // Clean up boxed state and GDI handles.
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let s = Box::from_raw(state_ptr).into_inner();
         DeleteObject(s.font_regular);
         DeleteObject(s.font_bold);
@@ -6280,6 +6459,7 @@ mod state_tests {
     use crate::save::CryptoParams;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows_sys::Win32::System::Threading::{GetGuiResources, GR_GDIOBJECTS};
 
     fn test_state(id: &str) -> AppState {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -6320,6 +6500,7 @@ mod state_tests {
             collected: HashSet::new(),
             save_synced: HashSet::new(),
             enabled_cats: HashSet::new(),
+            parked_cats: HashSet::new(),
             prev_enabled_cats: None,
             category_presets: Vec::new(),
             hide_collected: false,
@@ -6359,10 +6540,16 @@ mod state_tests {
             seen_star_reminder: false,
             declined_mod_install: true,
             declined_mod_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            skipped_update: None,
             onboarding_rev: ONBOARDING_REV,
             install_targets: Vec::new(),
             install_yes_btn: None,
             install_no_btn: None,
+            update_slot: Arc::new(Mutex::new(None)),
+            pending_update: None,
+            update_yes_btn: None,
+            update_no_btn: None,
+            update_install_approved: false,
             pending_bulk_action: None,
             bulk_yes_btn: None,
             bulk_no_btn: None,
@@ -6377,7 +6564,7 @@ mod state_tests {
             save_sync_in_flight: false,
             bridge_init_in_flight: false,
             bridge_init_recheck: false,
-            save_sync_retry_at: None,
+            save_sync_failed: None,
             save_summary: None,
             save_blocked: false,
             load_warning: None,
@@ -7709,6 +7896,7 @@ mod state_tests {
             summary: Some(summary),
             wishlist: None,
             synced: Some(stamp1.clone()),
+            failed: None,
         });
         st.save_sync_in_flight = true;
         st.apply_save_sync();
@@ -7723,7 +7911,7 @@ mod state_tests {
             (50.0, 3, 2)
         );
         assert_eq!(st.last_synced_save, Some(stamp1));
-        assert!(st.save_sync_retry_at.is_none());
+        assert!(st.save_sync_failed.is_none());
         assert!(st.loading_msg.contains("Auto-synced +2 found item(s) from save"));
         assert!(st.loading_msg.contains("Save 50.0%"));
         let (prog, _) = UserProgress::load(&st.progress_path);
@@ -7734,22 +7922,25 @@ mod state_tests {
         st.apply_save_sync();
         assert!(!st.save_sync_in_flight);
 
-        // Failed outcome schedules a retry and keeps the previous stamp/summary/message.
+        // Failed outcome records the failed stamp (no timed retry loop) and keeps the
+        // previous stamp/summary, with one short message so the user knows why.
         let stamp_before = st.last_synced_save.clone();
         st.loading_msg = "before failure".into();
+        let failed_stamp = (save_path.clone(), SystemTime::UNIX_EPOCH + Duration::from_secs(150));
         *st.pending_save_sync.lock().unwrap() = Some(PendingSaveSync {
             matched: HashSet::new(),
             summary: None,
             wishlist: None,
             synced: None,
+            failed: Some(failed_stamp.clone()),
         });
         st.save_sync_in_flight = true;
         st.apply_save_sync();
         assert!(!st.save_sync_in_flight);
         assert_eq!(st.last_synced_save, stamp_before);
-        assert!(st.save_sync_retry_at.is_some_and(|t| t > Instant::now()));
+        assert_eq!(st.save_sync_failed, Some(failed_stamp.clone()));
+        assert!(st.loading_msg.contains("Save sync failed"));
         assert_eq!(st.save_summary.unwrap().completion_pct, 50.0);
-        assert_eq!(st.loading_msg, "before failure");
 
         // Successful sync with no newly added pins refreshes summary and message.
         let stamp2 = (save_path.clone(), SystemTime::UNIX_EPOCH + Duration::from_secs(200));
@@ -7765,11 +7956,12 @@ mod state_tests {
             summary: Some(summary2),
             wishlist: None,
             synced: Some(stamp2.clone()),
+            failed: None,
         });
         st.collected.insert("manual".to_string());
         st.apply_save_sync();
         assert_eq!(st.last_synced_save, Some(stamp2));
-        assert!(st.save_sync_retry_at.is_none());
+        assert!(st.save_sync_failed.is_none());
         assert_eq!(
             st.collected,
             HashSet::from(["near".to_string(), "manual".to_string()]),
@@ -7791,7 +7983,7 @@ mod state_tests {
         st.save_bridge = Arc::new(Mutex::new(None));
         st.save_crypto = Arc::new(Mutex::new(None));
         st.last_synced_save = None;
-        st.save_sync_retry_at = None;
+        st.save_sync_failed = None;
         st.save_sync_in_flight = false;
         st.maybe_start_save_sync();
         assert!(!st.save_sync_in_flight);
@@ -7808,13 +8000,19 @@ mod state_tests {
         st.maybe_start_save_sync();
         assert!(!st.save_sync_in_flight, "already synced stamp must not resync");
         st.last_synced_save = None;
-        st.save_sync_retry_at = Some(Instant::now() + Duration::from_secs(60));
+        st.save_sync_failed = Some((save_path.clone(), SystemTime::UNIX_EPOCH + Duration::from_secs(200)));
         st.maybe_start_save_sync();
-        assert!(!st.save_sync_in_flight, "retry cooldown must defer sync");
-        st.save_sync_retry_at = None;
+        assert!(!st.save_sync_in_flight, "a failed stamp must not be retried until the save changes");
+        st.save_sync_failed = None;
         st.save_sync_in_flight = true;
         st.maybe_start_save_sync();
         assert!(st.save_sync_in_flight, "in-flight guard leaves flag untouched");
+        // A save whose stamp changed since the failure is decoded again.
+        st.save_sync_in_flight = false;
+        st.save_sync_failed = Some((save_path.clone(), SystemTime::UNIX_EPOCH + Duration::from_secs(100)));
+        st.live.save.as_mut().unwrap().modified = SystemTime::UNIX_EPOCH + Duration::from_secs(300);
+        st.maybe_start_save_sync();
+        assert!(st.save_sync_in_flight, "new save stamp bypasses the failed-stamp guard");
         st.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&st.exe_dir);
     }
@@ -8034,6 +8232,9 @@ mod state_tests {
         });
         st.trail.record(0.49, 0.50);
         st.trail.record(0.50, 0.50);
+        // Exercise every shared consent-card variant in this paint.
+        st.pending_update = Some("0.6.13".into());
+        st.pending_bulk_action = Some(BTN_ALL);
 
         unsafe {
             let screen = GetDC(std::ptr::null_mut());
@@ -8042,6 +8243,9 @@ mod state_tests {
             let bmp = CreateCompatibleBitmap(screen, 1280, 800);
             let old = SelectObject(mem, bmp);
             st.paint(mem);
+            assert!(!st.update_yes_btn.is_some_and(|b| b.w == 0));
+            assert!(st.update_no_btn.is_some(), "update card buttons were laid out");
+            assert!(st.bulk_yes_btn.is_some() && st.bulk_card_rect.is_some(), "bulk card was laid out");
             let map_px = GetPixel(mem, 900, 600);
             let sidebar_px = GetPixel(mem, 5, 300);
             let status_px = GetPixel(mem, 5, 790);
@@ -8063,6 +8267,18 @@ mod state_tests {
             st.apply_text_scale(9.0, false);
             assert_eq!(st.text_scale, TEXT_SCALE_MAX);
             st.paint(mem);
+            // Repeated text-scale changes with a live cached sidebar must not leak GDI
+            // objects: old fonts used to stay selected in the cache DC, so DeleteObject failed.
+            let gdi_before = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+            for i in 0..12 {
+                st.apply_text_scale(1.0 + i as f32 * 0.06, false);
+                st.paint(mem);
+            }
+            let gdi_after = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+            assert!(
+                gdi_after <= gdi_before + 2,
+                "GDI objects grew from {gdi_before} to {gdi_after} across text-scale changes"
+            );
             SelectObject(mem, old);
             DeleteObject(bmp);
             DeleteDC(mem);
@@ -8071,6 +8287,60 @@ mod state_tests {
             DeleteObject(st.font_bold);
             DeleteObject(st.font_small);
         }
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn parked_categories_survive_partial_upstream_data_and_return_when_restored() {
+        let mut st = test_state("parked_cats");
+        let cards = category("card", "Collectibles", true, vec![]);
+        let future = category("future-kind", "Collectibles", true, vec![]);
+
+        // Saved selection has a key the current upstream data lacks.
+        let saved: HashSet<String> = ["card", "future-kind"].into_iter().map(String::from).collect();
+        let none = HashSet::new();
+        let (enabled, parked) = split_enabled_categories(&saved, &none, std::slice::from_ref(&cards), false);
+        assert_eq!(enabled, HashSet::from(["card".to_string()]));
+        assert_eq!(parked, HashSet::from(["future-kind".to_string()]));
+        st.enabled_cats = enabled;
+        st.parked_cats = parked;
+        st.save_progress();
+        let (prog, _) = UserProgress::load(&st.progress_path);
+        let on_disk = prog.enabled_categories.expect("enabled saved");
+        assert!(on_disk.contains("card") && on_disk.contains("future-kind"), "parked key stays in progress.json");
+
+        // Upstream returns the key: it is enabled again without user action.
+        let mut again = st.enabled_cats.clone();
+        again.extend(st.parked_cats.iter().cloned());
+        let (enabled2, parked2) = split_enabled_categories(&again, &st.parked_cats, &[cards, future], false);
+        assert_eq!(enabled2, HashSet::from(["card".to_string(), "future-kind".to_string()]));
+        assert!(parked2.is_empty());
+
+        // A parked legacy parent expands once its child kinds return, even after the one-time pass.
+        let legacy: HashSet<String> = ["card", "weapon"].into_iter().map(String::from).collect();
+        let legacy_parked: HashSet<String> = ["weapon"].into_iter().map(String::from).collect();
+        let no_children = vec![category("card", "Collectibles", true, vec![])];
+        let (en, pk) = split_enabled_categories(&legacy, &legacy_parked, &no_children, false);
+        assert_eq!(en, HashSet::from(["card".to_string()]));
+        assert_eq!(pk, HashSet::from(["weapon".to_string()]), "legacy parent waits while its kinds are missing");
+        let with_weapons = vec![
+            category("card", "Collectibles", true, vec![]),
+            category("weapon-unique", "Collectibles", true, vec![]),
+            category("weapon-pickup", "Other", false, vec![]),
+        ];
+        let (en2, pk2) = split_enabled_categories(&legacy, &pk, &with_weapons, false);
+        assert_eq!(
+            en2,
+            HashSet::from(["card".to_string(), "weapon-unique".to_string(), "weapon-pickup".to_string()])
+        );
+        assert!(pk2.is_empty(), "expanded legacy parent is no longer parked");
+
+        // An explicit user change (bulk action) clears parked keys.
+        st.parked_cats = HashSet::from(["future-kind".to_string()]);
+        st.apply_bulk_category_action(BTN_ALL);
+        assert!(st.parked_cats.is_empty());
+
         st.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&st.exe_dir);
     }
@@ -8197,5 +8467,38 @@ mod state_tests {
         assert_eq!(tooltip_screenshot_note(false, false, false), "No image");
         assert_eq!(tooltip_screenshot_note(false, true, true), "No image");
         assert_eq!(tooltip_screenshot_note(false, false, true), "No image");
+    }
+
+    #[test]
+    fn update_card_requires_install_click_before_swap() {
+        let mut st = test_state("update_consent");
+        st.update_slot.lock().unwrap().replace("0.6.13".into());
+        st.apply_update_checked();
+        assert_eq!(st.pending_update.as_deref(), Some("0.6.13"));
+        assert!(!st.update_install_approved);
+
+        st.update_yes_btn = Some(BtnRect { id: 0, x: 400, y: 400, w: 80, h: 26, label: "Install" });
+        st.update_no_btn = Some(BtnRect { id: 0, x: 488, y: 400, w: 60, h: 26, label: "Skip" });
+        st.handle_click(410, 410, false);
+        assert_eq!(st.pending_update, None);
+        assert!(st.update_install_approved);
+        assert!(st.update_yes_btn.is_none() && st.update_no_btn.is_none());
+        assert!(st.loading_msg.contains("0.6.13"));
+
+        st.update_install_approved = false;
+        st.pending_update = Some("0.6.14".into());
+        st.update_yes_btn = Some(BtnRect { id: 0, x: 400, y: 400, w: 80, h: 26, label: "Install" });
+        st.update_no_btn = Some(BtnRect { id: 0, x: 488, y: 400, w: 60, h: 26, label: "Skip" });
+        st.handle_click(500, 410, false);
+        assert_eq!(st.pending_update, None);
+        assert!(!st.update_install_approved);
+        assert!(st.update_yes_btn.is_none() && st.update_no_btn.is_none());
+        assert!(st.loading_msg.contains("skipped"));
+        assert_eq!(st.skipped_update.as_deref(), Some("0.6.14"));
+        let (saved, _) = UserProgress::load(&st.progress_path);
+        assert_eq!(saved.skipped_update.as_deref(), Some("0.6.14"), "skipped tag persists across launches");
+
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
     }
 }

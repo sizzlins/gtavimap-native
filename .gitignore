@@ -5,3 +5,6 @@ node_modules/
 /progress.json.tmp
 /*.bak
 /GTAVIMap.exe
+/GTAVIMap.exe.*
+/Screenshot *.png
+/rattle/

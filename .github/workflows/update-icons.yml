@@ -5,15 +5,17 @@ on:
     - cron: "17 6 * * 1"
   workflow_dispatch:
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
-  icons:
+  build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
@@ -22,8 +24,32 @@ jobs:
       - name: Install icon tools
         working-directory: scripts
         run: npm ci
+      # LootGoblinTracker's icons.js is upstream JavaScript, so it runs only in
+      # this credential-free job: no write token, no persisted git credentials.
+      # Only the generated atlas leaves this job.
       - name: Regenerate icon atlas
         run: node scripts/render-icons.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: icons-atlas
+          path: assets/icons.webp
+          if-no-files-found: error
+          retention-days: 1
+
+  pr:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: icons-atlas
+          path: assets
       - name: Open pull request when the atlas changed
         shell: bash
         env:
@@ -33,6 +59,7 @@ jobs:
             echo "Icon atlas already matches LootGoblinTracker."
             exit 0
           fi
+          gh auth setup-git
           branch="automation/lootgoblin-icons"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -43,5 +70,5 @@ jobs:
           if [ -z "$(gh pr list --head "$branch" --state open --json number --jq '.[0].number')" ]; then
             gh pr create --head "$branch" --base main \
               --title "Refresh marker icons from LootGoblinTracker" \
-              --body "LootGoblinTracker's dashboard/icons.js changed upstream, so this regenerates assets/icons.webp from it. Row order and category mapping did not change. Run the app or tests before merging, then include the updated atlas in the next release."
+              --body "LootGoblinTracker's dashboard/icons.js changed upstream, so this regenerates assets/icons.webp from it. Only the atlas file changed. Run the app or tests before merging, then include the updated atlas in the next release."
           fi

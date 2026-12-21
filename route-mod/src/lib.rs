@@ -41,6 +41,7 @@ use windows_sys::Win32::System::Threading::{
 
 // Build 1.0.2.1 image & hook constants (from Alexr03/x3GPS, MIT).
 const K_IMAGE_SIZE: u32 = 0x0B06_D000;
+const K_COFF_TIMESTAMP: u32 = 0x6AF7_83D4;
 const K_NATIVE_LOCK_RVA: usize = 0x0AAD_44E0;
 const K_LOCK_ENTER_RVA: usize = 0x0000_4B40;
 const K_LOCK_LEAVE_RVA: usize = 0x04D9_DAB0;
@@ -375,6 +376,24 @@ fn should_stop_trial_slot(trial_owned: bool, preempted: bool) -> bool {
     trial_owned && !preempted
 }
 
+fn supported_pe_header(buf: &[u8]) -> bool {
+    if buf.len() < 0x100 || &buf[0..2] != b"MZ" {
+        return false;
+    }
+    let e_lfanew = u32::from_le_bytes(buf[0x3C..0x40].try_into().unwrap()) as usize;
+    if e_lfanew < 0x40 || e_lfanew + 0x54 > buf.len() || &buf[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        return false;
+    }
+    let machine = u16::from_le_bytes(buf[e_lfanew + 4..e_lfanew + 6].try_into().unwrap());
+    let coff_ts = u32::from_le_bytes(buf[e_lfanew + 8..e_lfanew + 12].try_into().unwrap());
+    let opt_magic = u16::from_le_bytes(buf[e_lfanew + 24..e_lfanew + 26].try_into().unwrap());
+    let size_of_image = u32::from_le_bytes(buf[e_lfanew + 0x50..e_lfanew + 0x54].try_into().unwrap());
+    machine == 0x8664
+        && opt_magic == 0x020B
+        && coff_ts == K_COFF_TIMESTAMP
+        && size_of_image == K_IMAGE_SIZE
+}
+
 unsafe fn title_base() -> usize {
     let mut modules = [ptr::null_mut(); 1024];
     let mut bytes = 0u32;
@@ -398,6 +417,8 @@ unsafe fn title_base() -> usize {
             std::mem::size_of::<MODULEINFO>() as u32,
         ) != 0
             && info.SizeOfImage == K_IMAGE_SIZE
+            && !info.lpBaseOfDll.is_null()
+            && supported_pe_header(std::slice::from_raw_parts(info.lpBaseOfDll as *const u8, 0x1000))
         {
             return info.lpBaseOfDll as usize;
         }
@@ -602,7 +623,7 @@ impl Call {
     }
 
     // shortcut: no SEH __try guard around native calls (Rust lacks native SEH syntax);
-    // build mismatch is blocked by K_IMAGE_SIZE + FNV-1a hashes; add a VEH shim if a 1.0.2.1 native ever faults.
+    // build mismatch is blocked by K_IMAGE_SIZE + COFF timestamp + FNV-1a hashes; add a VEH shim if a 1.0.2.1 native ever faults.
     unsafe fn run(&mut self, native_rva: usize) -> bool {
         let base = GAME_BASE.load(Ordering::Acquire);
         if base == 0 {
@@ -1452,6 +1473,26 @@ pub unsafe extern "system" fn DllMain(self_mod: HMODULE, reason: u32, _reserved:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pe_header_guard_requires_1_0_2_1_identity() {
+        let mut header = vec![0u8; 0x200];
+        header[0..2].copy_from_slice(b"MZ");
+        header[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        header[0x80..0x84].copy_from_slice(b"PE\0\0");
+        header[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        header[0x88..0x8C].copy_from_slice(&K_COFF_TIMESTAMP.to_le_bytes());
+        header[0x80 + 24..0x80 + 26].copy_from_slice(&0x020Bu16.to_le_bytes());
+        header[0x80 + 0x50..0x80 + 0x54].copy_from_slice(&K_IMAGE_SIZE.to_le_bytes());
+        assert!(supported_pe_header(&header));
+        let mut wrong_ts = header.clone();
+        wrong_ts[0x88] ^= 1;
+        assert!(!supported_pe_header(&wrong_ts));
+        let mut wrong_size = header.clone();
+        wrong_size[0x80 + 0x50] ^= 1;
+        assert!(!supported_pe_header(&wrong_size));
+        assert!(!supported_pe_header(&header[..0xC0]));
+    }
 
     #[test]
     fn fnv1a_matches_standard_and_start_route_prologue() {

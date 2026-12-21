@@ -3117,14 +3117,21 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "needs a real save; set GTAVIMAP_PROBE_CACHE and GTAVIMAP_PROBE_SAVE_DIR"]
     fn probe_real_local_autosave() {
         let client = std::sync::Arc::new(HttpClient::new().expect("http"));
-        let cache = Path::new(r"C:\Users\LOQ\Downloads\gta map\cache");
-        let params = load_crypto_params(&client, cache).expect("params");
-        let save_root = Path::new(r"D:\Games\Larp\data\7952987A\saves\0009000000000001\00000000-0000-0000-0000-00007952987a");
+        let cache = std::path::PathBuf::from(
+            std::env::var_os("GTAVIMAP_PROBE_CACHE")
+                .expect("set GTAVIMAP_PROBE_CACHE to the app's cache folder"),
+        );
+        let params = load_crypto_params(&client, &cache).expect("params");
+        let save_root = std::path::PathBuf::from(
+            std::env::var_os("GTAVIMAP_PROBE_SAVE_DIR").expect(
+                "set GTAVIMAP_PROBE_SAVE_DIR to the runner's ...\\saves\\0009000000000001\\00000000-0000-0000-0000-00007952987a folder",
+            ),
+        );
         let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
-        for slot in fs::read_dir(save_root).unwrap().flatten() {
+        for slot in fs::read_dir(&save_root).unwrap().flatten() {
             if !slot.file_name().to_string_lossy().starts_with("SARC0015") { continue; }
             for ver in fs::read_dir(slot.path()).unwrap().flatten() {
                 let p = ver.path().join("0");
@@ -3143,7 +3150,7 @@ mod tests {
             &cache.join("data"),
             false,
         ).unwrap();
-        let bridge = SaveBridge::build(&client, cache, &map_data.markers, &map_data.categories, false);
+        let bridge = SaveBridge::build(&client, &cache, &map_data.markers, &map_data.categories, false);
         let matched = bridge.match_save(&dec);
         println!(
             "Save {}: completion={:.2}% unique={} infinite={} => matched {} Open GTA 6 Map pins:",

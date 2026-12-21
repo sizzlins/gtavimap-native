@@ -91,8 +91,8 @@ On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 M
 ## Updates
 
 1. On launch, GTAVIMap checks GitHub for a newer release in the background.
-2. Any update downloads and checks size plus SHA-256 before staging.
-3. The new exe swaps in on your next exit. Set `GTAVIMAP_NO_UPDATE=1` to opt out.
+2. Any update downloads and checks size plus SHA-256, then shows an **Install / Skip** card.
+3. Click **Install** to swap in the new exe when you exit. Click **Skip** to ignore that release until a newer one appears. Unanswered updates are discarded. Set `GTAVIMAP_NO_UPDATE=1` to opt out.
 
 ## Linux (Wine)
 
