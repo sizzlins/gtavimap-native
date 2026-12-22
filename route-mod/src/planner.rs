@@ -1,4 +1,5 @@
 use super::Point;
+use std::rc::Rc;
 
 pub(crate) type JobId = u64;
 pub(crate) type HelperId = u64;
@@ -54,7 +55,7 @@ pub(crate) enum Action {
         pin: Point,
         length_m: f32,
         game_fastest: bool,
-        points: Vec<(f32, f32)>,
+        points: Rc<Vec<(f32, f32)>>,
     },
     ClearExport,
 }
@@ -71,7 +72,15 @@ pub(crate) struct RouteObservation {
     pub length: f32,
     pub count: i32,
     pub end: Option<Point>,
-    pub points: Vec<(f32, f32)>,
+    pub points: Option<Rc<Vec<(f32, f32)>>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RouteNeeds {
+    pub slot0: bool,
+    pub slot0_points: bool,
+    pub trial: bool,
+    pub trial_points: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -114,7 +123,7 @@ pub(crate) struct Planner {
     slot0_at_trials_start: f32,
     best_gain: f32,
     best_len: f32,
-    best_points: Vec<(f32, f32)>,
+    best_points: Rc<Vec<(f32, f32)>>,
     trial: usize,
     trial_began: u64,
     trials_began: u64,
@@ -143,7 +152,7 @@ impl Planner {
             slot0_at_trials_start: 0.0,
             best_gain: 0.0,
             best_len: 0.0,
-            best_points: Vec::new(),
+            best_points: Rc::default(),
             trial: 0,
             trial_began: 0,
             trials_began: 0,
@@ -206,7 +215,7 @@ impl Planner {
             self.drop_helper(&mut actions);
             self.phase = Phase::WaitBaseline;
             self.job = Some(fresh.id);
-            self.best_points.clear();
+            self.best_points = Rc::default();
             self.last_slot0_sig = (0, 0);
             actions.push(Action::ClearExport);
             actions.push(Action::Log(format!(
@@ -225,7 +234,7 @@ impl Planner {
             self.drop_helper(&mut actions);
             self.phase = Phase::Idle;
             self.job = None;
-            self.best_points.clear();
+            self.best_points = Rc::default();
             actions.push(Action::ClearExport);
             return actions;
         }
@@ -235,7 +244,7 @@ impl Planner {
                 if (cur_pin.x - self.pin.x).hypot(cur_pin.y - self.pin.y) > 10.0 {
                     self.stop_our_trial(&mut actions);
                     self.drop_helper(&mut actions);
-                    self.best_points.clear();
+                    self.best_points = Rc::default();
                     self.last_slot0_sig = (0, 0);
                     actions.push(Action::ClearExport);
                     actions.push(Action::Ask {
@@ -253,7 +262,7 @@ impl Planner {
         if cfg_changed {
             self.stop_our_trial(&mut actions);
             self.drop_helper(&mut actions);
-            self.best_points.clear();
+            self.best_points = Rc::default();
             self.last_slot0_sig = (0, 0);
             actions.push(Action::Ask {
                 job,
@@ -278,12 +287,13 @@ impl Planner {
                 let s0_len = obs.slot0.length;
                 self.last_slot0_sig = (s0_count, s0_len.round() as i32);
                 if self.game_fastest {
-                    if obs.slot0.points.len() >= 2 {
+                    let pts = obs.slot0.points.clone().filter(|p| p.len() >= 2);
+                    if let Some(points) = pts {
                         actions.push(Action::ExportRoute {
                             pin: self.pin,
                             length_m: s0_len,
                             game_fastest: true,
-                            points: obs.slot0.points.clone(),
+                            points,
                         });
                         self.last_export_ms = now;
                     }
@@ -297,12 +307,13 @@ impl Planner {
                     self.trial_began = now;
                     self.phase = Phase::AppBaseline;
                 } else {
-                    if obs.slot0.points.len() >= 2 {
+                    let pts = obs.slot0.points.clone().filter(|p| p.len() >= 2);
+                    if let Some(points) = pts {
                         actions.push(Action::ExportRoute {
                             pin: self.pin,
                             length_m: s0_len,
                             game_fastest: false,
-                            points: obs.slot0.points.clone(),
+                            points,
                         });
                         self.last_export_ms = now;
                     }
@@ -320,12 +331,12 @@ impl Planner {
                     return actions;
                 }
                 let len = obs.trial.length;
-                if obs.trial.points.len() >= 2 {
+                if let Some(points) = obs.trial.points.clone().filter(|p| p.len() >= 2) {
                     actions.push(Action::ExportRoute {
                         pin: self.pin,
                         length_m: len,
                         game_fastest: false,
-                        points: obs.trial.points.clone(),
+                        points,
                     });
                     self.last_export_ms = now;
                 }
@@ -362,12 +373,16 @@ impl Planner {
                     let count = obs.slot0.count;
                     let len = obs.slot0.length;
                     let sig = (count, len.round() as i32);
-                    if sig != self.last_slot0_sig && count >= 2 && obs.slot0.points.len() >= 2 {
+                    if sig != self.last_slot0_sig
+                        && count >= 2
+                        && obs.slot0.points.as_ref().is_some_and(|p| p.len() >= 2)
+                    {
+                        let points = obs.slot0.points.clone().unwrap();
                         actions.push(Action::ExportRoute {
                             pin: self.pin,
                             length_m: len,
                             game_fastest: true,
-                            points: obs.slot0.points.clone(),
+                            points,
                         });
                         self.last_slot0_sig = sig;
                     }
@@ -399,7 +414,7 @@ impl Planner {
                                 self.best_gain = trial_gain;
                                 self.best_len = len;
                                 self.best = self.trial_point(self.trial);
-                                self.best_points = obs.trial.points.clone();
+                                self.best_points = obs.trial.points.clone().unwrap_or_default();
                                 self.clear = trial_gain > cur_base * K_CLEAR_GAIN;
                             }
                         }
@@ -418,13 +433,15 @@ impl Planner {
                 if !ready && now.saturating_sub(self.trial_began) < K_TRIAL_MS {
                     return actions;
                 }
-                if ready && obs.trial.points.len() >= 2 {
-                    actions.push(Action::ExportRoute {
-                        pin: self.pin,
-                        length_m: obs.trial.length,
-                        game_fastest: false,
-                        points: obs.trial.points.clone(),
-                    });
+                if ready {
+                    if let Some(points) = obs.trial.points.clone().filter(|p| p.len() >= 2) {
+                        actions.push(Action::ExportRoute {
+                            pin: self.pin,
+                            length_m: obs.trial.length,
+                            game_fastest: false,
+                            points,
+                        });
+                    }
                 }
                 self.stop_our_trial(&mut actions);
                 self.last_export_ms = now;
@@ -436,12 +453,16 @@ impl Planner {
                         let count = obs.slot0.count;
                         let len = obs.slot0.length;
                         let sig = (count, len.round() as i32);
-                        if sig != self.last_slot0_sig && count >= 2 && obs.slot0.points.len() >= 2 {
+                        if sig != self.last_slot0_sig
+                            && count >= 2
+                            && obs.slot0.points.as_ref().is_some_and(|p| p.len() >= 2)
+                        {
+                            let points = obs.slot0.points.clone().unwrap();
                             actions.push(Action::ExportRoute {
                                 pin: self.pin,
                                 length_m: len,
                                 game_fastest: true,
-                                points: obs.slot0.points.clone(),
+                                points,
                             });
                             self.last_slot0_sig = sig;
                         }
@@ -468,6 +489,45 @@ impl Planner {
             }
         }
         actions
+    }
+
+    pub(crate) fn route_needs(&self, now_ms: u64) -> RouteNeeds {
+        if self.job.is_none() {
+            return RouteNeeds::default();
+        }
+        match self.phase {
+            Phase::Idle if self.game_fastest => {
+                let due = now_ms.saturating_sub(self.last_export_ms) >= 350;
+                RouteNeeds { slot0: due, slot0_points: due, ..RouteNeeds::default() }
+            }
+            Phase::Idle => {
+                let due = now_ms.saturating_sub(self.last_export_ms) >= 600;
+                RouteNeeds { slot0: due, ..RouteNeeds::default() }
+            }
+            Phase::WaitBaseline => RouteNeeds {
+                slot0: true,
+                slot0_points: true,
+                ..RouteNeeds::default()
+            },
+            Phase::AppBaseline => RouteNeeds {
+                slot0: true,
+                trial: true,
+                trial_points: true,
+                ..RouteNeeds::default()
+            },
+            Phase::AppRefresh => RouteNeeds {
+                trial: true,
+                trial_points: true,
+                ..RouteNeeds::default()
+            },
+            Phase::Trial => RouteNeeds {
+                slot0: true,
+                slot0_points: self.game_fastest
+                    && now_ms.saturating_sub(self.last_export_ms) >= 500,
+                trial: true,
+                trial_points: true,
+            },
+        }
     }
 
     fn trial_point(&self, trial: usize) -> Point {
@@ -554,7 +614,7 @@ impl Planner {
         };
         self.best_gain = 0.0;
         self.best_len = 0.0;
-        self.best_points.clear();
+        self.best_points = Rc::default();
         self.trial = 0;
         self.clear = false;
         self.trials_began = now;
@@ -669,460 +729,7 @@ fn should_stop_trial_slot(trial_owned: bool, preempted: bool) -> bool {
     trial_owned && !preempted
 }
 
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pt(x: f32, y: f32) -> Point {
-        Point { x, y, z: 0.0 }
-    }
-
-    fn base_obs(now: u64) -> Observation {
-        Observation {
-            now_ms: now,
-            waypoint_active: true,
-            ..Observation::default()
-        }
-    }
-
-    fn route_ready(len: f32, end: Point) -> RouteObservation {
-        RouteObservation {
-            ready: true,
-            length: len,
-            count: 4,
-            end: Some(end),
-            points: vec![(0.0, 0.0), (end.x, end.y)],
-        }
-    }
-
-    fn logs(actions: &[Action]) -> Vec<&str> {
-        actions
-            .iter()
-            .filter_map(|a| match a {
-                Action::Log(s) => Some(s.as_str()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn helper_id(actions: &[Action]) -> HelperId {
-        actions
-            .iter()
-            .find_map(|a| match a {
-                Action::CreateHelper { id, .. } => Some(*id),
-                _ => None,
-            })
-            .expect("expected CreateHelper")
-    }
-
-    fn has_ask(actions: &[Action], slot: Slot, target: BlipRef, fastest: bool) -> bool {
-        actions.iter().any(|a| {
-            matches!(
-                a,
-                Action::Ask { slot: s, target: t, fastest: f, .. }
-                    if *s == slot && *t == target && *f == fastest
-            )
-        })
-    }
-
-    fn setup_fastest_on(p: &mut Planner, baseline_len: f32) -> HelperId {
-        let a = p.step(Observation {
-            cfg: Some(true),
-            fresh_job: Some(FreshJob { id: 1, log_tag: "abc".into() }),
-            job_pin: Some(pt(0.0, 0.0)),
-            ..base_obs(1000)
-        });
-        assert_eq!(logs(&a), vec!["new waypoint abc (game_fastest=true)"]);
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(baseline_len, pt(baseline_len, 0.0)),
-            ..base_obs(1100)
-        });
-        let helper = helper_id(&a);
-        assert!(a.iter().any(|x| matches!(
-            x,
-            Action::ExportRoute { game_fastest: true, length_m, .. } if *length_m == baseline_len
-        )));
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(baseline_len, pt(baseline_len, 0.0)),
-            helper_present: true,
-            ..base_obs(1200)
-        });
-        assert!(a.iter().any(|x| matches!(x, Action::MoveHelper { id, .. } if *id == helper)));
-        assert!(has_ask(&a, Slot::Trial, BlipRef::Helper(helper), true));
-        helper
-    }
-
-    fn setup_fastest_off_baseline(p: &mut Planner) -> HelperId {
-        let a = p.step(Observation {
-            cfg: Some(false),
-            fresh_job: Some(FreshJob { id: 1, log_tag: "1".into() }),
-            job_pin: Some(pt(0.0, 0.0)),
-            ..base_obs(1000)
-        });
-        assert_eq!(logs(&a), vec!["new waypoint 1 (game_fastest=false)"]);
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-            ..base_obs(1100)
-        });
-        assert!(has_ask(&a, Slot::Trial, BlipRef::Job, true));
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-            trial: route_ready(1000.0, pt(1000.0, 0.0)),
-            trial_busy: true,
-            ..base_obs(1200)
-        });
-        let helper = helper_id(&a);
-        assert!(a.iter().any(|x| matches!(
-            x,
-            Action::ExportRoute { game_fastest: false, length_m, .. } if *length_m == 1000.0
-        )));
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-            helper_present: true,
-            ..base_obs(1300)
-        });
-        assert!(has_ask(&a, Slot::Trial, BlipRef::Helper(helper), true));
-        helper
-    }
-
-    #[test]
-    fn improvement_accepted_starts_next_trial() {
-        let mut p = Planner::new();
-        let helper = setup_fastest_on(&mut p, 1000.0);
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-            trial: route_ready(800.0, pt(800.0, 0.0)),
-            trial_busy: true,
-            helper_present: true,
-            ..base_obs(1300)
-        });
-        assert!(a.iter().any(|x| matches!(x, Action::MoveHelper { id, to } if *id == helper && (to.x + 14.0).abs() < 1e-3 && to.y.abs() < 1e-3)));
-        assert!(a.iter().any(|x| matches!(x, Action::StopRoute { slot: Slot::Trial })));
-        assert!(has_ask(&a, Slot::Trial, BlipRef::Helper(helper), true));
-        assert!(!a.iter().any(|x| matches!(x, Action::ExportRoute { .. })));
-        assert!(logs(&a).is_empty());
-    }
-
-    #[test]
-    fn clear_gain_early_stop_exports_winner() {
-        let mut p = Planner::new();
-        let helper = setup_fastest_on(&mut p, 1000.0);
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-            trial: route_ready(700.0, pt(700.0, 0.0)),
-            trial_busy: true,
-            helper_present: true,
-            ..base_obs(1300)
-        });
-        assert!(matches!(a[0], Action::StopRoute { slot: Slot::Trial }));
-        assert!(matches!(a[1], Action::SetAnswered { job: 1 }));
-        assert!(matches!(a[2], Action::MoveHelper { id, to } if id == helper && to == pt(14.0, 0.0)));
-        assert!(matches!(a[3], Action::Ask { job: 1, slot: Slot::Waypoint, target: BlipRef::Helper(id), fastest: true } if id == helper));
-        assert!(matches!(&a[4], Action::ExportRoute { length_m, game_fastest: true, points, .. } if *length_m == 700.0 && points.len() == 2));
-        assert!(matches!(&a[5], Action::Log(s) if s == "improved route 1000 m -> 700 m (aimed 14 m from pin, game_fastest=true, 0.2 s)"));
-        assert_eq!(a.len(), 6);
-    }
-
-    #[test]
-    fn below_threshold_trials_keep_baseline() {
-        let mut p = Planner::new();
-        setup_fastest_on(&mut p, 1000.0);
-        let mut last = Vec::new();
-        for i in 0..K_TRIALS {
-            last = p.step(Observation {
-                job_pin: Some(pt(0.0, 0.0)),
-                slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-                trial: route_ready(950.0, pt(950.0, 0.0)),
-                trial_busy: true,
-                helper_present: true,
-                ..base_obs(1300 + i as u64 * 100)
-            });
-            if i + 1 < K_TRIALS {
-                assert!(has_ask(&last, Slot::Trial, BlipRef::Helper(1), true), "trial {i} should continue");
-            }
-        }
-        assert!(logs(&last)[0].starts_with("kept fastest baseline 1000 m (best gain 50 m, 1.7 s)"));
-        assert!(last.iter().any(|x| matches!(x, Action::DropHelper)));
-        assert!(last.iter().any(|x| matches!(x, Action::SetAnswered { job: 1 })));
-        assert!(!last.iter().any(|x| matches!(x, Action::ExportRoute { .. })));
-        assert!(!last.iter().any(|x| matches!(x, Action::Ask { .. })));
-    }
-
-    #[test]
-    fn trial_timeout_advances_to_next_trial() {
-        let mut p = Planner::new();
-        setup_fastest_on(&mut p, 1000.0);
-        let waiting = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-            trial_busy: true,
-            helper_present: true,
-            ..base_obs(3699)
-        });
-        assert!(waiting.is_empty());
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-            trial_busy: true,
-            helper_present: true,
-            ..base_obs(3700)
-        });
-        assert!(matches!(a[0], Action::MoveHelper { to, .. } if (to.x + 14.0).abs() < 1e-3 && to.y.abs() < 1e-3));
-        assert!(matches!(a[1], Action::StopRoute { slot: Slot::Trial }));
-        assert!(has_ask(&a, Slot::Trial, BlipRef::Helper(1), true));
-    }
-
-    #[test]
-    fn slot_busy_falls_back_to_slot0_without_interfering() {
-        let mut p = Planner::new();
-        p.step(Observation {
-            cfg: Some(false),
-            fresh_job: Some(FreshJob { id: 1, log_tag: "1".into() }),
-            job_pin: Some(pt(0.0, 0.0)),
-            ..base_obs(1000)
-        });
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-            trial_busy: true,
-            ..base_obs(1100)
-        });
-        assert!(a.iter().any(|x| matches!(x, Action::ExportRoute { game_fastest: false, length_m, .. } if *length_m == 1000.0)));
-        assert!(!a.iter().any(|x| matches!(x, Action::Ask { .. })));
-        assert!(!a.iter().any(|x| matches!(x, Action::StopRoute { .. })));
-    }
-
-    #[test]
-    fn preemption_aborts_trial_and_clears_when_slot_frees() {
-        let mut p = Planner::new();
-        setup_fastest_on(&mut p, 1000.0);
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-            trial_busy: true,
-            trial_preempted: true,
-            helper_present: true,
-            ..base_obs(1300)
-        });
-        assert!(a.is_empty(), "unexpected actions after preemption: {a:?}");
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-            trial_preempted: true,
-            helper_present: true,
-            ..base_obs(1400)
-        });
-        assert!(matches!(a.as_slice(), [Action::ClearPreempted]));
-    }
-
-    #[test]
-    fn orphan_trial_slot_is_reclaimed() {
-        let mut p = Planner::new();
-        p.step(Observation {
-            cfg: Some(false),
-            fresh_job: Some(FreshJob { id: 1, log_tag: "1".into() }),
-            job_pin: Some(pt(0.0, 0.0)),
-            ..base_obs(1000)
-        });
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-            ..base_obs(1100)
-        });
-        assert!(has_ask(&a, Slot::Trial, BlipRef::Job, true));
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-            trial_busy: true,
-            ..base_obs(3600)
-        });
-        assert!(matches!(a.as_slice(), [Action::StopRoute { slot: Slot::Trial }]));
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(900.0, pt(900.0, 0.0)),
-            trial_busy: true,
-            ..base_obs(3700)
-        });
-        assert!(matches!(a[0], Action::StopRoute { slot: Slot::Trial }));
-        assert!(has_ask(&a, Slot::Trial, BlipRef::Job, true));
-    }
-
-    #[test]
-    fn fastest_off_baseline_and_idle_refresh() {
-        let mut p = Planner::new();
-        let helper = setup_fastest_off_baseline(&mut p);
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-            trial: route_ready(700.0, pt(700.0, 0.0)),
-            trial_busy: true,
-            helper_present: true,
-            ..base_obs(1400)
-        });
-        assert!(matches!(a[0], Action::StopRoute { slot: Slot::Trial }));
-        assert!(matches!(a[1], Action::SetAnswered { job: 1 }));
-        assert!(matches!(a[2], Action::MoveHelper { id, to } if id == helper && to == pt(14.0, 0.0)));
-        assert!(matches!(a[3], Action::ExportRoute { length_m, game_fastest: false, .. } if length_m == 700.0));
-        assert!(matches!(&a[4], Action::Log(s) if s.starts_with("improved route 1000 m -> 700 m")));
-        assert!(!a.iter().any(|x| matches!(x, Action::Ask { .. })));
-        assert_eq!(a.len(), 5);
-
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(900.0, pt(900.0, 0.0)),
-            helper_present: true,
-            ..base_obs(2000)
-        });
-        assert!(matches!(a.as_slice(), [Action::Ask { job: 1, slot: Slot::Trial, target: BlipRef::Helper(id), fastest: true }] if *id == helper));
-
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(900.0, pt(900.0, 0.0)),
-            trial: route_ready(650.0, pt(650.0, 0.0)),
-            trial_busy: true,
-            helper_present: true,
-            ..base_obs(2100)
-        });
-        assert!(matches!(a[0], Action::ExportRoute { length_m, game_fastest: false, .. } if length_m == 650.0));
-        assert!(matches!(a[1], Action::StopRoute { slot: Slot::Trial }));
-    }
-
-    #[test]
-    fn pin_moved_over_ten_metres_refreshes_slot0() {
-        let mut p = Planner::new();
-        p.step(Observation {
-            cfg: Some(true),
-            fresh_job: Some(FreshJob { id: 1, log_tag: "abc".into() }),
-            job_pin: Some(pt(0.0, 0.0)),
-            ..base_obs(1000)
-        });
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(100.0, pt(100.0, 0.0)),
-            ..base_obs(1100)
-        });
-        assert!(a.iter().any(|x| matches!(x, Action::SetAnswered { job: 1 })));
-        let a = p.step(Observation {
-            job_pin: Some(pt(10.0, 0.0)),
-            slot0: route_ready(100.0, pt(100.0, 0.0)),
-            ..base_obs(1700)
-        });
-        assert!(!a.iter().any(|x| matches!(x, Action::Ask { .. })));
-        let a = p.step(Observation {
-            job_pin: Some(pt(10.01, 0.0)),
-            slot0: route_ready(100.0, pt(100.0, 0.0)),
-            ..base_obs(2300)
-        });
-        assert!(matches!(a[0], Action::DropHelper));
-        assert!(matches!(a[1], Action::ClearExport));
-        assert!(matches!(a[2], Action::Ask { job: 1, slot: Slot::Waypoint, target: BlipRef::Job, fastest: true }));
-        assert_eq!(a.len(), 3);
-    }
-
-    #[test]
-    fn config_toggled_mid_trial_restarts_baseline() {
-        let mut p = Planner::new();
-        setup_fastest_on(&mut p, 1000.0);
-        let a = p.step(Observation {
-            cfg: Some(false),
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-            trial_busy: true,
-            helper_present: true,
-            ..base_obs(1300)
-        });
-        assert!(matches!(&a[0], Action::Log(s) if s == "in-game route cfg -> off (legal)"));
-        assert!(matches!(a[1], Action::StopRoute { slot: Slot::Trial }));
-        assert!(matches!(a[2], Action::DropHelper));
-        assert!(matches!(a[3], Action::Ask { job: 1, slot: Slot::Waypoint, target: BlipRef::Job, fastest: false }));
-        assert_eq!(a.len(), 4);
-    }
-
-    #[test]
-    fn waypoint_cleared_mid_trial_stops_and_clears() {
-        let mut p = Planner::new();
-        setup_fastest_on(&mut p, 1000.0);
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-            trial_busy: true,
-            helper_present: true,
-            waypoint_active: false,
-            ..base_obs(1300)
-        });
-        assert!(matches!(a[0], Action::StopRoute { slot: Slot::Trial }));
-        assert!(matches!(a[1], Action::DropHelper));
-        assert!(matches!(a[2], Action::ClearExport));
-        assert_eq!(a.len(), 3);
-        let after = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(800.0, pt(800.0, 0.0)),
-            ..base_obs(1400)
-        });
-        assert!(after.is_empty());
-    }
-
-    #[test]
-    fn fresh_job_during_trial_switches_job() {
-        let mut p = Planner::new();
-        setup_fastest_on(&mut p, 1000.0);
-        let a = p.step(Observation {
-            fresh_job: Some(FreshJob { id: 2, log_tag: "def".into() }),
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-            trial_busy: true,
-            helper_present: true,
-            ..base_obs(1300)
-        });
-        assert!(matches!(a[0], Action::StopRoute { slot: Slot::Trial }));
-        assert!(matches!(a[1], Action::DropHelper));
-        assert!(matches!(a[2], Action::ClearExport));
-        assert!(matches!(&a[3], Action::Log(s) if s == "new waypoint def (game_fastest=true)"));
-        assert_eq!(a.len(), 4);
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(500.0, pt(500.0, 0.0)),
-            ..base_obs(2000)
-        });
-        assert!(a.iter().any(|x| matches!(x, Action::ExportRoute { length_m, .. } if *length_m == 500.0)));
-        assert!(a.iter().any(|x| matches!(x, Action::CreateHelper { .. })));
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(500.0, pt(500.0, 0.0)),
-            helper_present: true,
-            ..base_obs(2100)
-        });
-        assert!(a.iter().any(|x| matches!(x, Action::Ask { job: 2, slot: Slot::Trial, .. })));
-    }
-
-    #[test]
-    fn helper_creation_failure_marks_job_answered() {
-        let mut p = Planner::new();
-        p.step(Observation {
-            cfg: Some(true),
-            fresh_job: Some(FreshJob { id: 1, log_tag: "abc".into() }),
-            job_pin: Some(pt(0.0, 0.0)),
-            ..base_obs(1000)
-        });
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-            ..base_obs(1100)
-        });
-        assert!(a.iter().any(|x| matches!(x, Action::CreateHelper { .. })));
-        let a = p.step(Observation {
-            job_pin: Some(pt(0.0, 0.0)),
-            slot0: route_ready(1000.0, pt(1000.0, 0.0)),
-            helper_present: false,
-            ..base_obs(1200)
-        });
-        assert!(matches!(a.as_slice(), [Action::SetAnswered { job: 1 }]));
-    }
-}
+#[path = "planner_tests.rs"]
+mod tests;

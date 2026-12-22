@@ -29,10 +29,7 @@ pub struct RunnerLayout {
 impl RunnerLayout {
     pub fn new(data_root: Option<PathBuf>, install_root: PathBuf, kind: RunnerKind) -> Self {
         let bin = install_root.join("bin");
-        let bases: Vec<PathBuf> = match kind {
-            RunnerKind::LarpCity => vec![bin, install_root.clone()],
-            RunnerKind::Vodka | RunnerKind::Generic => vec![install_root.clone(), bin],
-        };
+        let bases = [install_root.clone(), bin];
         let script_dirs = bases.iter().map(|b| b.join("scripts")).collect();
         let plugin_dirs = bases.iter().map(|b| b.join("plugins")).collect();
         let mod_dirs = bases.iter().map(|b| b.join("mods")).collect();
@@ -61,9 +58,15 @@ impl RunnerLayout {
                 .any(|d| d.join("gtavimap_route.dll").is_file())
     }
 
-    pub fn mod_storage_file(&self) -> Option<PathBuf> {
-        self.script_dirs
-            .iter()
+    pub fn mod_storage_file(&self, larp_exe: bool) -> Option<PathBuf> {
+        let root = &self.install_root;
+        let scripts = if larp_exe {
+            [root.join("bin").join("scripts"), root.join("scripts")]
+        } else {
+            [root.join("scripts"), root.join("bin").join("scripts")]
+        };
+        scripts
+            .into_iter()
             .map(|d| d.join(".data").join("gtavimap_sync.json"))
             .find(|p| p.exists())
     }
@@ -736,241 +739,7 @@ pub fn discover_roots() -> (Option<PathBuf>, Option<PathBuf>) {
     (larp_root, runner_root)
 }
 
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_lnk(target: &str, working_dir: &str) -> Vec<u8> {
-        let mut b = vec![0u8; 0x4C];
-        b[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
-        let flags: u32 = 0x02 | 0x10 | 0x80;
-        b[0x14..0x18].copy_from_slice(&flags.to_le_bytes());
-        let mut li = vec![0u8; 0x24];
-        let vol_off = 0x24usize;
-        let vol = vec![0u8; 0x14];
-        let mut unicode = Vec::new();
-        for u in target.encode_utf16() {
-            unicode.extend_from_slice(&u.to_le_bytes());
-        }
-        unicode.extend_from_slice(&0u16.to_le_bytes());
-        let unicode_off = vol_off + vol.len();
-        let ansi_off = unicode_off + unicode.len();
-        let ansi = b"x\0".to_vec();
-        let li_size = ansi_off + ansi.len();
-        li[0..4].copy_from_slice(&(li_size as u32).to_le_bytes());
-        li[4..8].copy_from_slice(&0x24u32.to_le_bytes());
-        li[8..12].copy_from_slice(&1u32.to_le_bytes());
-        li[12..16].copy_from_slice(&(vol_off as u32).to_le_bytes());
-        li[16..20].copy_from_slice(&(ansi_off as u32).to_le_bytes());
-        li[28..32].copy_from_slice(&(unicode_off as u32).to_le_bytes());
-        let mut link_info = li;
-        link_info.extend_from_slice(&vol);
-        link_info.extend_from_slice(&unicode);
-        link_info.extend_from_slice(&ansi);
-        b.extend_from_slice(&link_info);
-        let wd: Vec<u16> = working_dir.encode_utf16().collect();
-        b.extend_from_slice(&(wd.len() as u16).to_le_bytes());
-        for u in wd {
-            b.extend_from_slice(&u.to_le_bytes());
-        }
-        b
-    }
-
-    #[test]
-    fn resolve_root_from_exe_handles_vodka_and_larpcity_layouts() {
-        let base = std::env::temp_dir().join(format!("gtavimap_runner_exe_{}", std::process::id()));
-        let vodka_root = base.join("Vodka");
-        let larp_root = base.join("Larp");
-        let larp_bin = larp_root.join("bin");
-        let installed = base.join("InstalledVodka");
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(vodka_root.join("data")).unwrap();
-        fs::create_dir_all(larp_root.join("data")).unwrap();
-        fs::create_dir_all(&larp_bin).unwrap();
-        fs::create_dir_all(installed.join("plugins")).unwrap();
-        fs::create_dir_all(installed.join("scripts")).unwrap();
-        fs::write(installed.join("vodka.exe"), b"x").unwrap();
-
-        assert_eq!(resolve_root_from_exe(&vodka_root.join("vodka.exe")), Some(vodka_root.clone()));
-        assert_eq!(resolve_runner_from_exe(&vodka_root.join("vodka.exe")), Some(vodka_root.clone()));
-        assert_eq!(resolve_root_from_exe(&larp_bin.join("larp.exe")), Some(larp_root.clone()));
-        assert_eq!(resolve_runner_from_exe(&larp_bin.join("larp.exe")), Some(larp_root.clone()));
-        assert_eq!(resolve_root_from_exe(&installed.join("vodka.exe")), None);
-        assert_eq!(resolve_runner_from_exe(&installed.join("vodka.exe")), Some(installed));
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn custom_runner_roots_found_from_paths_and_vodka_config() {
-        let base = std::env::temp_dir().join(format!("gtavimap_cfg_roots_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let runner = base.join("Portable").join("VODKA");
-        fs::create_dir_all(runner.join("data").join("7952987A")).unwrap();
-        fs::create_dir_all(runner.join("bin")).unwrap();
-        let exe = runner.join("bin").join("larp.exe");
-        fs::write(&exe, b"x").unwrap();
-        assert_eq!(runner_root_from_path(&exe), Some(runner.clone()));
-        assert_eq!(runner_root_from_path(&runner.join("data")), Some(runner.clone()));
-        assert_eq!(runner_root_from_path(&runner), Some(runner.clone()));
-        assert_eq!(runner_root_from_path(&base.join("missing").join("x.exe")), None);
-        let cfg = serde_json::json!({
-            "paths": { "larpExe": exe, "dataDir": runner.join("data") }
-        });
-        assert_eq!(
-            roots_from_config_json(cfg.to_string().as_bytes()),
-            (Some(runner.clone()), Some(runner.clone()))
-        );
-        let cfg_data_only = serde_json::json!({ "paths": { "dataDir": runner.join("data") } });
-        assert_eq!(roots_from_config_json(cfg_data_only.to_string().as_bytes()), (Some(runner.clone()), None));
-        assert_eq!(roots_from_config_json(b"{}"), (None, None));
-        assert_eq!(roots_from_config_json(b"not json"), (None, None));
-        let install = base.join("Installed").join("VODKA");
-        let data = base.join("Data").join("larp");
-        fs::create_dir_all(install.join("plugins")).unwrap();
-        fs::create_dir_all(install.join("scripts")).unwrap();
-        fs::write(install.join("vodka.exe"), b"x").unwrap();
-        fs::create_dir_all(data.join("data").join("7952987A")).unwrap();
-        let cfg_installed = serde_json::json!({
-            "paths": { "larpExe": install.join("vodka.exe"), "dataDir": data.join("data") }
-        });
-        assert_eq!(
-            roots_from_config_json(cfg_installed.to_string().as_bytes()),
-            (Some(data.clone()), Some(install.clone()))
-        );
-        let active = RunnerLayout::new(Some(data), install.clone(), RunnerKind::Vodka);
-        assert_eq!(active.install_root, install);
-        assert_eq!(active.script_dirs[0], active.install_root.join("scripts"));
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn shortcut_scan_finds_custom_runner_whatever_the_folder_or_shortcut_name() {
-        let base = std::env::temp_dir().join(format!("gtavimap_lnk_scan_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let runner = base.join("RandomFolder").join("Whatever");
-        fs::create_dir_all(runner.join("data").join("7952987A")).unwrap();
-        let script = runner.join("start.cmd");
-        fs::write(&script, b"@echo off").unwrap();
-        let desktop = base.join("Desktop");
-        fs::create_dir_all(&desktop).unwrap();
-        fs::write(
-            desktop.join("My Game.lnk"),
-            make_lnk(script.to_str().unwrap(), runner.to_str().unwrap()),
-        )
-        .unwrap();
-        assert_eq!(roots_from_shortcuts(&[desktop]), (Some(runner.clone()), Some(runner.clone())));
-
-        let desktop2 = base.join("Desktop2");
-        fs::create_dir_all(&desktop2).unwrap();
-        fs::write(desktop2.join("x.lnk"), make_lnk(r"Z:\nowhere\gone.exe", runner.to_str().unwrap())).unwrap();
-        assert_eq!(roots_from_shortcuts(&[desktop2]), (Some(runner.clone()), Some(runner.clone())));
-
-        let installed = base.join("Installed").join("VODKA");
-        fs::create_dir_all(installed.join("plugins")).unwrap();
-        fs::create_dir_all(installed.join("scripts")).unwrap();
-        fs::write(installed.join("vodka.exe"), b"x").unwrap();
-        let desktop3 = base.join("Desktop3");
-        fs::create_dir_all(&desktop3).unwrap();
-        fs::write(
-            desktop3.join("VODKA.lnk"),
-            make_lnk(
-                installed.join("vodka-launcher.exe").to_str().unwrap(),
-                installed.to_str().unwrap(),
-            ),
-        )
-        .unwrap();
-        assert_eq!(roots_from_shortcuts(&[desktop3]), (None, Some(installed)));
-
-        let other = base.join("Other");
-        fs::create_dir_all(&other).unwrap();
-        fs::write(other.join("other.lnk"), make_lnk(r"C:\Windows\notepad.exe", r"C:\Windows")).unwrap();
-        assert_eq!(roots_from_shortcuts(&[other]), (None, None));
-        let junk = base.join("Junk");
-        fs::create_dir_all(&junk).unwrap();
-        fs::write(junk.join("broken.lnk"), b"\x4c\x00\x00\x00junkjunk").unwrap();
-        assert_eq!(roots_from_shortcuts(&[junk]), (None, None));
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn default_runner_roots_cover_documented_folders_and_pick_first_with_game_data() {
-        let local = Path::new(r"L:\LocalAppData");
-        let roots = default_runner_roots(Some(local));
-        for want in [
-            r"C:\Games\Vodka",
-            r"D:\Games\Vodka",
-            r"D:\Games\Larp",
-            r"C:\Games\Larp",
-            r"L:\LocalAppData\larp",
-            r"L:\LocalAppData\vodka",
-        ] {
-            assert!(roots.contains(&PathBuf::from(want)), "missing {want}");
-        }
-        assert!(!default_runner_roots(None).iter().any(|p| p.starts_with(r"L:")));
-
-        let base = std::env::temp_dir().join(format!("gtavimap_roots_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let empty = base.join("empty");
-        let vodka = base.join("vodka");
-        fs::create_dir_all(&empty).unwrap();
-        fs::create_dir_all(vodka.join("data").join("7952987A")).unwrap();
-        assert_eq!(find_first_game_root(vec![empty.clone(), vodka.clone()]), Some(vodka.clone()));
-        assert_eq!(find_first_game_root(vec![empty]), None);
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn lnk_parser_and_command_token_split() {
-        let lnk = make_lnk(r"D:\My Games\Larp\series-s.cmd", r"D:\My Games\Larp");
-        let info = parse_lnk(&lnk).expect("valid synthetic shortcut");
-        assert_eq!(info.target.as_deref(), Some(r"D:\My Games\Larp\series-s.cmd"));
-        assert_eq!(info.working_dir.as_deref(), Some(r"D:\My Games\Larp"));
-        assert!(parse_lnk(b"not a shortcut").is_none());
-        assert!(parse_lnk(&[0x4C, 0, 0, 0]).is_none());
-        assert!(parse_lnk(&[]).is_none());
-        assert_eq!(
-            split_cmd_tokens(r#"/c "D:\My Games\Larp\series-s.cmd" --fast"#),
-            vec![r"/c".to_string(), r"D:\My Games\Larp\series-s.cmd".to_string(), "--fast".to_string()]
-        );
-    }
-
-    #[test]
-    fn target_report_and_install_share_one_layout_list() {
-        let dir = std::env::temp_dir().join(format!("gtavimap_targets_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let vodka = dir.join("Vodka");
-        let larp = dir.join("Larp");
-        fs::create_dir_all(vodka.join("scripts")).unwrap();
-        fs::create_dir_all(vodka.join("plugins")).unwrap();
-        fs::create_dir_all(larp.join("bin").join("scripts")).unwrap();
-        fs::write(larp.join("bin").join("scripts").join("gtavimap_sync.luau"), b"--v2").unwrap();
-        let layouts = vec![RunnerLayout::for_root(&vodka), RunnerLayout::for_root(&larp)];
-        let report = target_report(&layouts, b"--v2", b"ASI_V2");
-        assert_eq!(report.scripts_dirs(), vec![vodka.join("scripts")]);
-        assert!(report.need_sync() && report.need_asi());
-        assert_eq!(report.places(), vec![vodka.display().to_string()]);
-        assert_eq!(report.install(b"--v2", b"ASI_V2").unwrap(), (2, 1));
-        assert!(target_report(&layouts, b"--v2", b"ASI_V2").is_empty());
-
-        fs::write(vodka.join("scripts").join("gtavimap_sync.luau"), b"OLD").unwrap();
-        let report = target_report(&layouts, b"--v2", b"ASI_V2");
-        assert_eq!(report.scripts_dirs(), vec![vodka.join("scripts")]);
-        assert_eq!(report.install(b"--v2", b"ASI_V2").unwrap(), (1, 0));
-        assert_eq!(fs::read(vodka.join("scripts").join("gtavimap_sync.luau.bak")).unwrap(), b"OLD");
-
-        fs::write(vodka.join("plugins").join("gtavimap_route.asi"), b"OLD").unwrap();
-        fs::write(vodka.join("scripts").join("gtavimap_sync.luau"), b"--v2").unwrap();
-        let report = target_report(&layouts, b"--v2", b"ASI_V2");
-        assert!(report.need_asi() && !report.need_sync());
-        assert_eq!(report.scripts_dirs(), vec![vodka.join("scripts")]);
-        assert_eq!(report.install(b"--v2", b"ASI_V2").unwrap(), (1, 1));
-
-        // A scripts dir without a plugins dir is not ASI-eligible.
-        let no_plugins = dir.join("NoPlugins");
-        fs::create_dir_all(no_plugins.join("scripts")).unwrap();
-        fs::write(no_plugins.join("scripts").join("gtavimap_sync.luau"), b"--v2").unwrap();
-        let layouts = vec![RunnerLayout::for_root(&no_plugins)];
-        assert!(target_report(&layouts, b"--v2", b"ASI_V2").is_empty());
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
+#[path = "runner_tests.rs"]
+mod tests;

@@ -5,12 +5,12 @@ use std::collections::{HashMap, HashSet};
 pub struct FoundDelta {
     pub added: usize,
     pub removed: usize,
-    pub changed: Vec<String>,
+    pub changed: bool,
 }
 
 impl FoundDelta {
     pub fn is_empty(&self) -> bool {
-        self.added == 0 && self.removed == 0 && self.changed.is_empty()
+        self.added == 0 && self.removed == 0 && !self.changed
     }
 }
 
@@ -65,7 +65,7 @@ impl FoundLedger {
         FoundDelta {
             added: usize::from(!prior_found),
             removed: usize::from(prior_found),
-            changed: vec![key.to_string()],
+            changed: true,
         }
     }
 
@@ -85,7 +85,7 @@ impl FoundLedger {
         Some(FoundDelta {
             added: usize::from(!current_found && prior.found),
             removed: usize::from(current_found && !prior.found),
-            changed: if changed { vec![prior.key] } else { Vec::new() },
+            changed,
         })
     }
 
@@ -100,7 +100,7 @@ impl FoundLedger {
             if self.save_synced.contains(key) || !self.collected.contains(key) {
                 if self.collected.insert(key.clone()) {
                     delta.added += 1;
-                    delta.changed.push(key.clone());
+                    delta.changed = true;
                 }
                 auto.insert(key.clone());
             }
@@ -109,7 +109,7 @@ impl FoundLedger {
         for key in stale {
             if self.collected.remove(&key) {
                 delta.removed += 1;
-                delta.changed.push(key);
+                delta.changed = true;
             }
         }
         self.save_synced = auto;
@@ -124,7 +124,7 @@ impl FoundLedger {
         for key in keys {
             if self.collected.insert(key.clone()) {
                 delta.added += 1;
-                delta.changed.push(key);
+                delta.changed = true;
             }
         }
         delta
@@ -135,7 +135,7 @@ impl FoundLedger {
             FoundDelta {
                 added: 1,
                 removed: 0,
-                changed: vec![key.to_string()],
+                changed: true,
             }
         } else {
             FoundDelta::default()
@@ -163,10 +163,7 @@ impl FoundLedger {
             if old_found {
                 delta.removed += 1;
             }
-            delta.changed.push(old.clone());
-            if !new_was_found || old_save {
-                delta.changed.push(new.clone());
-            }
+            delta.changed = true;
         }
         delta
     }

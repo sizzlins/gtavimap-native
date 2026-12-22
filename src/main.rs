@@ -311,6 +311,32 @@ fn apply_one_time_onboarding_reset(progress: &mut UserProgress) {
     }
 }
 
+struct RestoredProgress {
+    progress: UserProgress,
+    waypoints: WaypointExchange,
+    enabled_cats: HashSet<String>,
+    enabled_cats_unset: bool,
+    cam: Camera,
+}
+
+fn restore_progress(mut progress: UserProgress) -> RestoredProgress {
+    apply_one_time_onboarding_reset(&mut progress);
+    progress.bump_open_count();
+    progress.normalize_text_scale();
+    let waypoints = WaypointExchange::new(progress.waypoint);
+    let (enabled_cats, enabled_cats_unset) = progress.enabled_categories_split();
+    let mut cam = Camera::default();
+    progress.load_camera(&mut cam.center_u, &mut cam.center_v, &mut cam.zoom);
+    cam.clamp();
+    RestoredProgress {
+        progress,
+        waypoints,
+        enabled_cats,
+        enabled_cats_unset,
+        cam,
+    }
+}
+
 fn startup_tip_step(
     player_live: bool,
     seen_follow_tip: bool,
@@ -1628,8 +1654,6 @@ impl AppState {
         self.install_targets = self
             .live
             .target_report(EMBEDDED_SYNC_LUAU.as_bytes(), EMBEDDED_ROUTE_ASI);
-        if self.install_targets.is_empty() {
-        }
     }
 
     fn accept_mod_install(&mut self, asi_bytes: &[u8]) {
@@ -5159,10 +5183,14 @@ fn main() {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
     let progress_path = exe_dir.join("progress.json");
-    let (mut progress, load_warning) = UserProgress::load(&progress_path);
-    apply_one_time_onboarding_reset(&mut progress);
-    progress.bump_open_count();
-    progress.normalize_text_scale();
+    let (progress, load_warning) = UserProgress::load(&progress_path);
+    let RestoredProgress {
+        progress,
+        waypoints,
+        enabled_cats,
+        enabled_cats_unset,
+        cam,
+    } = restore_progress(progress);
     icons::set_new_icons(progress.new_icons);
 
     let client = Arc::new(HttpClient::new().expect("WinHTTP init failed"));
@@ -5277,10 +5305,6 @@ fn main() {
         h
     };
 
-    let mut cam = Camera::default();
-    progress.load_camera(&mut cam.center_u, &mut cam.center_v, &mut cam.zoom);
-    cam.clamp();
-
     let tiles = TileManager::new(
         Arc::clone(&client),
         exe_dir.join("cache").join("tiles"),
@@ -5335,8 +5359,6 @@ fn main() {
     let startup_skipped_update = progress.skipped_update.clone();
     let startup_watch_exe = progress.watch_exe.clone();
     let startup_runner = progress.runner_dir.clone().map(PathBuf::from);
-    let waypoints = WaypointExchange::new(progress.waypoint);
-    let (enabled_cats, enabled_cats_unset) = progress.enabled_categories_split();
 
     let mut state = Box::new(AppState {
         hwnd,
@@ -7880,6 +7902,14 @@ mod state_tests {
                     card.kind
                 );
             }
+            st.pending_bulk_action = None;
+            let wishlist = cards.iter().find(|c| c.kind == PromptKind::Wishlist).unwrap();
+            let no = prompt_center(wishlist.buttons[1].rect);
+            assert!(matches!(
+                st.handle_click_with(no.0, no.1, false, &measurer),
+                ClickAction::None
+            ));
+            assert!(st.progress.wishlist_radar_prompted && !st.progress.wishlist_radar_enabled);
             let map_px = GetPixel(mem, 900, 600);
             let sidebar_px = GetPixel(mem, 5, 300);
             let status_px = GetPixel(mem, 5, 790);
@@ -8161,22 +8191,19 @@ mod state_tests {
         seeded.text_scale = 9.0;
         seeded.open_count = 4;
         seeded.aim_with_player = true;
+        seeded.onboarding_rev = ONBOARDING_REV;
+        seeded.fastest_gps_default_migrated = true;
         seeded.save(&st.progress_path).unwrap();
 
-        let (mut loaded, warn) = UserProgress::load(&st.progress_path);
+        let (loaded, warn) = UserProgress::load(&st.progress_path);
         assert!(warn.is_none());
-        loaded.bump_open_count();
-        loaded.normalize_text_scale();
-        let (enabled_cats, enabled_cats_unset) = loaded.enabled_categories_split();
-        let mut cam = Camera::default();
-        loaded.load_camera(&mut cam.center_u, &mut cam.center_v, &mut cam.zoom);
-        cam.clamp();
-        st.waypoints = WaypointExchange::new(loaded.waypoint);
-        st.progress = loaded;
-        st.enabled_cats = enabled_cats;
+        let restored = restore_progress(loaded);
+        st.waypoints = restored.waypoints;
+        st.progress = restored.progress;
+        st.enabled_cats = restored.enabled_cats;
         st.parked_cats = HashSet::new();
-        st.enabled_cats_unset = enabled_cats_unset;
-        st.cam = cam;
+        st.enabled_cats_unset = restored.enabled_cats_unset;
+        st.cam = restored.cam;
         assert_eq!(st.waypoints.waypoint(), Some((10.0, 20.0)));
         assert_eq!(st.progress.open_count, 5);
         assert_eq!(st.progress.text_scale, TEXT_SCALE_MAX);

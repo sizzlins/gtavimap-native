@@ -207,8 +207,6 @@ pub struct LiveTracker {
     last_route_scan: Option<Instant>,
     route_cfg_file: PathBuf,
     waypoint_cmd_file: PathBuf,
-    /// Active fastest road route exported by `gtavimap_route.asi` for the live game session.
-    pub route: Option<LiveRoute>,
     route_observation: Option<Option<LiveRoute>>,
     vtable_kind: HashMap<u64, u8>,
     collectibles_seeded: bool,
@@ -321,7 +319,6 @@ impl LiveTracker {
             last_route_scan: None,
             route_cfg_file: std::env::temp_dir().join("gtavimap_route_cfg.txt"),
             waypoint_cmd_file: std::env::temp_dir().join("gtavimap_waypoint_cmd.txt"),
-            route: None,
             route_observation: None,
             access_denied: false,
             attach_in_flight: false,
@@ -363,7 +360,6 @@ impl LiveTracker {
         self.mod_done.clear();
         self.mod_wishlist = None;
         self.mod_file_mtime = None;
-        self.route = None;
         self.route_observation = Some(None);
         self.route_file_mtime = None;
         self.last_route_scan = None;
@@ -578,7 +574,7 @@ impl LiveTracker {
                 }
             }
             if let Some(layout) = self.layout.as_ref() {
-                self.mod_file = layout.mod_storage_file();
+                self.mod_file = layout.mod_storage_file(self.exe_name.eq_ignore_ascii_case("larp.exe"));
             }
         }
 
@@ -636,11 +632,7 @@ impl LiveTracker {
                     if let Ok(text) = fs::read_to_string(&self.route_file) {
                         self.route_file_mtime = Some(mtime);
                         if let Some(parsed) = parse_route_file(&text, self.pid) {
-                            self.route_observation = Some(parsed.clone());
-                            if self.route != parsed {
-                                self.route = parsed;
-                                changed = true;
-                            }
+                            self.route_observation = Some(parsed);
                         }
                     }
                 }
