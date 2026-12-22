@@ -62,7 +62,7 @@ pub(crate) enum Action {
 #[derive(Clone, Debug)]
 pub(crate) struct FreshJob {
     pub id: JobId,
-    pub log_waypoint: i32,
+    pub log_tag: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -210,8 +210,8 @@ impl Planner {
             self.last_slot0_sig = (0, 0);
             actions.push(Action::ClearExport);
             actions.push(Action::Log(format!(
-                "new waypoint {:x} (game_fastest={})",
-                fresh.log_waypoint, self.game_fastest
+                "new waypoint {} (game_fastest={})",
+                fresh.log_tag, self.game_fastest
             )));
             return actions;
         }
@@ -728,7 +728,7 @@ mod tests {
     fn setup_fastest_on(p: &mut Planner, baseline_len: f32) -> HelperId {
         let a = p.step(Observation {
             cfg: Some(true),
-            fresh_job: Some(FreshJob { id: 1, log_waypoint: 0xabc }),
+            fresh_job: Some(FreshJob { id: 1, log_tag: "abc".into() }),
             job_pin: Some(pt(0.0, 0.0)),
             ..base_obs(1000)
         });
@@ -757,7 +757,7 @@ mod tests {
     fn setup_fastest_off_baseline(p: &mut Planner) -> HelperId {
         let a = p.step(Observation {
             cfg: Some(false),
-            fresh_job: Some(FreshJob { id: 1, log_waypoint: 0x1 }),
+            fresh_job: Some(FreshJob { id: 1, log_tag: "1".into() }),
             job_pin: Some(pt(0.0, 0.0)),
             ..base_obs(1000)
         });
@@ -884,7 +884,7 @@ mod tests {
         let mut p = Planner::new();
         p.step(Observation {
             cfg: Some(false),
-            fresh_job: Some(FreshJob { id: 1, log_waypoint: 0x1 }),
+            fresh_job: Some(FreshJob { id: 1, log_tag: "1".into() }),
             job_pin: Some(pt(0.0, 0.0)),
             ..base_obs(1000)
         });
@@ -927,7 +927,7 @@ mod tests {
         let mut p = Planner::new();
         p.step(Observation {
             cfg: Some(false),
-            fresh_job: Some(FreshJob { id: 1, log_waypoint: 0x1 }),
+            fresh_job: Some(FreshJob { id: 1, log_tag: "1".into() }),
             job_pin: Some(pt(0.0, 0.0)),
             ..base_obs(1000)
         });
@@ -999,7 +999,7 @@ mod tests {
         let mut p = Planner::new();
         p.step(Observation {
             cfg: Some(true),
-            fresh_job: Some(FreshJob { id: 1, log_waypoint: 0xabc }),
+            fresh_job: Some(FreshJob { id: 1, log_tag: "abc".into() }),
             job_pin: Some(pt(0.0, 0.0)),
             ..base_obs(1000)
         });
@@ -1074,7 +1074,7 @@ mod tests {
         let mut p = Planner::new();
         setup_fastest_on(&mut p, 1000.0);
         let a = p.step(Observation {
-            fresh_job: Some(FreshJob { id: 2, log_waypoint: 0xdef }),
+            fresh_job: Some(FreshJob { id: 2, log_tag: "def".into() }),
             job_pin: Some(pt(0.0, 0.0)),
             slot0: route_ready(1000.0, pt(1000.0, 0.0)),
             trial_busy: true,
@@ -1107,7 +1107,7 @@ mod tests {
         let mut p = Planner::new();
         p.step(Observation {
             cfg: Some(true),
-            fresh_job: Some(FreshJob { id: 1, log_waypoint: 0xabc }),
+            fresh_job: Some(FreshJob { id: 1, log_tag: "abc".into() }),
             job_pin: Some(pt(0.0, 0.0)),
             ..base_obs(1000)
         });

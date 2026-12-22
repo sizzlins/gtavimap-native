@@ -1028,7 +1028,7 @@ impl TickAdapter {
             self.job = Some((id, seen));
             Some(FreshJob {
                 id,
-                log_waypoint: seen.waypoint,
+                log_tag: format!("{:x}", seen.waypoint),
             })
         } else {
             None
