@@ -11,9 +11,18 @@ pub const SIZES: [usize; 3] = [16, 20, 24];
 /// Hidden `new_icons` setting from progress.json: false keeps the older atlas,
 /// true draws the current LootGoblinTracker atlas. Set once at startup.
 static NEW_ICONS: AtomicBool = AtomicBool::new(false);
+static CLASSIC_FOUND_ICON: AtomicBool = AtomicBool::new(false);
 
 pub fn set_new_icons(on: bool) {
     NEW_ICONS.store(on, Ordering::Relaxed);
+}
+
+pub fn set_classic_found_icon(on: bool) {
+    CLASSIC_FOUND_ICON.store(on, Ordering::Relaxed);
+}
+
+pub fn classic_found_icon() -> bool {
+    CLASSIC_FOUND_ICON.load(Ordering::Relaxed)
 }
 
 /// Atlas row for an Open GTA 6 Map category key (row order matches `assets/icons.webp`).
@@ -157,6 +166,73 @@ pub fn blit(pixels: &mut [u32], width: usize, height: usize, row: usize, size: u
     }
 }
 
+/// Alpha-blend icon `row` at size index `size` (into `SIZES`) centered on (cx, cy) of a 0x00RRGGBB buffer,
+/// with a 2 px `outline` color following the icon's alpha silhouette (used for found pins).
+pub fn blit_outlined(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    row: usize,
+    size: usize,
+    cx: i32,
+    cy: i32,
+    outline: u32,
+) {
+    let a = atlas();
+    if size >= SIZES.len()
+        || (row + 1).saturating_mul(CELL) > a.height
+        || (size + 1).saturating_mul(CELL) > a.width
+        || pixels.len() < width.saturating_mul(height)
+    {
+        return;
+    }
+    const PAD: i32 = 2;
+    let s = SIZES[size] as i32;
+    let (x0, y0) = (cx.saturating_sub(s / 2), cy.saturating_sub(s / 2));
+    let alpha_at = |ix: i32, iy: i32| -> u8 {
+        if ix < 0 || iy < 0 || ix >= s || iy >= s {
+            return 0;
+        }
+        let si = ((row * CELL + iy as usize) * a.width + size * CELL + ix as usize) * 4;
+        a.rgba[si + 3]
+    };
+    let near_solid = |ix: i32, iy: i32| -> bool {
+        for dy in -PAD..=PAD {
+            for dx in -PAD..=PAD {
+                if dx * dx + dy * dy <= PAD * PAD && alpha_at(ix + dx, iy + dy) >= 128 {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    for iy in -PAD..s + PAD {
+        let y = y0 + iy;
+        if y < 0 || y as usize >= height {
+            continue;
+        }
+        for ix in -PAD..s + PAD {
+            let x = x0 + ix;
+            if x < 0 || x as usize >= width {
+                continue;
+            }
+            let alpha = alpha_at(ix, iy) as u32;
+            let di = y as usize * width + x as usize;
+            if alpha == 0 {
+                if near_solid(ix, iy) {
+                    pixels[di] = outline;
+                }
+                continue;
+            }
+            let si = ((row * CELL + iy as usize) * a.width + size * CELL + ix as usize) * 4;
+            let bg = if alpha < 255 && near_solid(ix, iy) { outline } else { pixels[di] };
+            let inv = 255 - alpha;
+            let mix = |fg: u8, shift: u32| (fg as u32 * alpha + ((bg >> shift) & 0xFF) * inv) / 255;
+            pixels[di] = (mix(a.rgba[si], 16) << 16) | (mix(a.rgba[si + 1], 8) << 8) | mix(a.rgba[si + 2], 0);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,7 +294,25 @@ mod tests {
             for size in 0..SIZES.len() {
                 let mut px = vec![0u32; 32 * 32];
                 blit(&mut px, 32, 32, row, size, 16, 16);
+                blit_outlined(&mut px, 32, 32, row, size, 16, 16, 0x0024_7A4B);
             }
         }
+    }
+
+    #[test]
+    fn blit_outlined_wraps_icon_silhouette_with_outline_color() {
+        const BG: u32 = 0x0010_1010;
+        const OUTLINE: u32 = 0x0024_7A4B;
+        let mut plain = vec![BG; 32 * 32];
+        let mut outlined = vec![BG; 32 * 32];
+        let row = icon_row("card");
+        blit(&mut plain, 32, 32, row, 2, 16, 16);
+        blit_outlined(&mut outlined, 32, 32, row, 2, 16, 16, OUTLINE);
+        // Solid center matches the original category icon.
+        assert_eq!(outlined[16 * 32 + 16], plain[16 * 32 + 16]);
+        // At least one formerly-background pixel around the icon now has the exact outline color.
+        assert!(plain.iter().zip(&outlined).any(|(&p, &o)| p == BG && o == OUTLINE));
+        // Far corner stays untouched.
+        assert_eq!(outlined[0], BG);
     }
 }

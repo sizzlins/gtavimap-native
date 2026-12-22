@@ -5216,6 +5216,7 @@ fn main() {
         cam,
     } = restore_progress(progress);
     icons::set_new_icons(progress.new_icons);
+    icons::set_classic_found_icon(progress.classic_found_icon);
 
     let client = Arc::new(HttpClient::new().expect("WinHTTP init failed"));
 
@@ -7110,6 +7111,7 @@ mod state_tests {
         st.progress.aim_with_player = true;
         st.progress.compass_rotate = true;
         st.progress.new_icons = true;
+        st.progress.classic_found_icon = true;
         st.progress.text_scale = 1.5;
         st.waypoints = WaypointExchange::new(Some((10.0, 20.0)));
         st.progress.category_presets = vec![CategoryPreset {
@@ -7123,7 +7125,7 @@ mod state_tests {
         assert_eq!(p.found.collected(), &found_keys(&st));
         assert_eq!(p.enabled_categories, Some(st.enabled_cats.clone()));
         assert!(p.hide_collected && p.night_mode && p.seen_follow_tip && p.auto_open);
-        assert!(p.aim_with_player && p.compass_rotate && p.new_icons && p.categories_migrated);
+        assert!(p.aim_with_player && p.compass_rotate && p.new_icons && p.classic_found_icon && p.categories_migrated);
         assert_eq!((p.center_u, p.center_v, p.zoom), (Some(0.4), Some(0.6), Some(12.5)));
         assert_eq!(p.custom_pins, st.progress.custom_pins);
         assert_eq!(p.text_scale, 1.5);

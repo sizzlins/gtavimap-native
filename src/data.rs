@@ -238,6 +238,11 @@ pub struct UserProgress {
     /// LootGoblinTracker one. Edit in progress.json; no UI control.
     #[serde(default)]
     pub new_icons: bool,
+    /// Hidden found-marker style: false (default) draws the category icon with a
+    /// green outline; true reverts to the older green checkmark circle. Edit in
+    /// progress.json; no UI control.
+    #[serde(default)]
+    pub classic_found_icon: bool,
     /// UI text scale from the font size slider; missing in older files.
     #[serde(default = "default_text_scale")]
     pub text_scale: f32,
@@ -360,6 +365,7 @@ impl Default for UserProgress {
             aim_with_player: false,
             compass_rotate: false,
             new_icons: false,
+            classic_found_icon: false,
             text_scale: 1.0,
             waypoint: None,
             categories_migrated: false,

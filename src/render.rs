@@ -35,6 +35,8 @@ fn tile_dst_rect(
     (x0, y0, x1, y1)
 }
 
+const FOUND_OUTLINE_COLOR: u32 = 0x0024_7A4B;
+
 pub struct PixelCanvas {
     pub width: usize,
     pub height: usize,
@@ -505,7 +507,20 @@ impl PixelCanvas {
                 if collected.contains(&m.key) {
                     // Permanent infrastructure stays visible under Hide Found.
                     if !hide_collected || permanent {
-                        self.draw_found_marker(cx, cy, pin_r);
+                        if icons::classic_found_icon() {
+                            self.draw_found_marker(cx, cy, pin_r);
+                        } else {
+                            icons::blit_outlined(
+                                &mut self.pixels,
+                                self.width,
+                                self.height,
+                                row,
+                                icon_size,
+                                cx,
+                                cy,
+                                FOUND_OUTLINE_COLOR,
+                            );
+                        }
                     }
                 } else {
                     unfound.push((cx, cy, row, m.pays_money));
@@ -532,12 +547,25 @@ impl PixelCanvas {
                 if sx >= -16.0 && sy >= -16.0 && sx <= w + 16.0 && sy <= h + 16.0 {
                     let cx = sx.round() as i32;
                     let cy = sy.round() as i32;
-                    if is_found {
+                    if is_found && icons::classic_found_icon() {
                         self.draw_circle_outline(cx, cy, 10, 0x00FF_FFFF);
                         self.draw_found_marker(cx, cy, 8);
                     } else {
                         self.draw_circle_outline(cx, cy, 14, 0x00FF_FFFF);
-                        self.draw_pin(cx, cy, 2, icon_row(&cat.key), m.pays_money);
+                        if is_found {
+                            icons::blit_outlined(
+                                &mut self.pixels,
+                                self.width,
+                                self.height,
+                                icon_row(&cat.key),
+                                2,
+                                cx,
+                                cy,
+                                FOUND_OUTLINE_COLOR,
+                            );
+                        } else {
+                            self.draw_pin(cx, cy, 2, icon_row(&cat.key), m.pays_money);
+                        }
                     }
                 }
             }
@@ -610,7 +638,7 @@ impl PixelCanvas {
             for dx in -outer..=outer {
                 let d2 = dx * dx + dy * dy;
                 if d2 <= r2 {
-                    self.blend_px(cx + dx, cy + dy, 0x0024_7A4B, 175);
+                    self.blend_px(cx + dx, cy + dy, FOUND_OUTLINE_COLOR, 175);
                 } else if d2 <= outer2 {
                     self.blend_px(cx + dx, cy + dy, 0x000E_141B, 200);
                 }
@@ -1863,12 +1891,21 @@ mod tests {
         hovered.draw_markers(&cam, &data, &enabled, &collected, true, Some(0), None);
         assert_eq!(hovered.pixels[32 * 64 + 32], DAY_BG);
 
-        // Selected found collectible stays visible with its selection ring.
+        // Selected found collectible stays visible with its radius-14 selection ring + outlined icon.
         let mut selected = PixelCanvas::new();
         selected.resize(64, 64);
         selected.draw_markers(&cam, &data, &enabled, &collected, true, None, Some(0));
         assert_ne!(selected.pixels[32 * 64 + 32], DAY_BG);
-        assert_eq!(selected.pixels[32 * 64 + 42], 0x00FF_FFFF);
+        assert!(selected.pixels.contains(&FOUND_OUTLINE_COLOR));
+        if selected.pixels[32 * 64 + 46] != 0x00FF_FFFF {
+            assert_eq!(selected.pixels[(32 - 10) * 64 + (32 + 10)], 0x00FF_FFFF);
+        }
+
+        // Classic found marker renders the green circle with a white checkmark.
+        let mut classic = PixelCanvas::new();
+        classic.resize(32, 32);
+        classic.draw_found_marker(16, 16, 6);
+        assert_eq!(classic.pixels[17 * 32 + 14], 0x00E8_FFF0);
 
         // Hovered unfound collectible has a white radius-14 ring + pin.
         let empty = HashSet::new();
