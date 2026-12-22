@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -13,12 +14,7 @@ impl FoundDelta {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct FoundSnapshot {
-    pub collected: HashSet<String>,
-    pub save_synced: HashSet<String>,
-}
-
+#[derive(Debug, Clone)]
 struct UndoState {
     key: String,
     found: bool,
@@ -26,28 +22,16 @@ struct UndoState {
 }
 
 /// Owns found pins and whether each found pin came from the active save.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FoundLedger {
     collected: HashSet<String>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     save_synced: HashSet<String>,
+    #[serde(skip)]
     undo: Option<UndoState>,
 }
 
 impl FoundLedger {
-    pub fn from_snapshot(snapshot: FoundSnapshot) -> Self {
-        Self {
-            collected: snapshot.collected,
-            save_synced: snapshot.save_synced,
-            undo: None,
-        }
-    }
-
-    pub fn snapshot(&self) -> FoundSnapshot {
-        FoundSnapshot {
-            collected: self.collected.clone(),
-            save_synced: self.save_synced.clone(),
-        }
-    }
-
     pub fn collected(&self) -> &HashSet<String> {
         &self.collected
     }
@@ -190,10 +174,11 @@ impl FoundLedger {
 mod tests {
     use super::*;
 
-    fn snapshot(collected: &[&str], save_synced: &[&str]) -> FoundSnapshot {
-        FoundSnapshot {
+    fn ledger(collected: &[&str], save_synced: &[&str]) -> FoundLedger {
+        FoundLedger {
             collected: collected.iter().map(|s| s.to_string()).collect(),
             save_synced: save_synced.iter().map(|s| s.to_string()).collect(),
+            undo: None,
         }
     }
 
@@ -203,7 +188,7 @@ mod tests {
 
     #[test]
     fn manual_toggle_and_undo_restore_exact_state() {
-        let mut ledger = FoundLedger::from_snapshot(snapshot(&["saved", "app"], &["saved"]));
+        let mut ledger = ledger(&["saved", "app"], &["saved"]);
 
         let d = ledger.toggle_manual("saved", true);
         assert_eq!(d.removed, 1);
@@ -226,7 +211,7 @@ mod tests {
 
     #[test]
     fn manual_toggle_without_undo_clears_pending_undo() {
-        let mut ledger = FoundLedger::from_snapshot(snapshot(&[], &[]));
+        let mut ledger = ledger(&[], &[]);
         ledger.toggle_manual("a", true);
         ledger.toggle_manual("b", false);
         assert!(ledger.undo().is_none());
@@ -238,7 +223,7 @@ mod tests {
 
     #[test]
     fn manual_off_clears_save_ownership_and_later_sync_can_readd() {
-        let mut ledger = FoundLedger::from_snapshot(snapshot(&["pin"], &["pin"]));
+        let mut ledger = ledger(&["pin"], &["pin"]);
         ledger.toggle_manual("pin", false);
         assert!(!ledger.contains("pin") && !ledger.is_save_owned("pin"));
         let d = ledger.apply_save_snapshot(&set(&["pin"]));
@@ -248,7 +233,7 @@ mod tests {
 
     #[test]
     fn manual_mark_is_not_adopted_by_save_and_survives_save_removal() {
-        let mut ledger = FoundLedger::from_snapshot(snapshot(&["other"], &["other"]));
+        let mut ledger = ledger(&["other"], &["other"]);
         ledger.toggle_manual("manual", false);
         let d = ledger.apply_save_snapshot(&set(&["other", "manual"]));
         assert_eq!(d.added, 0);
@@ -261,7 +246,7 @@ mod tests {
 
     #[test]
     fn mod_and_live_marks_survive_save_removal() {
-        let mut ledger = FoundLedger::from_snapshot(snapshot(&["savepin"], &["savepin"]));
+        let mut ledger = ledger(&["savepin"], &["savepin"]);
         assert_eq!(ledger.add_mod_done(set(&["mod", "mod"]).into_iter()).added, 1);
         assert_eq!(ledger.add_live_found("live").added, 1);
         assert_eq!(ledger.add_live_found("live").added, 0);
@@ -274,7 +259,7 @@ mod tests {
 
     #[test]
     fn alias_migration_moves_both_sets_together() {
-        let mut ledger = FoundLedger::from_snapshot(snapshot(&["old", "app-old"], &["old"]));
+        let mut ledger = ledger(&["old", "app-old"], &["old"]);
         let aliases = HashMap::from([
             ("old".to_string(), "new".to_string()),
             ("app-old".to_string(), "app-new".to_string()),
@@ -292,11 +277,14 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_round_trips_sets_without_undo() {
-        let mut ledger = FoundLedger::from_snapshot(snapshot(&["a", "b"], &["b"]));
+    fn serde_round_trip_keeps_sets_and_skips_undo() {
+        let mut ledger = ledger(&["a", "b"], &["b"]);
         ledger.toggle_manual("a", true);
-        let copied = FoundLedger::from_snapshot(ledger.snapshot());
+        let json = serde_json::to_value(&ledger).unwrap();
+        assert!(json.get("undo").is_none());
+        let mut copied: FoundLedger = serde_json::from_value(json).unwrap();
         assert_eq!(copied.collected(), &set(&["b"]));
         assert_eq!(copied.save_synced(), &set(&["b"]));
+        assert!(copied.undo().is_none());
     }
 }

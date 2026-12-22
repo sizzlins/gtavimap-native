@@ -2,6 +2,7 @@
 //! Data credit: Open GTA 6 Map — https://github.com/fbritoferreira/gta6
 
 use crate::coords::game_to_uv;
+use crate::found::FoundLedger;
 use crate::http::HttpClient;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -181,9 +182,13 @@ pub struct CustomPin {
     pub label: String,
 }
 
+pub const TEXT_SCALE_MIN: f32 = 0.75;
+pub const TEXT_SCALE_MAX: f32 = 2.5;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserProgress {
-    pub collected: HashSet<String>,
+    #[serde(flatten)]
+    pub found: FoundLedger,
     pub enabled_categories: Option<HashSet<String>>,
     #[serde(default)]
     pub hide_collected: bool,
@@ -215,9 +220,6 @@ pub struct UserProgress {
     /// App version for which the installer card was declined; a new version prompts again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declined_mod_version: Option<String>,
-    /// Pins added automatically from the active save, so another save can clear stale ones.
-    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
-    pub save_synced: HashSet<String>,
     /// Onboarding reset revision; bump `ONBOARDING_REV` in a future release to re-run onboarding once.
     #[serde(default)]
     pub onboarding_rev: u32,
@@ -338,7 +340,7 @@ fn is_false(b: &bool) -> bool {
 impl Default for UserProgress {
     fn default() -> Self {
         Self {
-            collected: HashSet::new(),
+            found: FoundLedger::default(),
             enabled_categories: None,
             hide_collected: false,
             night_mode: false,
@@ -352,7 +354,6 @@ impl Default for UserProgress {
             seen_star_reminder: false,
             declined_mod_install: false,
             declined_mod_version: None,
-            save_synced: HashSet::new(),
             onboarding_rev: 0,
             custom_pins: Vec::new(),
             auto_open: false,
@@ -380,6 +381,58 @@ impl Default for UserProgress {
 }
 
 impl UserProgress {
+    pub fn aims_at_camera(&self) -> bool {
+        !self.aim_with_player
+    }
+
+    pub fn sanitize_text_scale(v: f32) -> f32 {
+        if v.is_finite() && v > 0.0 {
+            v.clamp(TEXT_SCALE_MIN, TEXT_SCALE_MAX)
+        } else {
+            1.0
+        }
+    }
+
+    pub fn set_text_scale(&mut self, scale: f32) -> f32 {
+        self.text_scale = Self::sanitize_text_scale(scale);
+        self.text_scale
+    }
+
+    pub fn normalize_text_scale(&mut self) {
+        self.set_text_scale(self.text_scale);
+    }
+
+    pub fn bump_open_count(&mut self) {
+        self.open_count = self.open_count.saturating_add(1);
+    }
+
+    pub fn enabled_categories_split(&self) -> (HashSet<String>, bool) {
+        (
+            self.enabled_categories.clone().unwrap_or_default(),
+            self.enabled_categories.is_none(),
+        )
+    }
+
+    pub fn store_enabled_categories(&mut self, enabled: &HashSet<String>, parked: &HashSet<String>) {
+        self.enabled_categories = Some(enabled.union(parked).cloned().collect());
+    }
+
+    pub fn load_camera(&self, center_u: &mut f64, center_v: &mut f64, zoom: &mut f64) {
+        if let (Some(u), Some(v)) = (self.center_u, self.center_v) {
+            *center_u = u;
+            *center_v = v;
+        }
+        if let Some(z) = self.zoom {
+            *zoom = z;
+        }
+    }
+
+    pub fn store_camera(&mut self, center_u: f64, center_v: f64, zoom: f64) {
+        self.center_u = Some(center_u);
+        self.center_v = Some(center_v);
+        self.zoom = Some(zoom);
+    }
+
     pub fn load(path: &Path) -> (Self, Option<String>) {
         // Keep a damaged file for manual recovery instead of silently
         // becoming empty progress that the next save overwrites for good.
@@ -1835,16 +1888,16 @@ mod tests {
         let dir = std::env::temp_dir().join("gtavimap_test_progress");
         let path = dir.join("progress.json");
         let mut p = UserProgress::default();
-        p.collected.insert("hidden-package-001".into());
-        p.collected.insert("flamingo-001".into());
+        p.found.add_live_found("hidden-package-001");
+        p.found.add_live_found("flamingo-001");
         p.hide_collected = true;
         p.night_mode = true;
         p.save(&path).expect("save");
 
         let (loaded, warning) = UserProgress::load(&path);
         assert!(warning.is_none());
-        assert_eq!(loaded.collected.len(), 2);
-        assert!(loaded.collected.contains("hidden-package-001"));
+        assert_eq!(loaded.found.collected().len(), 2);
+        assert!(loaded.found.contains("hidden-package-001"));
         assert!(loaded.hide_collected);
         assert!(loaded.night_mode);
         let _ = fs::remove_dir_all(&dir);
@@ -1858,7 +1911,7 @@ mod tests {
         fs::write(&path, "{not json").unwrap();
         let (loaded, warning) = UserProgress::load(&path);
         assert!(warning.is_none());
-        assert!(loaded.collected.is_empty());
+        assert!(loaded.found.collected().is_empty());
         let corrupt = path.with_extension("json.corrupt");
         assert_eq!(fs::read_to_string(&corrupt).unwrap(), "{not json");
         assert!(!path.exists());
@@ -1866,7 +1919,7 @@ mod tests {
         fs::write(&path, "{second broken").unwrap();
         let (loaded2, warning2) = UserProgress::load(&path);
         assert!(warning2.is_none());
-        assert!(loaded2.collected.is_empty());
+        assert!(loaded2.found.collected().is_empty());
         assert_eq!(fs::read_to_string(&corrupt).unwrap(), "{not json");
         assert_eq!(
             fs::read_to_string(path.with_extension("json.corrupt.1")).unwrap(),
@@ -2113,7 +2166,7 @@ mod tests {
         let old = r#"{"collected":["a"],"enabled_categories":["card"],"hide_collected":true}"#;
         let p: UserProgress = serde_json::from_str(old).expect("legacy progress parses");
         assert!(p.custom_pins.is_empty());
-        assert!(p.collected.contains("a"));
+        assert!(p.found.contains("a"));
         assert!(p.fastest_game_gps);
 
         let mut p2 = UserProgress::default();
@@ -2595,7 +2648,7 @@ mod tests {
     #[test]
     fn progress_round_trips_every_field_and_defaults_are_off() {
         let d = UserProgress::default();
-        assert!(d.collected.is_empty());
+        assert!(d.found.collected().is_empty());
         assert!(d.enabled_categories.is_none());
         assert!(!d.hide_collected && !d.night_mode && !d.seen_follow_tip);
         assert!(!d.auto_open && !d.aim_with_player && !d.compass_rotate);
@@ -2628,7 +2681,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("progress.json");
         let mut p = UserProgress::default();
-        p.collected = HashSet::from(["card-1".into(), "watch-2".into()]);
+        p.found.add_live_found("card-1");
+        p.found.add_live_found("watch-2");
         p.enabled_categories = Some(HashSet::from(["card".into(), "watch".into()]));
         p.hide_collected = true;
         p.night_mode = true;
@@ -2659,7 +2713,7 @@ mod tests {
         p.save(&path).unwrap();
         let (q, warn) = UserProgress::load(&path);
         assert!(warn.is_none());
-        assert_eq!(q.collected, p.collected);
+        assert_eq!(q.found.collected(), p.found.collected());
         assert_eq!(q.enabled_categories, p.enabled_categories);
         assert!(q.hide_collected && q.night_mode && q.seen_follow_tip);
         assert_eq!((q.center_u, q.center_v, q.zoom), (Some(0.25), Some(0.75), Some(12.5)));
@@ -2677,6 +2731,59 @@ mod tests {
         assert_eq!(q.watch_exe.as_deref(), Some("custom-runner.exe"));
         assert_eq!(q.category_presets, p.category_presets);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn found_ledger_flattens_into_progress_json_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_progress_flat_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("progress.json");
+        let mut p = UserProgress::default();
+        p.found.add_live_found("app");
+        p.found.apply_save_snapshot(&HashSet::from(["saved".to_string()]));
+        p.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(json.get("found").is_none());
+        assert_eq!(json["collected"].as_array().unwrap().len(), 2);
+        assert_eq!(json["save_synced"].as_array().unwrap().len(), 1);
+        assert!(!text.contains("save_owned"));
+        let (loaded, warn) = UserProgress::load(&path);
+        assert!(warn.is_none());
+        assert!(loaded.found.contains("app") && !loaded.found.is_save_owned("app"));
+        assert!(loaded.found.contains("saved") && loaded.found.is_save_owned("saved"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_progress_runtime_conversions() {
+        let mut p = UserProgress::default();
+        assert!(p.aims_at_camera());
+        p.aim_with_player = true;
+        assert!(!p.aims_at_camera());
+        p.aim_with_player = false;
+        assert!(p.aims_at_camera());
+        p.bump_open_count();
+        assert_eq!(p.open_count, 1);
+        p.bump_open_count();
+        assert_eq!(p.open_count, 2);
+        let enabled = HashSet::from(["card".to_string()]);
+        let parked = HashSet::from(["old".to_string()]);
+        p.store_enabled_categories(&enabled, &parked);
+        assert_eq!(p.enabled_categories, Some(HashSet::from(["card".to_string(), "old".to_string()])));
+        let (split, unset) = p.enabled_categories_split();
+        assert!(!unset && split.len() == 2);
+        assert!(UserProgress::default().enabled_categories_split().1);
+        p.store_camera(0.25, 0.75, 12.5);
+        let (mut u, mut v, mut z) = (0.0, 0.0, 0.0);
+        p.load_camera(&mut u, &mut v, &mut z);
+        assert_eq!((u, v, z), (0.25, 0.75, 12.5));
+        assert_eq!(p.set_text_scale(9.0), TEXT_SCALE_MAX);
+        assert_eq!(p.set_text_scale(0.0), 1.0);
+        p.text_scale = 0.1;
+        p.normalize_text_scale();
+        assert_eq!(p.text_scale, TEXT_SCALE_MIN);
     }
 
     #[test]

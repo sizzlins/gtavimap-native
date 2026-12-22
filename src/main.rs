@@ -20,9 +20,8 @@ use coords::{
 use data::{
     is_permanent_category, load_map_data, migrate_enabled_categories, next_default_preset_name,
     parked_enabled_categories, upsert_category_preset, CategoryPreset, CustomPin, LoadQa, MapData,
-    UserProgress, CACHE_TTL, MAX_CUSTOM_PINS,
+    UserProgress, CACHE_TTL, MAX_CUSTOM_PINS, TEXT_SCALE_MAX, TEXT_SCALE_MIN,
 };
-use found::{FoundLedger, FoundSnapshot};
 use http::HttpClient;
 use live::{ram_category_matches, LivePlayer, LiveTracker, LiveWishlistCar};
 use render::{rgb_to_colorref, PixelCanvas};
@@ -71,8 +70,6 @@ const IDC_FONT_SLIDER: isize = 102;
 const IDC_FIRST_RESULT: isize = 103;
 const SIDEBAR_WIDTH: i32 = 336;
 const BASE_STATUS_HEIGHT: i32 = 26;
-const TEXT_SCALE_MIN: f32 = 0.75;
-const TEXT_SCALE_MAX: f32 = 2.5;
 // Trackbar messages (commctrl.h; windows-sys does not export them here).
 const TBM_GETPOS: u32 = 0x0400;
 const TBM_SETPOS: u32 = 0x0405;
@@ -85,14 +82,6 @@ const TBM_SETPAGESIZE: u32 = 0x0415;
 /// user's text scale times the monitor DPI scale.
 fn scaled_px(v: i32, text_scale: f32, dpi_scale: f32) -> i32 {
     (v as f32 * text_scale * dpi_scale).round() as i32
-}
-
-fn sanitize_text_scale(v: f32) -> f32 {
-    if v.is_finite() && v > 0.0 {
-        v.clamp(TEXT_SCALE_MIN, TEXT_SCALE_MAX)
-    } else {
-        1.0
-    }
 }
 
 /// Sidebar top-section geometry at a given text scale. At scale 1.0 this is
@@ -776,7 +765,6 @@ struct AppState {
     hwnd: HWND,
     search_hwnd: HWND,
     slider_hwnd: HWND,
-    text_scale: f32,
     dpi_scale: f32,
     waypoints: WaypointExchange,
     font_regular: HFONT,
@@ -800,12 +788,7 @@ struct AppState {
 
     exe_dir: PathBuf,
     progress_path: PathBuf,
-    /// Optional custom runner .exe name from progress.json (None = vodka.exe / larp.exe).
-    watch_exe: Option<String>,
-    /// Runner root remembered in progress.json; filled in automatically when a
-    /// custom install is discovered, so offline launches find its saves/scripts.
-    runner_dir: Option<String>,
-    found: FoundLedger,
+    progress: UserProgress,
     enabled_cats: HashSet<String>,
     /// Saved category keys missing from the current upstream dataset (partial
     /// or renamed data). Kept out of the visible selection but still saved, and
@@ -813,9 +796,6 @@ struct AppState {
     parked_cats: HashSet<String>,
     /// Previous category selection captured before a bulk change (All/None/Collectibles/Solo/Preset).
     prev_enabled_cats: Option<HashSet<String>>,
-    category_presets: Vec<CategoryPreset>,
-    hide_collected: bool,
-    night_mode: bool,
     sidebar_open: bool,
 
     cam: Camera,
@@ -850,15 +830,6 @@ struct AppState {
     follow_player: bool,
     auto_followed_session: bool,
     show_follow_tip: bool,
-    seen_follow_tip: bool,
-    seen_tips_v2: bool,
-    open_count: u32,
-    github_starred: bool,
-    seen_star_reminder: bool,
-    declined_mod_install: bool,
-    declined_mod_version: Option<String>,
-    skipped_update: Option<String>,
-    onboarding_rev: u32,
     install_targets: TargetReport,
     install_yes_btn: Option<BtnRect>,
     install_no_btn: Option<BtnRect>,
@@ -888,34 +859,14 @@ struct AppState {
     save_blocked: bool,
     load_warning: Option<String>,
     enabled_cats_unset: bool,
-    categories_migrated: bool,
 
     trail: PlayerTrail,
     show_trail: bool,
-    custom_pins: Vec<CustomPin>,
-    /// While following, show the marker the player is heading towards without alt-tabbing.
-    auto_open: bool,
-    /// Rotate the map so the live look direction points up while following.
-    compass_rotate: bool,
-    /// Keep the live in-game GPS on the correct side (legal routing; one-way streets respected).
-    fastest_game_gps: bool,
-    fastest_gps_default_migrated: bool,
-    /// Hidden progress.json `hide_star` switch (true hides the GitHub star button and star tips).
-    hide_star: bool,
-    /// Hidden progress.json `new_icons` switch (false = older icon atlas).
-    new_icons: bool,
     wishlist_hwnd: HWND,
     wishlist_popup_visible: bool,
     wishlist_popup_hover_row: Option<usize>,
     wishlist_save_ready: bool,
-    wishlist_radar_prompted: bool,
-    wishlist_radar_enabled: bool,
-    wishlist_win_x: Option<i32>,
-    wishlist_win_y: Option<i32>,
-    /// Hidden progress.json `wishlist_over_game` switch (topmost + unowned over GTA VI).
-    wishlist_over_game: bool,
     wishlist_save: WishlistSaveState,
-    wishlist_snooze_seq: u32,
     wishlist_snoozed: HashSet<String>,
     wishlist_prompt_yes_btn: Option<BtnRect>,
     wishlist_prompt_no_btn: Option<BtnRect>,
@@ -924,7 +875,6 @@ struct AppState {
     compass_tween: Option<CompassTween>,
     compass_last_tick: Option<Instant>,
     aimed_marker: Option<usize>,
-    aim_camera: bool,
     /// Counts timer ticks between recomputing the ahead-of-you marker (the scan
     /// walks every enabled marker, so 20 Hz is plenty and saves idle CPU).
     aimed_tick: u8,
@@ -949,7 +899,7 @@ impl AppState {
         if self.sidebar_open {
             // Grow with the text scale so labels keep room, but always leave
             // at least 200 px of map (the original small-window clamp).
-            let scaled_w = (SIDEBAR_WIDTH as f32 * self.text_scale * self.dpi_scale).round() as i32;
+            let scaled_w = (SIDEBAR_WIDTH as f32 * self.progress.text_scale * self.dpi_scale).round() as i32;
             scaled_w.min((self.win_w - self.scaled(200)).max(0))
         } else {
             0
@@ -957,7 +907,7 @@ impl AppState {
     }
 
     fn scaled(&self, v: i32) -> i32 {
-        scaled_px(v, self.text_scale, self.dpi_scale)
+        scaled_px(v, self.progress.text_scale, self.dpi_scale)
     }
 
     fn row_height(&self) -> i32 {
@@ -969,7 +919,7 @@ impl AppState {
     }
 
     fn top_layout(&self) -> TopLayout {
-        compute_top_layout(self.text_scale * self.dpi_scale)
+        compute_top_layout(self.progress.text_scale * self.dpi_scale)
     }
 
     fn list_top(&self) -> i32 {
@@ -986,7 +936,7 @@ impl AppState {
 
     /// Recreate the three UI fonts at the current text × DPI scale.
     unsafe fn refresh_fonts(&mut self) {
-        let s = self.text_scale * self.dpi_scale;
+        let s = self.progress.text_scale * self.dpi_scale;
         let regular = make_font((15.0 * s).round().max(6.0) as i32, false);
         let bold = make_font((15.0 * s).round().max(6.0) as i32, true);
         let small = make_font((13.0 * s).round().max(6.0) as i32, false);
@@ -1006,14 +956,14 @@ impl AppState {
     }
 
     unsafe fn apply_text_scale(&mut self, scale: f32, save: bool) {
-        let scale = sanitize_text_scale(scale);
-        if (scale - self.text_scale).abs() < 0.001 {
+        let previous = self.progress.text_scale;
+        let scale = self.progress.set_text_scale(scale);
+        if (scale - previous).abs() < 0.001 {
             if save {
                 self.save_progress();
             }
             return;
         }
-        self.text_scale = scale;
         self.refresh_fonts();
         self.layout_controls();
         if self.list_scroll > self.max_list_scroll() {
@@ -1039,9 +989,9 @@ impl AppState {
         if !self.enabled_cats.contains(&cat.key) {
             return false;
         }
-        let found = self.found.contains(&m.key);
+        let found = self.progress.found.contains(&m.key);
         !(found
-            && self.hide_collected
+            && self.progress.hide_collected
             && !crate::data::is_permanent_category(cat)
             && Some(mi) != self.selected_marker)
     }
@@ -1064,8 +1014,8 @@ impl AppState {
             BtnRect { id: BTN_ALL, x: x_all, y: t.btn1_y, w: w_all, h: t.btn_h, label: "All" },
             BtnRect { id: BTN_NONE, x: x_none, y: t.btn1_y, w: w_none, h: t.btn_h, label: "None" },
             BtnRect { id: BTN_PRESETS, x: x_pre, y: t.btn1_y, w: w_pre, h: t.btn_h, label: "Presets \u{25BE}" },
-            BtnRect { id: BTN_HIDE_FOUND, x: pad, y: t.btn2_y, w: bw, h: t.btn_h, label: if self.hide_collected { "Show Found" } else { "Hide Found" } },
-            BtnRect { id: BTN_DAY_NIGHT, x: pad + bw + gap, y: t.btn2_y, w: bw, h: t.btn_h, label: if self.night_mode { "Day Map" } else { "Night Map" } },
+            BtnRect { id: BTN_HIDE_FOUND, x: pad, y: t.btn2_y, w: bw, h: t.btn_h, label: if self.progress.hide_collected { "Show Found" } else { "Hide Found" } },
+            BtnRect { id: BTN_DAY_NIGHT, x: pad + bw + gap, y: t.btn2_y, w: bw, h: t.btn_h, label: if self.progress.night_mode { "Day Map" } else { "Night Map" } },
             BtnRect { id: BTN_REFRESH, x: pad + (bw + gap) * 2, y: t.btn2_y, w: bw, h: t.btn_h, label: "Refresh" },
         ]
     }
@@ -1075,20 +1025,20 @@ impl AppState {
         compute_map_buttons(
             mx,
             self.win_w,
-            self.text_scale,
+            self.progress.text_scale,
             self.dpi_scale,
             self.sidebar_open,
             self.follow_player,
             self.show_trail,
-            self.aim_camera,
-            fastest_gps_label(self.fastest_game_gps),
+            self.progress.aims_at_camera(),
+            fastest_gps_label(self.progress.fastest_game_gps),
         )
     }
 
     /// Direction auto-open aims along and the map arrow points: the camera (direct game memory, mod yaw fallback) or the character.
     fn aim_dir(&self, p: &LivePlayer) -> (f64, f64) {
         match self.live.cam_fwd {
-            Some(fwd) if self.aim_camera => self.smooth_cam_fwd.unwrap_or(fwd),
+            Some(fwd) if self.progress.aims_at_camera() => self.smooth_cam_fwd.unwrap_or(fwd),
             _ => (p.fwd_x, p.fwd_y),
         }
     }
@@ -1099,15 +1049,15 @@ impl AppState {
     /// smoothed heading; the 10 Hz mod yaw fallback uses the smooth tween. `dt: None` snaps
     /// immediately (toggles/startup).
     fn update_compass_rotation(&mut self, dt: Option<f64>) -> bool {
-        let aim = if self.compass_rotate && self.follow_player {
+        let aim = if self.progress.compass_rotate && self.follow_player {
             self.live.player.as_ref().map(|p| self.aim_dir(p))
         } else {
             None
         };
-        let live_follow = self.compass_rotate && self.follow_player && self.live.player.is_some();
-        let camera_direct = self.aim_camera && self.live.cam_fwd_direct;
+        let live_follow = self.progress.compass_rotate && self.follow_player && self.live.player.is_some();
+        let camera_direct = self.progress.aims_at_camera() && self.live.cam_fwd_direct;
         let target = compass_target(
-            self.compass_rotate,
+            self.progress.compass_rotate,
             self.follow_player,
             aim,
             self.cam.rotation,
@@ -1179,7 +1129,7 @@ impl AppState {
         let center_moved = (old_center.0 - self.cam.center_u).abs() > 1e-9
             || (old_center.1 - self.cam.center_v).abs() > 1e-9;
 
-        let direct_cam = self.aim_camera && self.live.cam_fwd_direct;
+        let direct_cam = self.progress.aims_at_camera() && self.live.cam_fwd_direct;
         let mut settled_yaw = true;
         if direct_cam {
             if let Some((fx, fy)) = sample.cam_fwd {
@@ -1215,8 +1165,8 @@ impl AppState {
     }
 
     fn toggle_compass(&mut self) {
-        self.compass_rotate = !self.compass_rotate;
-        if self.compass_rotate {
+        self.progress.compass_rotate = !self.progress.compass_rotate;
+        if self.progress.compass_rotate {
             self.loading_msg =
                 "Compass on: map turns with your look direction while following".into();
         } else {
@@ -1229,7 +1179,7 @@ impl AppState {
     }
 
     fn toggle_auto_open(&mut self) {
-        self.auto_open = !self.auto_open;
+        self.progress.auto_open = !self.progress.auto_open;
         self.update_aimed();
         self.save_progress();
         self.invalidate();
@@ -1237,14 +1187,14 @@ impl AppState {
 
     /// Toggle the live legal route, writing the plugin config.
     fn toggle_fastest_game_gps(&mut self) {
-        self.fastest_game_gps = !self.fastest_game_gps;
-        let write_res = self.live.write_fastest_gps_setting(self.fastest_game_gps);
+        self.progress.fastest_game_gps = !self.progress.fastest_game_gps;
+        let write_res = self.live.write_fastest_gps_setting(self.progress.fastest_game_gps);
         self.loading_msg = match write_res {
             Err(e) => format!("Fastest GPS setting write failed: {e}"),
             Ok(()) if !self.live.route_plugin_installed() => {
                 "Fastest GPS needs gtavimap_route.asi in your runner's plugins folder".into()
             }
-            Ok(()) if self.fastest_game_gps => {
+            Ok(()) if self.progress.fastest_game_gps => {
                 "Fastest GPS on: legal route by travel time (one-way streets respected)".into()
             }
             Ok(()) => {
@@ -1257,12 +1207,12 @@ impl AppState {
 
     /// Recompute the marker ahead of the player; returns true when it changed.
     fn update_aimed(&mut self) -> bool {
-        let next = match (&self.live.player, self.auto_open && self.follow_player) {
+        let next = match (&self.live.player, self.progress.auto_open && self.follow_player) {
             (Some(p), true) => {
                 let pts = self.data.markers.iter().enumerate().filter_map(|(i, m)| {
                     let cat = &self.data.categories[m.cat_idx];
-                    let hidden = self.hide_collected
-                        && self.found.contains(&m.key)
+                    let hidden = self.progress.hide_collected
+                        && self.progress.found.contains(&m.key)
                         && !is_permanent_category(cat);
                     (self.enabled_cats.contains(&cat.key) && !hidden)
                         .then_some((i, m.game_x, m.game_y))
@@ -1286,15 +1236,15 @@ impl AppState {
     }
 
     fn route_points(&self) -> Vec<(f64, f64)> {
-        self.custom_pins.iter().map(|p| (p.u, p.v)).collect()
+        self.progress.custom_pins.iter().map(|p| (p.u, p.v)).collect()
     }
 
     fn route_text(&self) -> String {
-        if self.custom_pins.len() >= 2 {
+        if self.progress.custom_pins.len() >= 2 {
             format!(
                 "{} across {} pins",
                 format_distance(route_distance_m(&self.route_points())),
-                self.custom_pins.len()
+                self.progress.custom_pins.len()
             )
         } else {
             String::new()
@@ -1371,21 +1321,21 @@ impl AppState {
     }
 
     fn add_custom_pin_at(&mut self, u: f64, v: f64) {
-        if self.custom_pins.len() >= MAX_CUSTOM_PINS {
+        if self.progress.custom_pins.len() >= MAX_CUSTOM_PINS {
             self.loading_msg = format!("Pin limit reached ({MAX_CUSTOM_PINS}); press X to clear");
             self.invalidate();
             return;
         }
-        let n = self.custom_pins.len() + 1;
-        self.custom_pins.push(CustomPin { u, v, label: format!("Pin {n}") });
+        let n = self.progress.custom_pins.len() + 1;
+        self.progress.custom_pins.push(CustomPin { u, v, label: format!("Pin {n}") });
         self.loading_msg = format!("Pin {n} dropped · Route: {}", self.route_text());
         self.save_progress();
         self.invalidate();
     }
 
     fn clear_custom_pins(&mut self) {
-        if !self.custom_pins.is_empty() {
-            self.custom_pins.clear();
+        if !self.progress.custom_pins.is_empty() {
+            self.progress.custom_pins.clear();
             self.loading_msg = "Custom pins cleared".into();
             self.save_progress();
             self.invalidate();
@@ -1400,7 +1350,7 @@ impl AppState {
         };
         let pts = self.data.markers.iter().enumerate().filter_map(|(i, m)| {
             let cat = &self.data.categories[m.cat_idx];
-            if self.enabled_cats.contains(&cat.key) && !self.found.contains(&m.key) {
+            if self.enabled_cats.contains(&cat.key) && !self.progress.found.contains(&m.key) {
                 Some((i, m.game_x, m.game_y))
             } else {
                 None
@@ -1445,10 +1395,10 @@ impl AppState {
         let Some(root) = self.live.runner_root().map(|p| p.to_string_lossy().into_owned()) else {
             return false;
         };
-        if self.runner_dir.as_deref() == Some(root.as_str()) {
+        if self.progress.runner_dir.as_deref() == Some(root.as_str()) {
             return false;
         }
-        self.runner_dir = Some(root);
+        self.progress.runner_dir = Some(root);
         self.save_progress();
         true
     }
@@ -1457,49 +1407,12 @@ impl AppState {
         if self.save_blocked {
             return;
         }
-        let snapshot = self.found.snapshot();
-        let p = UserProgress {
-            collected: snapshot.collected,
-            // Parked keys (categories missing from the current upstream data) stay
-            // in progress.json so a partial or renamed dataset never erases them.
-            enabled_categories: Some(self.enabled_cats.union(&self.parked_cats).cloned().collect()),
-            hide_collected: self.hide_collected,
-            night_mode: self.night_mode,
-            center_u: Some(self.cam.center_u),
-            center_v: Some(self.cam.center_v),
-            zoom: Some(self.cam.zoom),
-            seen_follow_tip: self.seen_follow_tip,
-            seen_tips_v2: self.seen_tips_v2,
-            open_count: self.open_count,
-            github_starred: self.github_starred,
-            seen_star_reminder: self.seen_star_reminder,
-            declined_mod_install: self.declined_mod_install,
-            declined_mod_version: self.declined_mod_version.clone(),
-            save_synced: snapshot.save_synced,
-            onboarding_rev: self.onboarding_rev,
-            custom_pins: self.custom_pins.clone(),
-            auto_open: self.auto_open,
-            aim_with_player: !self.aim_camera,
-            compass_rotate: self.compass_rotate,
-            new_icons: self.new_icons,
-            text_scale: self.text_scale,
-            waypoint: self.waypoints.waypoint(),
-            categories_migrated: self.categories_migrated,
-            category_presets: self.category_presets.clone(),
-            fastest_game_gps: self.fastest_game_gps,
-            fastest_gps_default_migrated: self.fastest_gps_default_migrated,
-            hide_star: self.hide_star,
-            wishlist_radar_prompted: self.wishlist_radar_prompted,
-            wishlist_radar_enabled: self.wishlist_radar_enabled,
-            wishlist_win_x: self.wishlist_win_x,
-            wishlist_win_y: self.wishlist_win_y,
-            wishlist_over_game: self.wishlist_over_game,
-            wishlist_snooze_seq: self.wishlist_snooze_seq,
-            watch_exe: self.watch_exe.clone(),
-            runner_dir: self.runner_dir.clone(),
-            skipped_update: self.skipped_update.clone(),
-        };
-        if let Err(e) = p.save(&self.progress_path) {
+        self.progress.waypoint = self.waypoints.waypoint();
+        // Parked keys (categories missing from the current upstream data) stay
+        // in progress.json so a partial or renamed dataset never erases them.
+        self.progress.store_enabled_categories(&self.enabled_cats, &self.parked_cats);
+        self.progress.store_camera(self.cam.center_u, self.cam.center_v, self.cam.zoom);
+        if let Err(e) = self.progress.save(&self.progress_path) {
             self.loading_msg = format!("Progress save failed: {e}");
         }
     }
@@ -1525,11 +1438,11 @@ impl AppState {
     }
 
     fn should_show_wishlist_prompt(&self) -> bool {
-        self.wishlist_save_ready && !self.wishlist_radar_prompted && !self.wishlist_completed()
+        self.wishlist_save_ready && !self.progress.wishlist_radar_prompted && !self.wishlist_completed()
     }
 
     fn visible_wishlist_cars(&self) -> Vec<LiveWishlistCar> {
-        if !self.wishlist_radar_enabled || !self.wishlist_unlocked() || self.wishlist_completed() {
+        if !self.progress.wishlist_radar_enabled || !self.wishlist_unlocked() || self.wishlist_completed() {
             return Vec::new();
         }
         let Some(ref w) = self.live.mod_wishlist else {
@@ -1559,10 +1472,10 @@ impl AppState {
     fn push_wishlist_cfg(&self) {
         let delivered = self.wishlist_delivered_models();
         self.live.write_wishlist_cfg(
-            self.wishlist_radar_enabled,
+            self.progress.wishlist_radar_enabled,
             self.wishlist_unlocked(),
             self.wishlist_completed(),
-            self.wishlist_snooze_seq,
+            self.progress.wishlist_snooze_seq,
             &delivered,
         );
     }
@@ -1573,7 +1486,7 @@ impl AppState {
             for c in vis {
                 self.wishlist_snoozed.insert(c.model);
             }
-            self.wishlist_snooze_seq = self.wishlist_snooze_seq.wrapping_add(1);
+            self.progress.wishlist_snooze_seq = self.progress.wishlist_snooze_seq.wrapping_add(1);
             self.save_progress();
             self.push_wishlist_cfg();
         }
@@ -1582,8 +1495,8 @@ impl AppState {
     }
 
     fn set_wishlist_radar_enabled(&mut self, enabled: bool) {
-        self.wishlist_radar_prompted = true;
-        self.wishlist_radar_enabled = enabled;
+        self.progress.wishlist_radar_prompted = true;
+        self.progress.wishlist_radar_enabled = enabled;
         self.wishlist_prompt_yes_btn = None;
         self.wishlist_prompt_no_btn = None;
         if enabled {
@@ -1592,8 +1505,8 @@ impl AppState {
                 .live
                 .target_report(EMBEDDED_SYNC_LUAU.as_bytes(), EMBEDDED_ROUTE_ASI);
             if !report.is_empty() {
-                self.declined_mod_install = false;
-                self.declined_mod_version = None;
+                self.progress.declined_mod_install = false;
+                self.progress.declined_mod_version = None;
                 self.install_targets = report;
                 self.loading_msg =
                     "Randy's Wish List radar enabled · install/update VISE script below to activate".into();
@@ -1622,7 +1535,7 @@ impl AppState {
         let cars = self.visible_wishlist_cars();
         let main_hidden = !self.hwnd.is_null()
             && unsafe { IsIconic(self.hwnd) != 0 || IsWindowVisible(self.hwnd) == 0 };
-        if wishlist_window_should_hide(cars.is_empty(), main_hidden, self.wishlist_over_game) {
+        if wishlist_window_should_hide(cars.is_empty(), main_hidden, self.progress.wishlist_over_game) {
             if self.wishlist_popup_visible {
                 self.wishlist_popup_visible = false;
                 self.wishlist_popup_hover_row = None;
@@ -1645,13 +1558,13 @@ impl AppState {
                 (unsafe { GetSystemMetrics(SM_CXSCREEN) }) - ww - 24
             };
             let def_y = if has_main { main_rc.top + 48 } else { 48 };
-            let x = self.wishlist_win_x.unwrap_or(def_x);
-            let y = self.wishlist_win_y.unwrap_or(def_y);
+            let x = self.progress.wishlist_win_x.unwrap_or(def_x);
+            let y = self.progress.wishlist_win_y.unwrap_or(def_y);
             clamp_wishlist_pos(x, y, ww, wh)
         } else {
             (0, 0)
         };
-        let (insert_after, z_flag) = if self.wishlist_over_game {
+        let (insert_after, z_flag) = if self.progress.wishlist_over_game {
             (HWND_TOPMOST, 0)
         } else {
             (ptr::null_mut(), SWP_NOZORDER)
@@ -1681,8 +1594,8 @@ impl AppState {
     }
 
     fn refresh_install_prompt(&mut self) {
-        let declined_this_version = self.declined_mod_install
-            && self.declined_mod_version.as_deref() == Some(env!("CARGO_PKG_VERSION"));
+        let declined_this_version = self.progress.declined_mod_install
+            && self.progress.declined_mod_version.as_deref() == Some(env!("CARGO_PKG_VERSION"));
         if declined_this_version {
             self.install_targets = TargetReport::default();
             self.install_yes_btn = None;
@@ -1722,8 +1635,8 @@ impl AppState {
     }
 
     fn decline_mod_install(&mut self) {
-        self.declined_mod_install = true;
-        self.declined_mod_version = Some(env!("CARGO_PKG_VERSION").to_string());
+        self.progress.declined_mod_install = true;
+        self.progress.declined_mod_version = Some(env!("CARGO_PKG_VERSION").to_string());
         self.install_targets = TargetReport::default();
         self.install_yes_btn = None;
         self.install_no_btn = None;
@@ -1753,7 +1666,7 @@ impl AppState {
             self.update_install_approved = false;
             self.update_yes_btn = None;
             self.update_no_btn = None;
-            self.skipped_update = Some(tag.clone());
+            self.progress.skipped_update = Some(tag.clone());
             if let Ok(exe) = std::env::current_exe() {
                 update::discard_staged(&exe);
             }
@@ -1768,12 +1681,12 @@ impl AppState {
         if self.show_follow_tip || self.tip_step.is_some() {
             let step = self.tip_step;
             self.show_follow_tip = false;
-            self.seen_follow_tip = true;
+            self.progress.seen_follow_tip = true;
             if step.is_some_and(|s| s >= TIP_WAYPOINT) {
-                self.seen_tips_v2 = true;
+                self.progress.seen_tips_v2 = true;
             }
             if step.is_some_and(|s| s == TIP_STAR_REMINDER || s == TIP_STAR_THANKS_2ND) {
-                self.seen_star_reminder = true;
+                self.progress.seen_star_reminder = true;
             }
             self.tip_step = None;
             self.tip_rect = None;
@@ -1788,14 +1701,14 @@ impl AppState {
 
     fn click_github_star(&mut self) -> ClickAction {
         let was_reminder = self.tip_step == Some(TIP_STAR_REMINDER);
-        self.github_starred = true;
+        self.progress.github_starred = true;
         self.show_follow_tip = false;
-        self.seen_follow_tip = true;
-        self.seen_tips_v2 = true;
-        if was_reminder || self.open_count >= 2 {
-            self.seen_star_reminder = true;
+        self.progress.seen_follow_tip = true;
+        self.progress.seen_tips_v2 = true;
+        if was_reminder || self.progress.open_count >= 2 {
+            self.progress.seen_star_reminder = true;
         }
-        self.tip_step = Some(if was_reminder || self.open_count == 2 {
+        self.tip_step = Some(if was_reminder || self.progress.open_count == 2 {
             TIP_STAR_THANKS_2ND
         } else {
             TIP_STAR_THANKS
@@ -1818,8 +1731,8 @@ impl AppState {
         match step {
             TIP_FOLLOW => {
                 self.show_follow_tip = false;
-                self.seen_follow_tip = true;
-                self.tip_step = if self.seen_tips_v2 { None } else { Some(TIP_WAYPOINT) };
+                self.progress.seen_follow_tip = true;
+                self.tip_step = if self.progress.seen_tips_v2 { None } else { Some(TIP_WAYPOINT) };
                 self.tip_rect = None;
                 self.save_progress();
                 self.invalidate();
@@ -1832,12 +1745,12 @@ impl AppState {
                 ClickAction::None
             }
             TIP_FASTEST_GPS => {
-                if self.hide_star {
-                    self.seen_tips_v2 = true;
+                if self.progress.hide_star {
+                    self.progress.seen_tips_v2 = true;
                     self.tip_step = None;
                 } else {
-                    self.tip_step = if self.github_starred {
-                        self.seen_tips_v2 = true;
+                    self.tip_step = if self.progress.github_starred {
+                        self.progress.seen_tips_v2 = true;
                         Some(TIP_STAR_THANKS)
                     } else {
                         Some(TIP_STAR)
@@ -1997,7 +1910,7 @@ impl AppState {
                 // Expand pre-v0.4.0 parent keys (weapon/other/vehicle/gang) once.
                 // Keys missing from this dataset are parked, not dropped, and merged
                 // back in automatically if upstream returns them later.
-                let legacy_cats = !self.categories_migrated;
+                let legacy_cats = !self.progress.categories_migrated;
                 let mut saved = self.enabled_cats.clone();
                 saved.extend(self.parked_cats.iter().cloned());
                 let (migrated, parked) = split_enabled_categories(
@@ -2009,7 +1922,7 @@ impl AppState {
                 let mut progress_dirty = legacy_cats || migrated != self.enabled_cats;
                 self.enabled_cats = migrated;
                 self.parked_cats = parked;
-                self.categories_migrated = true;
+                self.progress.categories_migrated = true;
                 self.loading_msg = loaded_status_message(
                     total_markers,
                     total_cats,
@@ -2021,7 +1934,7 @@ impl AppState {
                 self.aimed_marker = None;
                 self.hovered_marker = None;
                 self.selected_marker = None;
-                let aliases = self.found.migrate_aliases(&self.data.key_aliases);
+                let aliases = self.progress.found.migrate_aliases(&self.data.key_aliases);
                 if !aliases.is_empty() {
                     progress_dirty = true;
                 }
@@ -2172,8 +2085,8 @@ impl AppState {
         if let Some(wl) = outcome.wishlist {
             let changed_wl = self.wishlist_save != wl;
             self.wishlist_save = wl;
-            if self.wishlist_completed() && !self.wishlist_radar_prompted {
-                self.wishlist_radar_prompted = true;
+            if self.wishlist_completed() && !self.progress.wishlist_radar_prompted {
+                self.progress.wishlist_radar_prompted = true;
                 self.save_progress();
             }
             if changed_wl {
@@ -2185,7 +2098,7 @@ impl AppState {
         let mut added = 0usize;
         let mut removed = 0usize;
         if synced {
-            let delta = self.found.apply_save_snapshot(&outcome.matched);
+            let delta = self.progress.found.apply_save_snapshot(&outcome.matched);
             added = delta.added;
             removed = delta.removed;
         }
@@ -2223,7 +2136,7 @@ impl AppState {
         let Some(bridge) = self.save_bridge.lock().unwrap().clone() else { return };
         self.live.mod_done_dirty = false;
         let added = self
-            .found
+            .progress.found
             .add_mod_done(bridge.match_hashes(self.live.mod_done.iter()))
             .added;
         if added > 0 {
@@ -2253,7 +2166,7 @@ impl AppState {
                         exact_added_hashes.insert(h);
                     }
                     for key in keys {
-                        added += self.found.add_live_found(&key).added;
+                        added += self.progress.found.add_live_found(&key).added;
                     }
                 }
             }
@@ -2270,7 +2183,7 @@ impl AppState {
                 let mut best: Option<(usize, f64)> = None;
                 let mut candidates = 0usize;
                 for (i, m) in self.data.markers.iter().enumerate() {
-                    if self.found.contains(&m.key) {
+                    if self.progress.found.contains(&m.key) {
                         continue;
                     }
                     let cat = &self.data.categories[m.cat_idx];
@@ -2289,7 +2202,7 @@ impl AppState {
                 }
                 let Some((mi, _)) = best.filter(|_| candidates == 1) else { continue };
                 let m = &self.data.markers[mi];
-                if self.found.add_live_found(&m.key).added > 0 {
+                if self.progress.found.add_live_found(&m.key).added > 0 {
                     added += 1;
                     last_name = Some(m.name.clone());
                 }
@@ -2438,7 +2351,7 @@ impl AppState {
     fn toggle_marker_found(&mut self, mi: usize, record_undo: bool) {
         if let Some(m) = self.data.markers.get(mi) {
             let key = m.key.clone();
-            self.found.toggle_manual(&key, record_undo);
+            self.progress.found.toggle_manual(&key, record_undo);
             self.recompute_found_counts();
             self.selected_marker = Some(mi);
             self.save_progress();
@@ -2490,7 +2403,7 @@ impl AppState {
         }
         let mut ordered = hits;
         // Unfound pins first, nearest first within each group.
-        ordered.sort_by_key(|&mi| self.found.contains(&self.data.markers[mi].key));
+        ordered.sort_by_key(|&mi| self.progress.found.contains(&self.data.markers[mi].key));
         let total = ordered.len();
         ordered.truncate(12);
         // Snapshot marker keys before TrackPopupMenu: WM_DATA_READY can replace
@@ -2500,7 +2413,7 @@ impl AppState {
             .map(|mi| {
                 let m = &self.data.markers[mi];
                 let cat = &self.data.categories[m.cat_idx];
-                let label = marker_menu_label(&m.name, &cat.name, self.found.contains(&m.key));
+                let label = marker_menu_label(&m.name, &cat.name, self.progress.found.contains(&m.key));
                 (m.key.clone(), label)
             })
             .collect();
@@ -2570,7 +2483,7 @@ impl AppState {
             let found = c
                 .marker_indices
                 .iter()
-                .filter(|&&mi| self.found.contains(&self.data.markers[mi].key))
+                .filter(|&&mi| self.progress.found.contains(&self.data.markers[mi].key))
                 .count();
             self.cat_found_counts.push(found);
             if c.collectible {
@@ -2682,7 +2595,7 @@ impl AppState {
                     .tip_rect
                     .is_some_and(|(x0, y0, x1, y1)| x >= x0 && x < x1 && y >= y0 && y < y1);
             // If clicking the star button directly while a tip is open, let the button handler own the thank-you transition.
-            let on_star_btn = !right_click && !self.hide_star && hit_rect(self.map_buttons()[7], x, y);
+            let on_star_btn = !right_click && !self.progress.hide_star && hit_rect(self.map_buttons()[7], x, y);
             if !on_star_btn {
                 let action = self.advance_or_dismiss_tip(inside);
                 if inside {
@@ -2693,7 +2606,7 @@ impl AppState {
         // Floating toolbar buttons on top-left of map
         if !right_click {
             for b in self.map_buttons() {
-                if b.id == BTN_GITHUB_STAR && self.hide_star {
+                if b.id == BTN_GITHUB_STAR && self.progress.hide_star {
                     continue;
                 }
                 if hit_rect(b, x, y) {
@@ -2714,8 +2627,8 @@ impl AppState {
                             return ClickAction::AimMenu {
                                 x: b.x,
                                 y: b.y + b.h,
-                                aim_camera: self.aim_camera,
-                                compass_rotate: self.compass_rotate,
+                                aim_camera: self.progress.aims_at_camera(),
+                                compass_rotate: self.progress.compass_rotate,
                             };
                         }
                         BTN_FASTEST_GPS => self.toggle_fastest_game_gps(),
@@ -2731,7 +2644,7 @@ impl AppState {
         if x < sw {
             if !right_click {
                 if self.wishlist_toggle_btn.is_some_and(|b| hit_rect(b, x, y)) {
-                    self.set_wishlist_radar_enabled(!self.wishlist_radar_enabled);
+                    self.set_wishlist_radar_enabled(!self.progress.wishlist_radar_enabled);
                     return ClickAction::None;
                 }
                 for b in self.sidebar_buttons() {
@@ -2744,7 +2657,7 @@ impl AppState {
                             }
                             BTN_PRESETS => {
                                 let presets = self
-                                    .category_presets
+                                    .progress.category_presets
                                     .iter()
                                     .map(|p| {
                                         let active = p.categories.len() == self.enabled_cats.len()
@@ -2759,13 +2672,13 @@ impl AppState {
                                     y: b.y + b.h,
                                     presets,
                                     has_prev: self.prev_enabled_cats.is_some(),
-                                    default_name: next_default_preset_name(&self.category_presets),
+                                    default_name: next_default_preset_name(&self.progress.category_presets),
                                     font: self.font_regular,
-                                    scale: self.text_scale * self.dpi_scale,
+                                    scale: self.progress.text_scale * self.dpi_scale,
                                 };
                             }
-                            BTN_HIDE_FOUND => self.hide_collected = !self.hide_collected,
-                            BTN_DAY_NIGHT => self.night_mode = !self.night_mode,
+                            BTN_HIDE_FOUND => self.progress.hide_collected = !self.progress.hide_collected,
+                            BTN_DAY_NIGHT => self.progress.night_mode = !self.progress.night_mode,
                             BTN_REFRESH => self.start_data_load(true),
                             _ => {}
                         }
@@ -2859,20 +2772,20 @@ impl AppState {
             // 1. Render map viewport on CPU and blit via StretchDIBits
             let (mx, my, mw, mh) = self.map_rect();
             self.canvas.resize(mw as usize, mh as usize);
-            self.canvas.draw_tiles(&self.cam, &self.tiles, self.night_mode);
+            self.canvas.draw_tiles(&self.cam, &self.tiles, self.progress.night_mode);
             self.canvas.draw_markers(
                 &self.cam,
                 &self.data,
                 &self.enabled_cats,
-                self.found.collected(),
-                self.hide_collected,
+                self.progress.found.collected(),
+                self.progress.hide_collected,
                 self.hovered_marker.or(self.aimed_marker),
                 self.selected_marker,
             );
             if self.show_trail {
                 self.canvas.draw_trail(&self.cam, &self.trail);
             }
-            self.canvas.draw_custom_pins(&self.cam, &self.custom_pins);
+            self.canvas.draw_custom_pins(&self.cam, &self.progress.custom_pins);
             let live_wl_cars = self.visible_wishlist_cars();
             if !live_wl_cars.is_empty() {
                 let pts: Vec<(f64, f64)> = live_wl_cars.iter().map(|c| (c.x, c.y)).collect();
@@ -2989,33 +2902,33 @@ impl AppState {
             let map_btns = self.map_buttons();
             for b in map_btns {
                 if b.id == BTN_GITHUB_STAR {
-                    if !self.hide_star {
-                        draw_star_button(mem_dc, b, self.github_starred);
+                    if !self.progress.hide_star {
+                        draw_star_button(mem_dc, b, self.progress.github_starred);
                     }
                     continue;
                 }
                 let active = (b.id == BTN_FOLLOW && self.follow_player)
                     || (b.id == BTN_TRAIL && self.show_trail)
-                    || (b.id == BTN_AUTO_OPEN && self.auto_open)
-                    || (b.id == BTN_AIM_MODE && self.compass_rotate)
-                    || (b.id == BTN_FASTEST_GPS && self.fastest_game_gps);
+                    || (b.id == BTN_AUTO_OPEN && self.progress.auto_open)
+                    || (b.id == BTN_AIM_MODE && self.progress.compass_rotate)
+                    || (b.id == BTN_FASTEST_GPS && self.progress.fastest_game_gps);
                 let font = if b.id == BTN_TOGGLE_SIDEBAR { self.font_bold } else { self.font_small };
                 draw_button(mem_dc, b, active, font);
             }
             let fb = map_btns[1];
             let first_row_right = map_btns
                 .iter()
-                .filter(|b| !(b.id == BTN_GITHUB_STAR && self.hide_star) && b.y == fb.y)
+                .filter(|b| !(b.id == BTN_GITHUB_STAR && self.progress.hide_star) && b.y == fb.y)
                 .map(|b| b.x + b.w)
                 .max()
                 .unwrap_or(mx);
             let all_btns_bottom = map_btns
                 .iter()
-                .filter(|b| !(b.id == BTN_GITHUB_STAR && self.hide_star))
+                .filter(|b| !(b.id == BTN_GITHUB_STAR && self.progress.hide_star))
                 .map(|b| b.y + b.h)
                 .max()
                 .unwrap_or(self.scaled(8));
-            let top_badge_w = if self.custom_pins.len() >= 2 {
+            let top_badge_w = if self.progress.custom_pins.len() >= 2 {
                 self.scaled(204)
             } else {
                 self.scaled(180)
@@ -3027,7 +2940,7 @@ impl AppState {
             } else {
                 self.scaled(8)
             };
-            if self.custom_pins.len() >= 2 {
+            if self.progress.custom_pins.len() >= 2 {
                 let rw = self.scaled(204).min((mw - self.scaled(16)).max(120));
                 let ry = badge_y;
                 let rh = self.scaled(28);
@@ -3039,7 +2952,7 @@ impl AppState {
                 let route_txt = format!(
                     "Route {} · {} pins (X clears)",
                     format_distance(route_distance_m(&self.route_points())),
-                    self.custom_pins.len()
+                    self.progress.custom_pins.len()
                 );
                 draw_text_line(mem_dc, &route_txt, rx + self.scaled(6), ry, rx + rw - self.scaled(6), ry + rh, DT_CENTER);
                 badge_y = ry + rh + self.scaled(6);
@@ -3294,7 +3207,7 @@ impl AppState {
             y: t.title_y,
             w: wl_btn_w,
             h: t.title_h.max(18),
-            label: if self.wishlist_radar_enabled {
+            label: if self.progress.wishlist_radar_enabled {
                 "Wish List: On"
             } else {
                 "Wish List: Off"
@@ -3311,13 +3224,13 @@ impl AppState {
             t.title_y + t.title_h,
             DT_LEFT | DT_END_ELLIPSIS,
         );
-        draw_button(hdc, wl_btn, self.wishlist_radar_enabled, self.font_small);
+        draw_button(hdc, wl_btn, self.progress.wishlist_radar_enabled, self.font_small);
         self.wishlist_toggle_btn = Some(wl_btn);
 
         // Action buttons
         for b in self.sidebar_buttons() {
-            let active = (b.id == BTN_HIDE_FOUND && self.hide_collected)
-                || (b.id == BTN_DAY_NIGHT && self.night_mode);
+            let active = (b.id == BTN_HIDE_FOUND && self.progress.hide_collected)
+                || (b.id == BTN_DAY_NIGHT && self.progress.night_mode);
             draw_button(hdc, b, active, self.font_small);
         }
 
@@ -3327,7 +3240,7 @@ impl AppState {
         let (slider_x, _, _, _) = self.slider_rect();
         draw_text_line(
             hdc,
-            &format!("Text {:.0}%", self.text_scale * 100.0),
+            &format!("Text {:.0}%", self.progress.text_scale * 100.0),
             10,
             t.slider_y,
             slider_x - 4,
@@ -3388,7 +3301,7 @@ impl AppState {
             (COL_AMBER, "Live: run map as Admin (game elevated)".into())
         } else {
             let wait_for = self
-                .watch_exe
+                .progress.watch_exe
                 .as_deref()
                 .unwrap_or("vodka.exe / larp.exe");
             (COL_MUTED, format!("Live: waiting for {wait_for}"))
@@ -3423,7 +3336,7 @@ impl AppState {
             hovered_row: self.hovered_row,
             rows_rev: self.rows_rev,
             enabled_hash: enabled_cats_hash(&self.enabled_cats),
-            text_bits: self.text_scale.to_bits(),
+            text_bits: self.progress.text_scale.to_bits(),
             dpi_bits: self.dpi_scale.to_bits(),
             dist_bucket,
         };
@@ -3507,7 +3420,7 @@ impl AppState {
                         ListRow::Marker(mi) => {
                             let m = &self.data.markers[mi];
                             let cat = &self.data.categories[m.cat_idx];
-                            let found = self.found.contains(&m.key);
+                            let found = self.progress.found.contains(&m.key);
                             let row_bg = if self.hovered_row == Some(idx) { COL_ROW_HOVER } else { COL_PANEL };
                             let icon_sz = self.scaled(16);
                             let ix = self.scaled(9);
@@ -3546,7 +3459,7 @@ impl AppState {
     unsafe fn draw_tooltip(&self, hdc: HDC, mi: usize, mx: i32, my: i32, mw: i32, mh: i32, bottom_right: bool) {
         let Some(m) = self.data.markers.get(mi) else { return };
         let cat = &self.data.categories[m.cat_idx];
-        let found = self.found.contains(&m.key);
+        let found = self.progress.found.contains(&m.key);
 
         let pad = 10;
         let card_w = self.scaled(370).min((mw - 16).max(240));
@@ -3787,7 +3700,7 @@ impl AppState {
         } else if let Some(mi) = self.selected_marker.filter(|&mi| self.marker_visible(mi)) {
             let m = &self.data.markers[mi];
             let c = &self.data.categories[m.cat_idx];
-            let st = if self.found.contains(&m.key) { "FOUND" } else { "NOT FOUND" };
+            let st = if self.progress.found.contains(&m.key) { "FOUND" } else { "NOT FOUND" };
             format!("[{st}] {} — {} ({:.0}, {:.0})", m.name, c.name, m.game_x, m.game_y)
         } else {
             self.loading_msg.clone()
@@ -4421,7 +4334,7 @@ unsafe fn run_click_action(hwnd: HWND, cell: &RefCell<AppState>, action: ClickAc
                 }
             } else if picked == MENU_AIM_CAMERA || picked == MENU_AIM_PLAYER {
                 if let Ok(mut state) = cell.try_borrow_mut() {
-                    state.aim_camera = picked == MENU_AIM_CAMERA;
+                    state.progress.aim_with_player = picked != MENU_AIM_CAMERA;
                     state.update_aimed();
                     state.update_compass_rotation(None);
                     state.save_progress();
@@ -4505,7 +4418,7 @@ unsafe fn run_click_action(hwnd: HWND, cell: &RefCell<AppState>, action: ClickAc
                 if let Some(name) = prompt_preset_name(hwnd, font, scale, &default_name) {
                     if let Ok(mut state) = cell.try_borrow_mut() {
                         let s = &mut *state;
-                        match upsert_category_preset(&mut s.category_presets, &name, &s.enabled_cats) {
+                        match upsert_category_preset(&mut s.progress.category_presets, &name, &s.enabled_cats) {
                             Ok(updated) => {
                                 let count = s.enabled_cats.len();
                                 let verb = if updated { "Updated" } else { "Saved" };
@@ -4538,7 +4451,7 @@ unsafe fn run_click_action(hwnd: HWND, cell: &RefCell<AppState>, action: ClickAc
             } else if picked >= MENU_PRESET_LOAD_BASE && picked < MENU_PRESET_LOAD_BASE + presets.len() {
                 let idx = picked - MENU_PRESET_LOAD_BASE;
                 if let Ok(mut state) = cell.try_borrow_mut() {
-                    if let Some(preset) = state.category_presets.get(idx).cloned() {
+                    if let Some(preset) = state.progress.category_presets.get(idx).cloned() {
                         state.prev_enabled_cats = Some(state.enabled_cats.clone());
                         let raw: HashSet<String> = preset.categories.into_iter().collect();
                         state.enabled_cats = if state.data.categories.is_empty() {
@@ -4561,8 +4474,8 @@ unsafe fn run_click_action(hwnd: HWND, cell: &RefCell<AppState>, action: ClickAc
                 let idx = picked - MENU_PRESET_OVERWRITE_BASE;
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     let s = &mut *state;
-                    if let Some(name) = s.category_presets.get(idx).map(|p| p.name.clone()) {
-                        let _ = upsert_category_preset(&mut s.category_presets, &name, &s.enabled_cats);
+                    if let Some(name) = s.progress.category_presets.get(idx).map(|p| p.name.clone()) {
+                        let _ = upsert_category_preset(&mut s.progress.category_presets, &name, &s.enabled_cats);
                         s.loading_msg = format!(
                             "Updated preset \"{name}\" ({} categories)",
                             s.enabled_cats.len()
@@ -4574,8 +4487,8 @@ unsafe fn run_click_action(hwnd: HWND, cell: &RefCell<AppState>, action: ClickAc
             } else if picked >= MENU_PRESET_DELETE_BASE && picked < MENU_PRESET_DELETE_BASE + presets.len() {
                 let idx = picked - MENU_PRESET_DELETE_BASE;
                 if let Ok(mut state) = cell.try_borrow_mut() {
-                    if idx < state.category_presets.len() {
-                        let removed = state.category_presets.remove(idx);
+                    if idx < state.progress.category_presets.len() {
+                        let removed = state.progress.category_presets.remove(idx);
                         state.loading_msg = format!("Deleted preset \"{}\"", removed.name);
                         state.save_progress();
                         state.invalidate();
@@ -4671,7 +4584,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let Ok(mut state) = cell.try_borrow_mut() else {
                     return DefWindowProcW(hwnd, msg, wparam, lparam);
                 };
-                state.found.clear_undo();
+                state.progress.found.clear_undo();
                 let on_btn = state.map_buttons().iter().any(|&b| hit_rect(b, x, y));
                 if x >= state.sidebar_w() && !on_btn && y < state.win_h - state.status_height() {
                     state.dragging = true;
@@ -4761,10 +4674,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     update_approved = state.update_install_approved;
                     if state.show_follow_tip || state.tip_step.is_some() {
-                        state.seen_follow_tip = true;
-                        state.seen_tips_v2 = true;
+                        state.progress.seen_follow_tip = true;
+                        state.progress.seen_tips_v2 = true;
                         if matches!(state.tip_step, Some(TIP_STAR_REMINDER | TIP_STAR_THANKS_2ND)) {
-                            state.seen_star_reminder = true;
+                            state.progress.seen_star_reminder = true;
                         }
                     }
                     state.save_progress();
@@ -4872,8 +4785,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 } else if !state.live.game_running {
                     state.was_game_running = false;
                 }
-                if state.wishlist_completed() && !state.wishlist_radar_prompted {
-                    state.wishlist_radar_prompted = true;
+                if state.wishlist_completed() && !state.progress.wishlist_radar_prompted {
+                    state.progress.wishlist_radar_prompted = true;
                     state.save_progress();
                     dirty = true;
                 }
@@ -4911,8 +4824,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                     if state.active_tip_step() == Some(TIP_FOLLOW) {
                         state.show_follow_tip = false;
-                        state.seen_follow_tip = true;
-                        state.tip_step = if state.seen_tips_v2 { None } else { Some(TIP_WAYPOINT) };
+                        state.progress.seen_follow_tip = true;
+                        state.tip_step = if state.progress.seen_tips_v2 { None } else { Some(TIP_WAYPOINT) };
                         state.tip_rect = None;
                         state.save_progress();
                         dirty = true;
@@ -4938,7 +4851,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 // Follow centering and live compass animation run at display refresh in
                 // advance_smooth_motion(); the timer only handles non-following snaps.
                 let live_follow =
-                    state.compass_rotate && state.follow_player && state.live.player.is_some();
+                    state.progress.compass_rotate && state.follow_player && state.live.player.is_some();
                 if !live_follow {
                     let now = Instant::now();
                     let compass_dt = state
@@ -5004,7 +4917,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let on_btn = state.map_buttons().iter().any(|&b| hit_rect(b, x, y));
             if x >= state.sidebar_w() && y < state.win_h - state.status_height() && !on_btn {
                 // The first click of a double-click toggled a marker; undo it.
-                if state.found.undo().is_some() {
+                if state.progress.found.undo().is_some() {
                     state.recompute_found_counts();
                     state.save_progress();
                 }
@@ -5123,13 +5036,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 0x44 => {
                     // D -> Day/Night toggle
-                    state.night_mode = !state.night_mode;
+                    state.progress.night_mode = !state.progress.night_mode;
                     state.save_progress();
                     state.invalidate();
                 }
                 0x48 => {
                     // H -> Hide/Show Found toggle
-                    state.hide_collected = !state.hide_collected;
+                    state.progress.hide_collected = !state.progress.hide_collected;
                     state.save_progress();
                     state.invalidate();
                 }
@@ -5234,8 +5147,8 @@ unsafe extern "system" fn wishlist_wnd_proc(
                 let mut rc = std::mem::zeroed::<RECT>();
                 if GetWindowRect(hwnd, &mut rc) != 0 {
                     let (nx, ny) = clamp_wishlist_pos(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
-                    state.wishlist_win_x = Some(nx);
-                    state.wishlist_win_y = Some(ny);
+                    state.progress.wishlist_win_x = Some(nx);
+                    state.progress.wishlist_win_y = Some(ny);
                     if nx != rc.left || ny != rc.top {
                         move_to = Some((nx, ny));
                     }
@@ -5423,6 +5336,8 @@ fn main() {
     let progress_path = exe_dir.join("progress.json");
     let (mut progress, load_warning) = UserProgress::load(&progress_path);
     apply_one_time_onboarding_reset(&mut progress);
+    progress.bump_open_count();
+    progress.normalize_text_scale();
     icons::set_new_icons(progress.new_icons);
 
     let client = Arc::new(HttpClient::new().expect("WinHTTP init failed"));
@@ -5482,7 +5397,7 @@ fn main() {
         }
     }
 
-    let text_scale = sanitize_text_scale(progress.text_scale);
+    let text_scale = progress.text_scale;
     let font_regular = unsafe { make_font((15.0 * text_scale * dpi_scale).round().max(6.0) as i32, false) };
     let font_bold = unsafe { make_font((15.0 * text_scale * dpi_scale).round().max(6.0) as i32, true) };
     let font_small = unsafe { make_font((13.0 * text_scale * dpi_scale).round().max(6.0) as i32, false) };
@@ -5538,13 +5453,7 @@ fn main() {
     };
 
     let mut cam = Camera::default();
-    if let (Some(u), Some(v)) = (progress.center_u, progress.center_v) {
-        cam.center_u = u;
-        cam.center_v = v;
-    }
-    if let Some(z) = progress.zoom {
-        cam.zoom = z;
-    }
+    progress.load_camera(&mut cam.center_u, &mut cam.center_v, &mut cam.zoom);
     cam.clamp();
 
     let tiles = TileManager::new(
@@ -5599,15 +5508,17 @@ fn main() {
     unsafe { GetClientRect(hwnd, &mut rc) };
     let update_slot = Arc::new(Mutex::new(None::<String>));
     let startup_skipped_update = progress.skipped_update.clone();
-    let startup_runner_dir = progress.runner_dir.clone();
+    let startup_watch_exe = progress.watch_exe.clone();
+    let startup_runner = progress.runner_dir.clone().map(PathBuf::from);
+    let waypoints = WaypointExchange::new(progress.waypoint);
+    let (enabled_cats, enabled_cats_unset) = progress.enabled_categories_split();
 
     let mut state = Box::new(AppState {
         hwnd,
         search_hwnd,
         slider_hwnd,
-        text_scale,
         dpi_scale,
-        waypoints: WaypointExchange::new(progress.waypoint),
+        waypoints,
         font_regular,
         font_bold,
         font_small,
@@ -5625,19 +5536,11 @@ fn main() {
             .unwrap_or_else(|| "Starting...".into()),
         exe_dir,
         progress_path,
-        watch_exe: progress.watch_exe.clone(),
-        runner_dir: progress.runner_dir,
-        found: FoundLedger::from_snapshot(FoundSnapshot {
-            collected: progress.collected,
-            save_synced: progress.save_synced,
-        }),
-        enabled_cats_unset: progress.enabled_categories.is_none(),
-        enabled_cats: progress.enabled_categories.unwrap_or_default(),
+        progress,
+        enabled_cats,
+        enabled_cats_unset,
         parked_cats: HashSet::new(),
         prev_enabled_cats: None,
-        category_presets: progress.category_presets,
-        hide_collected: progress.hide_collected,
-        night_mode: progress.night_mode,
         sidebar_open: true,
         cam,
         canvas: PixelCanvas::new(),
@@ -5662,22 +5565,10 @@ fn main() {
         hovered_stack: 0,
         selected_marker: None,
         hovered_row: None,
-        live: LiveTracker::with_config(
-            progress.watch_exe.clone(),
-            startup_runner_dir.map(PathBuf::from),
-        ),
+        live: LiveTracker::with_config(startup_watch_exe, startup_runner),
         follow_player: false,
         auto_followed_session: false,
         show_follow_tip: false,
-        seen_follow_tip: progress.seen_follow_tip,
-        seen_tips_v2: progress.seen_tips_v2,
-        open_count: progress.open_count.saturating_add(1),
-        github_starred: progress.github_starred,
-        seen_star_reminder: progress.seen_star_reminder,
-        declined_mod_install: progress.declined_mod_install,
-        declined_mod_version: progress.declined_mod_version,
-        skipped_update: progress.skipped_update,
-        onboarding_rev: progress.onboarding_rev,
         install_targets: TargetReport::default(),
         install_yes_btn: None,
         install_no_btn: None,
@@ -5704,27 +5595,13 @@ fn main() {
         save_summary: None,
         save_blocked: load_warning.is_some(),
         load_warning,
-        categories_migrated: progress.categories_migrated,
         trail: PlayerTrail::default(),
         show_trail: true,
-        custom_pins: progress.custom_pins.clone(),
-        auto_open: progress.auto_open,
-        compass_rotate: progress.compass_rotate,
-        fastest_game_gps: progress.fastest_game_gps,
-        fastest_gps_default_migrated: progress.fastest_gps_default_migrated,
-        hide_star: progress.hide_star,
-        new_icons: progress.new_icons,
         wishlist_hwnd,
         wishlist_popup_visible: false,
         wishlist_popup_hover_row: None,
         wishlist_save_ready: false,
-        wishlist_radar_prompted: progress.wishlist_radar_prompted,
-        wishlist_radar_enabled: progress.wishlist_radar_enabled,
-        wishlist_win_x: progress.wishlist_win_x,
-        wishlist_win_y: progress.wishlist_win_y,
-        wishlist_over_game: progress.wishlist_over_game,
         wishlist_save: WishlistSaveState::default(),
-        wishlist_snooze_seq: progress.wishlist_snooze_seq,
         wishlist_snoozed: HashSet::new(),
         wishlist_prompt_yes_btn: None,
         wishlist_prompt_no_btn: None,
@@ -5733,7 +5610,6 @@ fn main() {
         compass_tween: None,
         compass_last_tick: None,
         aimed_marker: None,
-        aim_camera: !progress.aim_with_player,
         aimed_tick: 0,
         idle_trimmed: false,
         last_idle_trim: None,
@@ -5750,7 +5626,7 @@ fn main() {
         rows_cache: None,
     });
 
-    let _ = state.live.write_fastest_gps_setting(state.fastest_game_gps);
+    let _ = state.live.write_fastest_gps_setting(state.progress.fastest_game_gps);
     state.live.poll();
     if let Some(ref p) = state.live.player.clone() {
         state.trail.record(p.u, p.v);
@@ -5768,12 +5644,12 @@ fn main() {
     }
     state.tip_step = startup_tip_step(
         player_live,
-        state.seen_follow_tip,
-        state.seen_tips_v2,
-        state.open_count,
-        state.github_starred,
-        state.seen_star_reminder,
-        state.hide_star,
+        state.progress.seen_follow_tip,
+        state.progress.seen_tips_v2,
+        state.progress.open_count,
+        state.progress.github_starred,
+        state.progress.seen_star_reminder,
+        state.progress.hide_star,
     );
     state.show_follow_tip = state.tip_step == Some(TIP_FOLLOW);
     state.was_game_running = state.live.game_running;
@@ -5907,14 +5783,14 @@ mod font_scale_tests {
 
     #[test]
     fn sanitize_text_scale_clamps_and_defaults() {
-        assert_eq!(sanitize_text_scale(1.0), 1.0);
-        assert_eq!(sanitize_text_scale(0.0), 1.0);
-        assert_eq!(sanitize_text_scale(-2.0), 1.0);
-        assert_eq!(sanitize_text_scale(f32::NAN), 1.0);
-        assert_eq!(sanitize_text_scale(f32::INFINITY), 1.0);
-        assert_eq!(sanitize_text_scale(0.5), TEXT_SCALE_MIN);
-        assert_eq!(sanitize_text_scale(9.0), TEXT_SCALE_MAX);
-        assert_eq!(sanitize_text_scale(1.5), 1.5);
+        assert_eq!(UserProgress::sanitize_text_scale(1.0), 1.0);
+        assert_eq!(UserProgress::sanitize_text_scale(0.0), 1.0);
+        assert_eq!(UserProgress::sanitize_text_scale(-2.0), 1.0);
+        assert_eq!(UserProgress::sanitize_text_scale(f32::NAN), 1.0);
+        assert_eq!(UserProgress::sanitize_text_scale(f32::INFINITY), 1.0);
+        assert_eq!(UserProgress::sanitize_text_scale(0.5), TEXT_SCALE_MIN);
+        assert_eq!(UserProgress::sanitize_text_scale(9.0), TEXT_SCALE_MAX);
+        assert_eq!(UserProgress::sanitize_text_scale(1.5), 1.5);
     }
 
     #[test]
@@ -6371,22 +6247,22 @@ mod state_tests {
     use windows_sys::Win32::System::Threading::{GetGuiResources, GR_GDIOBJECTS};
 
     fn set_found(st: &mut AppState, keys: &[&str]) {
-        st.found = FoundLedger::from_snapshot(FoundSnapshot {
-            collected: keys.iter().map(|k| k.to_string()).collect(),
-            save_synced: HashSet::new(),
-        });
+        st.progress.found = found::FoundLedger::default();
+        for key in keys {
+            st.progress.found.add_live_found(key);
+        }
     }
 
     fn clear_found(st: &mut AppState) {
-        st.found = FoundLedger::from_snapshot(FoundSnapshot::default());
+        st.progress.found = found::FoundLedger::default();
     }
 
     fn mark_found(st: &mut AppState, key: &str) {
-        st.found.add_live_found(key);
+        st.progress.found.add_live_found(key);
     }
 
     fn found_keys(st: &AppState) -> HashSet<String> {
-        st.found.collected().clone()
+        st.progress.found.collected().clone()
     }
 
     fn test_state(id: &str) -> AppState {
@@ -6402,11 +6278,19 @@ mod state_tests {
         let client = Arc::new(HttpClient::new().expect("WinHTTP session"));
         let tiles = TileManager::test_new_with_tiles(Vec::new());
         let screenshots = ScreenshotCache::test_new_with_shots(Vec::new());
-        AppState {
+        let mut progress = UserProgress::default();
+        progress.seen_tips_v2 = true;
+        progress.open_count = 1;
+        progress.declined_mod_install = true;
+        progress.declined_mod_version = Some(env!("CARGO_PKG_VERSION").to_string());
+        progress.onboarding_rev = ONBOARDING_REV;
+        progress.fastest_game_gps = false;
+        progress.fastest_gps_default_migrated = true;
+        progress.wishlist_radar_prompted = true;
+        progress.aim_with_player = true;        AppState {
             hwnd: 1 as HWND,
             search_hwnd: std::ptr::null_mut(),
             slider_hwnd: std::ptr::null_mut(),
-            text_scale: 1.0,
             dpi_scale: 1.0,
             waypoints: WaypointExchange::new(None),
             font_regular: std::ptr::null_mut(),
@@ -6424,15 +6308,10 @@ mod state_tests {
             loading_msg: String::new(),
             exe_dir: dir.clone(),
             progress_path: dir.join("progress.json"),
-            watch_exe: None,
-            runner_dir: None,
-            found: FoundLedger::from_snapshot(FoundSnapshot::default()),
+            progress,
             enabled_cats: HashSet::new(),
             parked_cats: HashSet::new(),
             prev_enabled_cats: None,
-            category_presets: Vec::new(),
-            hide_collected: false,
-            night_mode: false,
             sidebar_open: true,
             cam: Camera::default(),
             canvas: PixelCanvas::new(),
@@ -6461,15 +6340,6 @@ mod state_tests {
             follow_player: false,
             auto_followed_session: false,
             show_follow_tip: false,
-            seen_follow_tip: false,
-            seen_tips_v2: true,
-            open_count: 1,
-            github_starred: false,
-            seen_star_reminder: false,
-            declined_mod_install: true,
-            declined_mod_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-            skipped_update: None,
-            onboarding_rev: ONBOARDING_REV,
             install_targets: TargetReport::default(),
             install_yes_btn: None,
             install_no_btn: None,
@@ -6497,27 +6367,13 @@ mod state_tests {
             save_blocked: false,
             load_warning: None,
             enabled_cats_unset: false,
-            categories_migrated: false,
             trail: PlayerTrail::default(),
             show_trail: true,
-            custom_pins: Vec::new(),
-            auto_open: false,
-            compass_rotate: false,
-            fastest_game_gps: false,
-            fastest_gps_default_migrated: true,
-            hide_star: false,
-            new_icons: false,
             wishlist_hwnd: ptr::null_mut(),
             wishlist_popup_visible: false,
             wishlist_popup_hover_row: None,
             wishlist_save_ready: true,
-            wishlist_radar_prompted: true,
-            wishlist_radar_enabled: false,
-            wishlist_win_x: None,
-            wishlist_win_y: None,
-            wishlist_over_game: false,
             wishlist_save: WishlistSaveState::default(),
-            wishlist_snooze_seq: 0,
             wishlist_snoozed: HashSet::new(),
             wishlist_prompt_yes_btn: None,
             wishlist_prompt_no_btn: None,
@@ -6526,7 +6382,6 @@ mod state_tests {
             compass_tween: None,
             compass_last_tick: None,
             aimed_marker: None,
-            aim_camera: false,
             aimed_tick: 0,
             idle_trimmed: false,
             last_idle_trim: None,
@@ -6579,9 +6434,9 @@ mod state_tests {
     fn compass_rotation_snaps_direct_camera_and_tweens_mod_fallback() {
         let mut st = test_state("compass");
         let pi = std::f64::consts::PI;
-        st.compass_rotate = true;
+        st.progress.compass_rotate = true;
         st.follow_player = true;
-        st.aim_camera = true;
+        st.progress.aim_with_player = false;
         st.live.player = Some(LivePlayer {
             x: 0.0,
             y: 0.0,
@@ -6613,19 +6468,19 @@ mod state_tests {
         assert_eq!(st.cam.rotation, expected);
         assert!(st.compass_tween.is_none());
         // Player-aim mode ignores the direct camera flag and tweens player heading.
-        st.aim_camera = false;
+        st.progress.aim_with_player = true;
         st.cam.rotation = 0.0;
         let east = heading_rotation(1.0, 0.0);
         assert!(st.update_compass_rotation(Some(0.035)));
         assert!((st.cam.rotation - east * 0.25).abs() < 1e-12);
         assert!(st.compass_tween.is_some());
         // Compass off resets north-up immediately.
-        st.compass_rotate = false;
+        st.progress.compass_rotate = false;
         assert!(st.update_compass_rotation(Some(0.016)));
         assert_eq!(st.cam.rotation, 0.0);
         assert!(st.compass_tween.is_none());
         // Compass on with Follow off freezes at the current heading.
-        st.compass_rotate = true;
+        st.progress.compass_rotate = true;
         st.follow_player = false;
         st.cam.rotation = 0.7;
         st.compass_tween = None;
@@ -6666,7 +6521,7 @@ mod state_tests {
 
         // Hide Found hides collected collectibles, keeps permanent places, and
         // leaves the selected pin visible. Category filter gates everything.
-        st.hide_collected = true;
+        st.progress.hide_collected = true;
         assert!(!st.marker_visible(0));
         assert!(st.marker_visible(1));
         assert!(st.marker_visible(2));
@@ -6685,7 +6540,7 @@ mod state_tests {
         assert_eq!(st.cat_found_counts, vec![1, 1]);
 
         // Default layout at 1280x800, text scale 1.0, DPI 1.0.
-        st.hide_collected = false;
+        st.progress.hide_collected = false;
         assert_eq!(st.sidebar_w(), 336);
         assert_eq!(st.map_rect(), (336, 0, 944, 774));
         assert_eq!(st.row_height(), 26);
@@ -6705,8 +6560,8 @@ mod state_tests {
             ]
         );
         assert!(btns.iter().all(|b| b.x >= 0 && b.y >= 0 && b.w > 0 && b.h > 0 && b.x + b.w <= 336));
-        st.hide_collected = true;
-        st.night_mode = true;
+        st.progress.hide_collected = true;
+        st.progress.night_mode = true;
         let toggled = st.sidebar_buttons();
         assert_eq!(toggled[4].label, "Show Found");
         assert_eq!(toggled[5].label, "Day Map");
@@ -6736,25 +6591,25 @@ mod state_tests {
             v: 0.5,
         };
         st.live.cam_fwd = Some((0.0, 1.0));
-        st.aim_camera = true;
+        st.progress.aim_with_player = false;
         assert_eq!(st.aim_dir(&p), (0.0, 1.0));
         st.live.cam_fwd = None;
         assert_eq!(st.aim_dir(&p), (0.3, 0.4));
         st.live.cam_fwd = Some((1.0, 0.0));
-        st.aim_camera = false;
+        st.progress.aim_with_player = true;
         assert_eq!(st.aim_dir(&p), (0.3, 0.4));
 
         // Custom pin route text only appears at 2+ pins.
-        st.custom_pins = vec![CustomPin { u: 0.0, v: 0.0, label: "Pin 1".into() }];
+        st.progress.custom_pins = vec![CustomPin { u: 0.0, v: 0.0, label: "Pin 1".into() }];
         assert_eq!(st.route_points(), vec![(0.0, 0.0)]);
         assert_eq!(st.route_text(), "");
-        st.custom_pins.push(CustomPin { u: 0.1, v: 0.0, label: "Pin 2".into() });
+        st.progress.custom_pins.push(CustomPin { u: 0.1, v: 0.0, label: "Pin 2".into() });
         let dist = route_distance_m(&st.route_points());
         assert_eq!(st.route_text(), format!("{} across 2 pins", format_distance(dist)));
 
         // Hit testing: overlapping markers ordered by distance then index,
         // filtered by visibility, and out-of-map/sidebar clicks return nothing.
-        st.hide_collected = false;
+        st.progress.hide_collected = false;
         let (mx, my, mw, mh) = st.map_rect();
         let (sx, sy) = st.cam.uv_to_viewport(0.5, 0.5, mw as f64, mh as f64);
         let hx = mx + sx.round() as i32;
@@ -6765,7 +6620,7 @@ mod state_tests {
         st.enabled_cats.remove("shop");
         assert_eq!(st.markers_at(hx, hy), vec![0, 1]);
         st.enabled_cats.insert("shop".into());
-        st.hide_collected = true;
+        st.progress.hide_collected = true;
         assert_eq!(st.markers_at(hx, hy), vec![1, 2]);
         st.selected_marker = Some(0);
         assert_eq!(st.markers_at(hx, hy), vec![0, 1, 2]);
@@ -6791,8 +6646,8 @@ mod state_tests {
     fn update_aimed_tracks_auto_open_heading_and_filters() {
         let mut st = test_state("aimed");
         st.follow_player = true;
-        st.auto_open = true;
-        st.aim_camera = false;
+        st.progress.auto_open = true;
+        st.progress.aim_with_player = true;
         st.enabled_cats = ["card"].into_iter().map(String::from).collect();
         let mut m0 = marker("ahead", 0, 0.5, 0.5);
         m0.game_x = 10.0;
@@ -6827,17 +6682,17 @@ mod state_tests {
         assert!(!st.update_aimed(), "unchanged aimed marker returns false");
 
         // Hiding the found aimed pin clears it; un-hiding restores it.
-        st.hide_collected = true;
+        st.progress.hide_collected = true;
         mark_found(&mut st, "ahead");
         assert!(st.update_aimed());
         assert_eq!(st.aimed_marker, None);
-        st.hide_collected = false;
+        st.progress.hide_collected = false;
         clear_found(&mut st);
         assert!(st.update_aimed());
         assert_eq!(st.aimed_marker, Some(0));
 
         // Camera aim direction overrides player facing; missing camera falls back.
-        st.aim_camera = true;
+        st.progress.aim_with_player = false;
         st.live.cam_fwd = Some((0.0, -1.0));
         assert!(st.update_aimed());
         assert_eq!(st.aimed_marker, Some(1));
@@ -6846,10 +6701,10 @@ mod state_tests {
         assert_eq!(st.aimed_marker, Some(0));
 
         // Aiming only runs while auto-open + following with a live player.
-        st.auto_open = false;
+        st.progress.auto_open = false;
         assert!(st.update_aimed());
         assert_eq!(st.aimed_marker, None);
-        st.auto_open = true;
+        st.progress.auto_open = true;
         st.follow_player = false;
         assert!(!st.update_aimed());
         assert_eq!(st.aimed_marker, None);
@@ -6862,13 +6717,13 @@ mod state_tests {
 
         // toggle_auto_open flips the flag, recomputes aim, and persists progress.
         st.live.player = Some(p);
-        st.auto_open = false;
+        st.progress.auto_open = false;
         st.aimed_marker = None;
         st.toggle_auto_open();
-        assert!(st.auto_open);
+        assert!(st.progress.auto_open);
         assert_eq!(st.aimed_marker, Some(0));
         st.toggle_auto_open();
-        assert!(!st.auto_open);
+        assert!(!st.progress.auto_open);
         assert_eq!(st.aimed_marker, None);
         let (prog, warn) = UserProgress::load(&st.progress_path);
         assert!(warn.is_none());
@@ -7011,7 +6866,7 @@ mod state_tests {
         st.cam.center_v = 0.5;
         st.cam.zoom = 10.0;
         st.cam.rotation = 0.0;
-        st.category_presets = vec![CategoryPreset {
+        st.progress.category_presets = vec![CategoryPreset {
             name: "Cards".into(),
             categories: vec!["card".into()],
         }];
@@ -7070,15 +6925,15 @@ mod state_tests {
         let hb = side_btn(&st, BTN_HIDE_FOUND);
         let (x, y) = center_btn(hb);
         st.handle_click(x, y, false);
-        assert!(st.hide_collected);
+        assert!(st.progress.hide_collected);
         st.handle_click(x, y, false);
-        assert!(!st.hide_collected);
+        assert!(!st.progress.hide_collected);
         let db = side_btn(&st, BTN_DAY_NIGHT);
         let (x, y) = center_btn(db);
         st.handle_click(x, y, false);
-        assert!(st.night_mode);
+        assert!(st.progress.night_mode);
         st.handle_click(x, y, false);
-        assert!(!st.night_mode);
+        assert!(!st.progress.night_mode);
 
         // Map toolbar: sidebar toggle changes map rect; reopen using recomputed button.
         let toggle = |st: &AppState| {
@@ -7138,10 +6993,10 @@ mod state_tests {
             .expect("auto-open button");
         let (x, y) = center_btn(ab);
         st.handle_click(x, y, false);
-        assert!(st.auto_open);
+        assert!(st.progress.auto_open);
 
-        st.compass_rotate = true;
-        st.aim_camera = false;
+        st.progress.compass_rotate = true;
+        st.progress.aim_with_player = true;
         let am = *st
             .map_buttons()
             .iter()
@@ -7156,8 +7011,8 @@ mod state_tests {
             }
             _ => panic!("expected aim menu"),
         }
-        st.compass_rotate = false;
-        st.auto_open = false;
+        st.progress.compass_rotate = false;
+        st.progress.auto_open = false;
 
         // Map click toggles found at the hovered pin; right-click opens a stack menu.
         st.enabled_cats = ["card", "shop"].into_iter().map(String::from).collect();
@@ -7168,9 +7023,9 @@ mod state_tests {
         let (mx, my, mw, mh) = st.map_rect();
         let (sx, sy) = st.cam.uv_to_viewport(0.5, 0.5, mw as f64, mh as f64);
         let (hx, hy) = (mx + sx.round() as i32, my + sy.round() as i32);
-        st.hide_collected = false;
+        st.progress.hide_collected = false;
         st.handle_click(hx, hy, false);
-        assert!(st.found.contains("m0"));
+        assert!(st.progress.found.contains("m0"));
         assert_eq!(st.selected_marker, Some(0));
 
         match st.handle_click(hx, hy, true) {
@@ -7194,7 +7049,7 @@ mod state_tests {
 
         // Clicking the pin again un-marks it; clicking empty map clears selection.
         st.handle_click(hx, hy, false);
-        assert!(!st.found.contains("m0"));
+        assert!(!st.progress.found.contains("m0"));
         assert_eq!(st.selected_marker, Some(0));
         st.handle_click(mx + 5, my + 5, false);
         assert_eq!(st.selected_marker, None);
@@ -7255,28 +7110,28 @@ mod state_tests {
 
         st.add_custom_pin_at(0.2, 0.4);
         assert_eq!(
-            st.custom_pins,
+            st.progress.custom_pins,
             vec![CustomPin { u: 0.2, v: 0.4, label: "Pin 1".into() }]
         );
         st.add_custom_pin_at(0.3, 0.6);
-        assert_eq!(st.custom_pins[1].label, "Pin 2");
+        assert_eq!(st.progress.custom_pins[1].label, "Pin 2");
         assert!(
             st.loading_msg.starts_with("Pin 2 dropped") && st.loading_msg.contains("across 2 pins"),
             "{}",
             st.loading_msg
         );
-        for i in st.custom_pins.len()..MAX_CUSTOM_PINS {
-            st.custom_pins.push(CustomPin {
+        for i in st.progress.custom_pins.len()..MAX_CUSTOM_PINS {
+            st.progress.custom_pins.push(CustomPin {
                 u: 0.0,
                 v: 0.0,
                 label: format!("Pin {}", i + 1),
             });
         }
         st.add_custom_pin_at(0.9, 0.9);
-        assert_eq!(st.custom_pins.len(), MAX_CUSTOM_PINS);
+        assert_eq!(st.progress.custom_pins.len(), MAX_CUSTOM_PINS);
         assert!(st.loading_msg.contains("Pin limit reached (64)"), "{}", st.loading_msg);
         st.clear_custom_pins();
-        assert!(st.custom_pins.is_empty());
+        assert!(st.progress.custom_pins.is_empty());
         assert_eq!(st.loading_msg, "Custom pins cleared");
 
         // Waypoint bridge: writes coords/clear request beside the sync mod storage.
@@ -7323,7 +7178,7 @@ mod state_tests {
 
         // Compass toggle snaps to the direct camera while following and saves state.
         st.follow_player = true;
-        st.compass_rotate = false;
+        st.progress.compass_rotate = false;
         st.cam.rotation = 0.0;
         st.live.player = Some(LivePlayer {
             x: 0.0,
@@ -7336,15 +7191,15 @@ mod state_tests {
         });
         st.live.cam_fwd = Some((1.0, 0.0));
         st.live.cam_fwd_direct = true;
-        st.aim_camera = true;
+        st.progress.aim_with_player = false;
         st.toggle_compass();
-        assert!(st.compass_rotate);
+        assert!(st.progress.compass_rotate);
         assert!((st.cam.rotation - heading_rotation(1.0, 0.0)).abs() < 1e-12);
         assert!(st.loading_msg.contains("Compass on"));
         let (prog, _) = UserProgress::load(&st.progress_path);
         assert!(prog.compass_rotate);
         st.toggle_compass();
-        assert!(!st.compass_rotate);
+        assert!(!st.progress.compass_rotate);
         assert_eq!(st.cam.rotation, 0.0);
         assert_eq!(st.loading_msg, "Compass off: north up");
         let (prog, _) = UserProgress::load(&st.progress_path);
@@ -7355,19 +7210,19 @@ mod state_tests {
         st.live.test_set_route_cfg_path(cfg_path.clone());
         let fastest_btn = *st.map_buttons().iter().find(|b| b.id == BTN_FASTEST_GPS).unwrap();
         st.handle_click(fastest_btn.x + 4, fastest_btn.y + 4, false);
-        assert!(st.fastest_game_gps);
+        assert!(st.progress.fastest_game_gps);
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "1\n");
         assert_eq!(st.map_buttons().iter().find(|b| b.id == BTN_FASTEST_GPS).unwrap().label, "Fastest GPS");
         let (prog, _) = UserProgress::load(&st.progress_path);
         assert!(prog.fastest_game_gps);
         st.handle_click(fastest_btn.x + 4, fastest_btn.y + 4, false);
-        assert!(!st.fastest_game_gps);
+        assert!(!st.progress.fastest_game_gps);
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "0\n");
         assert_eq!(st.map_buttons().iter().find(|b| b.id == BTN_FASTEST_GPS).unwrap().label, "Fastest off");
         let (prog, _) = UserProgress::load(&st.progress_path);
         assert!(!prog.fastest_game_gps);
         st.handle_click(fastest_btn.x + 4, fastest_btn.y + 4, false);
-        assert!(st.fastest_game_gps);
+        assert!(st.progress.fastest_game_gps);
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "1\n");
         assert_eq!(fastest_gps_label(false), "Fastest off");
         assert_eq!(fastest_gps_label(true), "Fastest GPS");
@@ -7375,64 +7230,64 @@ mod state_tests {
         // Full progress round-trip through save_progress.
         set_found(&mut st, &["a", "b"]);
         st.enabled_cats = HashSet::from(["card".to_string()]);
-        st.hide_collected = true;
-        st.night_mode = true;
+        st.progress.hide_collected = true;
+        st.progress.night_mode = true;
         st.cam.center_u = 0.4;
         st.cam.center_v = 0.6;
         st.cam.zoom = 12.5;
-        st.seen_follow_tip = true;
+        st.progress.seen_follow_tip = true;
         st.show_follow_tip = true;
-        st.custom_pins = vec![CustomPin { u: 0.1, v: 0.2, label: "Pin 1".into() }];
-        st.auto_open = true;
-        st.aim_camera = false;
-        st.compass_rotate = true;
-        st.new_icons = true;
-        st.text_scale = 1.5;
+        st.progress.custom_pins = vec![CustomPin { u: 0.1, v: 0.2, label: "Pin 1".into() }];
+        st.progress.auto_open = true;
+        st.progress.aim_with_player = true;
+        st.progress.compass_rotate = true;
+        st.progress.new_icons = true;
+        st.progress.text_scale = 1.5;
         st.waypoints = WaypointExchange::new(Some((10.0, 20.0)));
-        st.category_presets = vec![CategoryPreset {
+        st.progress.category_presets = vec![CategoryPreset {
             name: "P".into(),
             categories: vec!["card".into()],
         }];
-        st.categories_migrated = true;
+        st.progress.categories_migrated = true;
         st.save_progress();
         let (p, warn) = UserProgress::load(&st.progress_path);
         assert!(warn.is_none());
-        assert_eq!(p.collected, found_keys(&st));
+        assert_eq!(p.found.collected(), &found_keys(&st));
         assert_eq!(p.enabled_categories, Some(st.enabled_cats.clone()));
         assert!(p.hide_collected && p.night_mode && p.seen_follow_tip && p.auto_open);
         assert!(p.aim_with_player && p.compass_rotate && p.new_icons && p.categories_migrated);
         assert_eq!((p.center_u, p.center_v, p.zoom), (Some(0.4), Some(0.6), Some(12.5)));
-        assert_eq!(p.custom_pins, st.custom_pins);
+        assert_eq!(p.custom_pins, st.progress.custom_pins);
         assert_eq!(p.text_scale, 1.5);
         assert_eq!(p.waypoint, Some((10.0, 20.0)));
-        assert_eq!(p.category_presets, st.category_presets);
+        assert_eq!(p.category_presets, st.progress.category_presets);
 
         // save_blocked suppresses writes until cleared.
         st.save_blocked = true;
         mark_found(&mut st, "blocked");
         st.save_progress();
         let (p, _) = UserProgress::load(&st.progress_path);
-        assert!(!p.collected.contains("blocked"));
+        assert!(!p.found.contains("blocked"));
         st.save_blocked = false;
         st.save_progress();
         let (p, _) = UserProgress::load(&st.progress_path);
-        assert!(p.collected.contains("blocked"));
+        assert!(p.found.contains("blocked"));
 
         st.show_follow_tip = true;
-        st.seen_follow_tip = false;
+        st.progress.seen_follow_tip = false;
         st.save_progress();
         st.dismiss_follow_tip();
-        assert!(!st.show_follow_tip && st.seen_follow_tip);
+        assert!(!st.show_follow_tip && st.progress.seen_follow_tip);
         let (p, _) = UserProgress::load(&st.progress_path);
         assert!(p.seen_follow_tip);
 
         // Multi-step onboarding tour: Follow -> Waypoint -> Fastest GPS -> Star -> Thanks.
         st.show_follow_tip = true;
-        st.seen_follow_tip = false;
-        st.seen_tips_v2 = false;
-        st.github_starred = false;
-        st.seen_star_reminder = false;
-        st.open_count = 1;
+        st.progress.seen_follow_tip = false;
+        st.progress.seen_tips_v2 = false;
+        st.progress.github_starred = false;
+        st.progress.seen_star_reminder = false;
+        st.progress.open_count = 1;
         st.tip_step = Some(TIP_FOLLOW);
         st.tip_rect = Some((100, 100, 400, 200));
         assert!(matches!(st.handle_click(150, 150, false), ClickAction::None));
@@ -7445,9 +7300,9 @@ mod state_tests {
         assert_eq!(st.tip_step, Some(TIP_STAR));
         st.tip_rect = Some((100, 100, 400, 200));
         assert!(matches!(st.handle_click(150, 150, false), ClickAction::OpenUrl(GITHUB_REPO_URL)));
-        assert!(st.github_starred);
+        assert!(st.progress.github_starred);
         assert_eq!(st.tip_step, Some(TIP_STAR_THANKS));
-        assert!(st.seen_tips_v2);
+        assert!(st.progress.seen_tips_v2);
         // Clicking anywhere dismisses the thank-you card.
         assert!(matches!(st.handle_click(50, 50, false), ClickAction::None));
         assert_eq!(st.tip_step, None);
@@ -7459,16 +7314,16 @@ mod state_tests {
         assert_eq!(startup_tip_step(true, true, true, 2, false, false, true), None);
 
         // Secret hide_star JSON flag suppresses toolbar star clicks and skips TIP_STAR after TIP_FASTEST_GPS.
-        st.hide_star = true;
-        st.github_starred = false;
+        st.progress.hide_star = true;
+        st.progress.github_starred = false;
         let star_btn = st.map_buttons()[7];
         assert!(matches!(st.handle_click(star_btn.x + 4, star_btn.y + 4, false), ClickAction::None));
-        assert!(!st.github_starred);
+        assert!(!st.progress.github_starred);
         st.tip_step = Some(TIP_FASTEST_GPS);
         st.tip_rect = Some((100, 100, 400, 200));
         assert!(matches!(st.handle_click(150, 150, false), ClickAction::None));
         assert_eq!(st.tip_step, None);
-        st.hide_star = false;
+        st.progress.hide_star = false;
 
         // Search sorts matching categories A->Z and matching markers A->Z then closest to player.
         let mut s_far = marker("safe-far", 0, 0.5, 0.5);
@@ -7521,7 +7376,7 @@ mod state_tests {
         assert_eq!(legacy.onboarding_rev, ONBOARDING_REV);
         assert_eq!(legacy.open_count, 0);
         assert!(!legacy.seen_follow_tip && !legacy.seen_tips_v2 && !legacy.seen_star_reminder);
-        assert!(legacy.collected.contains("card-1"));
+        assert!(legacy.found.contains("card-1"));
         assert!(legacy.fastest_game_gps && legacy.fastest_gps_default_migrated);
         // Existing v0.6.0-0.6.2 users with fastest_game_gps=false flip on once, then can turn it off normally.
         let mut prior_off: UserProgress = serde_json::from_str(
@@ -7542,9 +7397,9 @@ mod state_tests {
         assert_eq!(legacy.open_count, 1);
         assert!(legacy.seen_follow_tip && legacy.seen_tips_v2 && legacy.seen_star_reminder);
         // Clicking the star toolbar button directly during the 2nd-open reminder lights it up and thanks them.
-        st.open_count = 2;
-        st.github_starred = false;
-        st.seen_star_reminder = false;
+        st.progress.open_count = 2;
+        st.progress.github_starred = false;
+        st.progress.seen_star_reminder = false;
         st.tip_step = Some(TIP_STAR_REMINDER);
         st.tip_rect = Some((100, 100, 400, 200));
         let star_btn = st.map_buttons()[7];
@@ -7552,7 +7407,7 @@ mod state_tests {
             st.handle_click(star_btn.x + 4, star_btn.y + 4, false),
             ClickAction::OpenUrl(GITHUB_REPO_URL)
         ));
-        assert!(st.github_starred && st.seen_star_reminder);
+        assert!(st.progress.github_starred && st.progress.seen_star_reminder);
         assert_eq!(st.tip_step, Some(TIP_STAR_THANKS_2ND));
 
         // One-click Yes / No mod installer card: Yes installs sync + embedded asi without overwriting;
@@ -7562,7 +7417,7 @@ mod state_tests {
         std::fs::create_dir_all(runner.join("plugins")).unwrap();
         let only_layout = vec![runner::RunnerLayout::for_root(&runner)];
         st.live.test_set_candidate_layouts(only_layout.clone());
-        st.declined_mod_install = false;
+        st.progress.declined_mod_install = false;
         st.refresh_install_prompt();
         assert!(!st.install_targets.is_empty());
         st.accept_mod_install(b"FAKEASI");
@@ -7608,16 +7463,16 @@ mod state_tests {
         st.install_no_btn = Some(BtnRect { id: 0, x: 400, y: 400, w: 56, h: 26, label: "No" });
         st.tip_step = None;
         st.handle_click(410, 410, false);
-        assert!(st.declined_mod_install && st.install_targets.is_empty());
+        assert!(st.progress.declined_mod_install && st.install_targets.is_empty());
         let (p, _) = UserProgress::load(&st.progress_path);
         assert!(p.declined_mod_install);
         assert_eq!(p.declined_mod_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
         // A new app version prompts again for an outdated installed mod.
         std::fs::write(runner.join("scripts").join("gtavimap_sync.luau"), b"OLD_SYNC").unwrap();
-        st.declined_mod_version = Some("0.0.0".into());
+        st.progress.declined_mod_version = Some("0.0.0".into());
         st.refresh_install_prompt();
         assert!(!st.install_targets.is_empty());
-        st.declined_mod_version = Some(env!("CARGO_PKG_VERSION").into());
+        st.progress.declined_mod_version = Some(env!("CARGO_PKG_VERSION").into());
         st.refresh_install_prompt();
         assert!(st.install_targets.is_empty());
         st.tiles.shutdown();
@@ -7729,7 +7584,7 @@ mod state_tests {
         assert_eq!(st.loading_msg, "Live pickup synced: Near Pin");
         assert!(st.live.pending_pickups.is_empty());
         let (prog, _) = UserProgress::load(&st.progress_path);
-        assert!(prog.collected.contains("near"));
+        assert!(prog.found.contains("near"));
 
         st.live.pending_pickups = vec![
             LivePickup { hash: 0, meta_30: 0, meta_38: 0x68DF_C7F8, x: 201.0, y: 200.0 },
@@ -7739,7 +7594,7 @@ mod state_tests {
         ];
         st.sync_live_collectibles();
         assert_eq!(found_keys(&st).len(), 3);
-        assert!(!st.found.contains("fourth"));
+        assert!(!st.progress.found.contains("fourth"));
         assert_eq!(st.loading_msg, "Live synced +2 found item(s) from game RAM");
 
         // Mod done hashes mark mapped pins once per dirty flag; unknown hashes add nothing.
@@ -7758,7 +7613,7 @@ mod state_tests {
         assert_eq!(st.loading_msg, "Mod synced +2 robbery/stunt/gang/weapon item(s)");
         clear_found(&mut st);
         st.sync_mod_done();
-        assert!(st.found.collected().is_empty());
+        assert!(st.progress.found.collected().is_empty());
         st.loading_msg = "unchanged".into();
         st.live.mod_done = HashSet::from([0x9999]);
         st.live.mod_done_dirty = true;
@@ -7814,7 +7669,7 @@ mod state_tests {
         assert!(st.loading_msg.contains("Auto-synced +2 found item(s) from save"));
         assert!(st.loading_msg.contains("Save 50.0%"));
         let (prog, _) = UserProgress::load(&st.progress_path);
-        assert!(prog.collected.contains("near") && prog.collected.contains("second"));
+        assert!(prog.found.contains("near") && prog.found.contains("second"));
 
         // No pending outcome is a no-op besides clearing the in-flight flag.
         st.save_sync_in_flight = true;
@@ -7963,12 +7818,12 @@ mod state_tests {
         assert_eq!(st.hovered_marker, None);
 
         // Hiding a found collectible exposes the next visible marker under the cursor.
-        st.hide_collected = true;
+        st.progress.hide_collected = true;
         mark_found(&mut st, "m0");
         st.update_hover(hx, hy);
         assert_eq!(st.hovered_marker, Some(2));
         assert_eq!(st.hovered_stack, 1);
-        st.hide_collected = false;
+        st.progress.hide_collected = false;
         clear_found(&mut st);
 
         // Nearest uncollected jump messages for no-player, success, and none-left.
@@ -8053,10 +7908,10 @@ mod state_tests {
         st.jump_to_marker(999);
         assert_eq!(st.selected_marker, None);
         clear_found(&mut st);
-        st.found.toggle_manual("m0", true);
+        st.progress.found.toggle_manual("m0", true);
         st.toggle_marker_found(0, false);
-        assert!(!st.found.contains("m0"));
-        assert!(st.found.undo().is_none());
+        assert!(!st.progress.found.contains("m0"));
+        assert!(st.progress.found.undo().is_none());
         st.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&st.exe_dir);
     }
@@ -8141,7 +7996,7 @@ mod state_tests {
         st.aimed_marker = Some(1);
         st.selected_marker = Some(0);
         st.show_follow_tip = true;
-        st.custom_pins = vec![
+        st.progress.custom_pins = vec![
             CustomPin { u: 0.4, v: 0.4, label: "Pin 1".into() },
             CustomPin { u: 0.6, v: 0.6, label: "Pin 2".into() },
         ];
@@ -8186,11 +8041,11 @@ mod state_tests {
 
             // Text-scale slider path recreates fonts, clamps the scale, and repaints.
             st.apply_text_scale(1.5, false);
-            assert_eq!(st.text_scale, 1.5);
+            assert_eq!(st.progress.text_scale, 1.5);
             assert!(!st.font_regular.is_null() && !st.font_bold.is_null() && !st.font_small.is_null());
             st.apply_text_scale(1.5, false);
             st.apply_text_scale(9.0, false);
-            assert_eq!(st.text_scale, TEXT_SCALE_MAX);
+            assert_eq!(st.progress.text_scale, TEXT_SCALE_MAX);
             st.paint(mem);
             // Repeated text-scale changes with a live cached sidebar must not leak GDI
             // objects: old fonts used to stay selected in the cache DC, so DeleteObject failed.
@@ -8277,9 +8132,9 @@ mod state_tests {
         std::fs::create_dir_all(root.join("data").join("7952987A")).unwrap();
         st.live.set_runner_root(Some(root.clone()));
         assert!(st.adopt_live_runner_root());
-        assert_eq!(st.runner_dir.as_deref(), Some(root.to_string_lossy().as_ref()));
+        assert_eq!(st.progress.runner_dir.as_deref(), Some(root.to_string_lossy().as_ref()));
         let (prog, _) = UserProgress::load(&st.progress_path);
-        assert_eq!(prog.runner_dir.as_deref(), st.runner_dir.as_deref());
+        assert_eq!(prog.runner_dir.as_deref(), st.progress.runner_dir.as_deref());
         assert!(!st.adopt_live_runner_root(), "unchanged root does not rewrite progress");
         // An invalid folder is ignored and leaves the remembered root alone.
         st.live.set_runner_root(Some(st.exe_dir.join("missing")));
@@ -8291,8 +8146,8 @@ mod state_tests {
     #[test]
     fn wishlist_radar_prompt_gating_snooze_and_toggle() {
         let mut st = test_state("wishlist");
-        st.wishlist_radar_prompted = false;
-        st.wishlist_radar_enabled = false;
+        st.progress.wishlist_radar_prompted = false;
+        st.progress.wishlist_radar_enabled = false;
         // Prompt waits until save state is known so complete saves never flash it.
         st.wishlist_save_ready = false;
         assert!(!st.should_show_wishlist_prompt());
@@ -8310,7 +8165,7 @@ mod state_tests {
         st.wishlist_prompt_yes_btn = Some(BtnRect { id: 0, x: 110, y: 160, w: 76, h: 26, label: "Yes" });
         st.wishlist_prompt_no_btn = Some(BtnRect { id: 0, x: 200, y: 160, w: 76, h: 26, label: "No" });
         assert!(matches!(st.handle_click(150, 130, false), ClickAction::None));
-        assert!(!st.wishlist_radar_enabled && !st.wishlist_radar_prompted);
+        assert!(!st.progress.wishlist_radar_enabled && !st.progress.wishlist_radar_prompted);
         st.wishlist_prompt_rect = None;
         st.wishlist_prompt_yes_btn = None;
         st.wishlist_prompt_no_btn = None;
@@ -8332,7 +8187,7 @@ mod state_tests {
             cars: vec![car.clone()],
         });
         st.set_wishlist_radar_enabled(true);
-        assert!(st.wishlist_radar_prompted && st.wishlist_radar_enabled);
+        assert!(st.progress.wishlist_radar_prompted && st.progress.wishlist_radar_enabled);
         assert!(st.visible_wishlist_cars().is_empty(), "hidden until mission unlocked");
 
         // Unlocking mission reveals the spotted car.
@@ -8342,7 +8197,7 @@ mod state_tests {
         // Snoozing hides the current car until it leaves the loaded area, then resets.
         st.snooze_wishlist_cars();
         assert!(st.visible_wishlist_cars().is_empty());
-        assert_eq!(st.wishlist_snooze_seq, 1);
+        assert_eq!(st.progress.wishlist_snooze_seq, 1);
         let (saved, _) = UserProgress::load(&st.progress_path);
         assert_eq!(saved.wishlist_snooze_seq, 1, "snooze seq persists across app restart");
         st.live.mod_wishlist.as_mut().unwrap().cars.clear();
@@ -8361,7 +8216,7 @@ mod state_tests {
 
         // Disabling via toggle hides and persists to progress.json.
         st.set_wishlist_radar_enabled(false);
-        assert!(!st.wishlist_radar_enabled && st.visible_wishlist_cars().is_empty());
+        assert!(!st.progress.wishlist_radar_enabled && st.visible_wishlist_cars().is_empty());
         let (p, _) = UserProgress::load(&st.progress_path);
         assert!(p.wishlist_radar_prompted && !p.wishlist_radar_enabled);
         st.tiles.shutdown();
@@ -8395,7 +8250,7 @@ mod state_tests {
         assert!(wishlist_window_should_hide(true, false, true));
 
         let mut st = test_state("wl_over_game");
-        st.wishlist_over_game = true;
+        st.progress.wishlist_over_game = true;
         st.save_progress();
         let (p, _) = UserProgress::load(&st.progress_path);
         assert!(p.wishlist_over_game);
@@ -8437,10 +8292,74 @@ mod state_tests {
         assert!(!st.update_install_approved);
         assert!(st.update_yes_btn.is_none() && st.update_no_btn.is_none());
         assert!(st.loading_msg.contains("skipped"));
-        assert_eq!(st.skipped_update.as_deref(), Some("0.6.14"));
+        assert_eq!(st.progress.skipped_update.as_deref(), Some("0.6.14"));
         let (saved, _) = UserProgress::load(&st.progress_path);
         assert_eq!(saved.skipped_update.as_deref(), Some("0.6.14"), "skipped tag persists across launches");
 
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn app_state_built_from_progress_file_round_trips_change_save_reload() {
+        let mut st = test_state("progress_file");
+        let mut seeded = UserProgress::default();
+        seeded.found.add_live_found("seed");
+        seeded.fastest_game_gps = true;
+        seeded.hide_collected = true;
+        seeded.center_u = Some(0.25);
+        seeded.center_v = Some(0.75);
+        seeded.zoom = Some(11.5);
+        seeded.enabled_categories = Some(HashSet::from(["card".to_string()]));
+        seeded.waypoint = Some((10.0, 20.0));
+        seeded.text_scale = 9.0;
+        seeded.open_count = 4;
+        seeded.aim_with_player = true;
+        seeded.save(&st.progress_path).unwrap();
+
+        let (mut loaded, warn) = UserProgress::load(&st.progress_path);
+        assert!(warn.is_none());
+        loaded.bump_open_count();
+        loaded.normalize_text_scale();
+        let (enabled_cats, enabled_cats_unset) = loaded.enabled_categories_split();
+        let mut cam = Camera::default();
+        loaded.load_camera(&mut cam.center_u, &mut cam.center_v, &mut cam.zoom);
+        cam.clamp();
+        st.waypoints = WaypointExchange::new(loaded.waypoint);
+        st.progress = loaded;
+        st.enabled_cats = enabled_cats;
+        st.parked_cats = HashSet::new();
+        st.enabled_cats_unset = enabled_cats_unset;
+        st.cam = cam;
+        assert_eq!(st.waypoints.waypoint(), Some((10.0, 20.0)));
+        assert_eq!(st.progress.open_count, 5);
+        assert_eq!(st.progress.text_scale, TEXT_SCALE_MAX);
+        assert_eq!((st.cam.center_u, st.cam.center_v, st.cam.zoom), (0.25, 0.75, 11.5));
+
+        st.progress.fastest_game_gps = false;
+        st.progress.hide_collected = false;
+        st.progress.aim_with_player = false;
+        st.progress.found.add_live_found("next");
+        st.enabled_cats = HashSet::from(["card".to_string()]);
+        st.parked_cats = HashSet::from(["parked-key".to_string()]);
+        st.cam.center_u = 0.4;
+        st.cam.center_v = 0.6;
+        st.cam.zoom = 12.0;
+        st.waypoints = WaypointExchange::new(Some((30.0, 40.0)));
+        st.save_progress();
+
+        let (reloaded, warn) = UserProgress::load(&st.progress_path);
+        assert!(warn.is_none());
+        assert!(!reloaded.fastest_game_gps && !reloaded.hide_collected);
+        assert!(reloaded.aims_at_camera());
+        assert!(reloaded.found.contains("seed") && reloaded.found.contains("next"));
+        assert_eq!((reloaded.center_u, reloaded.center_v, reloaded.zoom), (Some(0.4), Some(0.6), Some(12.0)));
+        assert_eq!(
+            reloaded.enabled_categories,
+            Some(HashSet::from(["card".to_string(), "parked-key".to_string()]))
+        );
+        assert_eq!(reloaded.waypoint, Some((30.0, 40.0)));
+        assert_eq!(reloaded.open_count, 5);
         st.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&st.exe_dir);
     }
