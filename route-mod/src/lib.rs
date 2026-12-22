@@ -31,9 +31,10 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use hook::{
-    K_IMAGE_SIZE, K_START_ROUTE_HASH, K_START_ROUTE_RVA, K_START_ROUTE_STOLEN, K_TICK_NATIVES,
-    detour, gtavimap_tick_hook_0, gtavimap_tick_hook_1, gtavimap_tick_hook_2, gtavimap_tick_hook_3,
-    title_base,
+    K_FRAME_HASH, K_FRAME_RVA, K_FRAME_STOLEN, K_START_ROUTE_HASH, K_START_ROUTE_RVA,
+    K_START_ROUTE_STOLEN, K_TICK_NATIVES, caller_starts_tick, detour, dispatch_hooked,
+    gtavimap_tick_hook_0, gtavimap_tick_hook_1, gtavimap_tick_hook_2, in_self, in_title,
+    record_self_image_range, through_a_hook, title_base,
 };
 use ipc::{
     WaypointCmd, export_cleared, export_route, log_line, read_game_fastest_cfg, read_waypoint_cmd,
@@ -102,22 +103,27 @@ unsafe impl Sync for SyncSrwLock {}
 static SEEN_LOCK: SyncSrwLock = SyncSrwLock(std::cell::UnsafeCell::new(SRWLOCK_INIT));
 static mut SHARED: SharedState = SharedState::new();
 
+const K_PAUSED_TICK_MS: u64 = 500;
+
 pub(crate) static GAME_BASE: AtomicUsize = AtomicUsize::new(0);
 static START_ROUTE_ORIG: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-static TICK_ORIG: [AtomicPtr<c_void>; 4] = [
-    AtomicPtr::new(ptr::null_mut()),
+static TICK_ORIG: [AtomicPtr<c_void>; 3] = [
     AtomicPtr::new(ptr::null_mut()),
     AtomicPtr::new(ptr::null_mut()),
     AtomicPtr::new(ptr::null_mut()),
 ];
-static TICK_SEEN: [AtomicBool; 4] = [
-    AtomicBool::new(false),
+static TICK_SEEN: [AtomicBool; 3] = [
     AtomicBool::new(false),
     AtomicBool::new(false),
     AtomicBool::new(false),
 ];
+static FRAME_ORIG: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static FRAME_TICK_SEEN: AtomicBool = AtomicBool::new(false);
 static TICKING: AtomicBool = AtomicBool::new(false);
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+/// Last tick driven by the game's scripts; a gap of K_PAUSED_TICK_MS means paused
+/// or that another mod's hooks keep script ticks from reaching us.
+static LAST_SCRIPT_TICK_MS: AtomicU64 = AtomicU64::new(0);
 static GAME_FASTEST: AtomicBool = AtomicBool::new(true);
 static TRIAL_SLOT_PREEMPTED: AtomicBool = AtomicBool::new(false);
 
@@ -387,14 +393,47 @@ struct TickState {
     host: GameHost,
 }
 
+impl TickState {
+    fn new() -> Self {
+        Self {
+            planner: Planner::new(),
+            host: GameHost::new(),
+        }
+    }
+}
+
+struct TickGuard;
+impl Drop for TickGuard {
+    fn drop(&mut self) {
+        IN_TICK.with(|c| c.set(false));
+        TICKING.store(false, Ordering::Release);
+    }
+}
+
 // Single-owner tick state protected by the `TICKING` atomic gate below.
 static mut GLOBAL_TICK: Option<TickState> = None;
 
 unsafe fn tick_from(caller: usize, which: usize) {
     let base = GAME_BASE.load(Ordering::Acquire);
-    if caller.wrapping_sub(base) >= K_IMAGE_SIZE as usize {
+    if in_title(base, caller) || in_self(caller) {
+        run_tick(Some(which));
         return;
     }
+    // Calls arriving from another mod's code keep the dispatch check and stack
+    // walk off the hot path: at most one check per tick interval.
+    let now = GetTickCount64();
+    if now.saturating_sub(LAST_TICK_MS.load(Ordering::Relaxed)) < 16 {
+        return;
+    }
+    let by_dispatch = dispatch_hooked(base);
+    let chained = !by_dispatch && through_a_hook(base);
+    if !caller_starts_tick(false, false, by_dispatch, chained) {
+        return;
+    }
+    run_tick(Some(which));
+}
+
+unsafe fn run_tick(source: Option<usize>) {
     if IN_TICK.with(|c| c.get()) {
         return;
     }
@@ -405,28 +444,69 @@ unsafe fn tick_from(caller: usize, which: usize) {
     if TICKING.swap(true, Ordering::Acquire) {
         return;
     }
-    struct TickGuard;
-    impl Drop for TickGuard {
-        fn drop(&mut self) {
-            IN_TICK.with(|c| c.set(false));
-            TICKING.store(false, Ordering::Release);
+    LAST_TICK_MS.store(now, Ordering::Relaxed);
+    LAST_SCRIPT_TICK_MS.store(now, Ordering::Relaxed);
+    IN_TICK.with(|c| c.set(true));
+    let _guard = TickGuard;
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(which) = source {
+            if !TICK_SEEN[which].swap(true, Ordering::Relaxed) {
+                log_line(&format!("ticks active via {}", K_TICK_NATIVES[which].name));
+            }
         }
+        let state = (*ptr::addr_of_mut!(GLOBAL_TICK)).get_or_insert_with(TickState::new);
+        state.host.now_ms = now;
+        state.host.poll_waypoint_cmd(now);
+        state.planner.step(&mut state.host);
+    }));
+}
+
+/// Waypoint commands must still reach the game on the pause map and when no
+/// script tick is accepted. This runs only the command poll (no route trial
+/// work), from the title function that runs every frame, paused or not.
+unsafe fn paused_cmd_tick() {
+    if IN_TICK.with(|c| c.get()) {
+        return;
+    }
+    let now = GetTickCount64();
+    if now.saturating_sub(LAST_TICK_MS.load(Ordering::Relaxed)) < 16 {
+        return;
+    }
+    if TICKING.swap(true, Ordering::Acquire) {
+        return;
     }
     LAST_TICK_MS.store(now, Ordering::Relaxed);
     IN_TICK.with(|c| c.set(true));
     let _guard = TickGuard;
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if !TICK_SEEN[which].swap(true, Ordering::Relaxed) {
-            log_line(&format!("ticks active via {}", K_TICK_NATIVES[which].name));
-        }
-        let state = (*ptr::addr_of_mut!(GLOBAL_TICK)).get_or_insert_with(|| TickState {
-            planner: Planner::new(),
-            host: GameHost::new(),
-        });
+        let state = (*ptr::addr_of_mut!(GLOBAL_TICK)).get_or_insert_with(TickState::new);
         state.host.now_ms = now;
         state.host.poll_waypoint_cmd(now);
-        state.planner.step(&mut state.host);
     }));
+}
+
+type FrameTickFn = unsafe extern "C" fn();
+
+unsafe extern "C" fn frame_hook() {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let now = GetTickCount64();
+        let last_script = LAST_SCRIPT_TICK_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(last_script) >= K_PAUSED_TICK_MS {
+            paused_cmd_tick();
+            if last_script != 0 && !FRAME_TICK_SEEN.swap(true, Ordering::Relaxed) {
+                log_line("ticks active via paused frame (waypoint commands only)");
+            }
+        }
+    }));
+    let orig = loop {
+        let p = FRAME_ORIG.load(Ordering::Acquire);
+        if !p.is_null() {
+            break p;
+        }
+        std::hint::spin_loop();
+    };
+    let f: FrameTickFn = std::mem::transmute(orig);
+    f();
 }
 
 #[no_mangle]
@@ -469,6 +549,7 @@ unsafe fn init_thread_inner() {
         return;
     }
     GAME_BASE.store(base, Ordering::Release);
+    record_self_image_range();
 
     let mut orig = ptr::null_mut();
     for _ in 0..1200 {
@@ -489,11 +570,10 @@ unsafe fn init_thread_inner() {
     }
     START_ROUTE_ORIG.store(orig, Ordering::Release);
 
-    let hooks: [usize; 4] = [
+    let hooks: [usize; 3] = [
         gtavimap_tick_hook_0 as *const () as usize,
         gtavimap_tick_hook_1 as *const () as usize,
         gtavimap_tick_hook_2 as *const () as usize,
-        gtavimap_tick_hook_3 as *const () as usize,
     ];
     let mut hooked_ticks = 0usize;
     for (i, n) in K_TICK_NATIVES.iter().enumerate() {
@@ -504,6 +584,18 @@ unsafe fn init_thread_inner() {
         } else {
             log_line(&format!("{} bytes did not match; skipped", n.name));
         }
+    }
+    let frame_orig = detour(
+        base + K_FRAME_RVA,
+        K_FRAME_STOLEN,
+        K_FRAME_HASH,
+        frame_hook as *const () as usize,
+    );
+    if !frame_orig.is_null() {
+        FRAME_ORIG.store(frame_orig, Ordering::Release);
+        hooked_ticks += 1;
+    } else {
+        log_line("paused frame hook bytes did not match; skipped");
     }
     log_line(&format!(
         "gtavimap_route ready (base=0x{base:x}, tick hooks={hooked_ticks})"

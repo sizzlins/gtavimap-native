@@ -4,7 +4,9 @@ use std::ffi::c_void;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::HMODULE;
-use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    FlushInstructionCache, RtlCaptureStackBackTrace,
+};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE,
     VirtualAlloc, VirtualProtect, VirtualQuery,
@@ -13,6 +15,8 @@ use windows_sys::Win32::System::ProcessStatus::{
     EnumProcessModules, GetModuleInformation, MODULEINFO,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::natives::Frame;
 
@@ -31,12 +35,130 @@ pub(crate) struct TickNative {
     pub hash: u64,
 }
 
-pub(crate) const K_TICK_NATIVES: [TickNative; 4] = [
-    TickNative { name: "PLAYER::PLAYER_PED_ID", rva: 0x0450_4480, stolen: 7, hash: 0xe38b_89e4_3fe7_0f62 },
+pub(crate) const K_TICK_NATIVES: [TickNative; 3] = [
+    // PLAYER::PLAYER_PED_ID is deliberately absent: other mods (PandaMart, Leonida
+    // Exchange's VISE adapter) detour it too, and two detours on it recurse or block.
     TickNative { name: "MISC::GET_GAME_TIMER", rva: 0x03E8_5810, stolen: 5, hash: 0xfd28_db75_7896_511c },
     TickNative { name: "MISC::GET_FRAME_TIME", rva: 0x03E8_5740, stolen: 5, hash: 0xfd28_db75_7896_511c },
     TickNative { name: "MOBILE::_CAN_PED_ENTER_MOBILE_PHONE_STATE", rva: 0x04C1_2590, stolen: 6, hash: 0x8f00_ff00_e3b4_d353 },
 ];
+
+// The script VM's one call site for every native handler (vzeroupper; call r15).
+// Mods such as PandaMart v7 detour it, so script calls then reach handlers from
+// the mod's stub (outside the title image) instead of straight from the VM.
+const K_DISPATCH_RVA: usize = 0x03DE_750B;
+const K_DISPATCH_BYTES: [u8; 6] = [0xC5, 0xF8, 0x77, 0x41, 0xFF, 0xD7];
+
+// Title function that runs on the main thread every frame, paused or not
+// (x3Vice's pause_safe_tick); drives the waypoint-command poll while paused
+// or while no script tick is accepted, without hooking more natives.
+pub(crate) const K_FRAME_RVA: usize = 0x00B0_C990;
+pub(crate) const K_FRAME_STOLEN: usize = 6;
+pub(crate) const K_FRAME_HASH: u64 = 0x8f01_0f00_e3b4_ee83;
+
+static SELF_BASE: AtomicUsize = AtomicUsize::new(0);
+static SELF_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn in_title(base: usize, at: usize) -> bool {
+    base != 0 && at.wrapping_sub(base) < K_IMAGE_SIZE as usize
+}
+
+pub(crate) fn in_self(at: usize) -> bool {
+    let base = SELF_BASE.load(Ordering::Relaxed);
+    let size = SELF_SIZE.load(Ordering::Relaxed);
+    base != 0 && at.wrapping_sub(base) < size
+}
+
+/// Record our own module range so the stack walk can skip our frames while
+/// looking for the title frame behind another mod's hook.
+pub(crate) unsafe fn record_self_image_range() {
+    let mut modules = [ptr::null_mut(); 1024];
+    let mut bytes = 0u32;
+    let proc_handle = GetCurrentProcess();
+    if EnumProcessModules(
+        proc_handle,
+        modules.as_mut_ptr(),
+        std::mem::size_of_val(&modules) as u32,
+        &mut bytes,
+    ) == 0
+    {
+        return;
+    }
+    let count = ((bytes as usize) / std::mem::size_of::<HMODULE>()).min(modules.len());
+    let me = record_self_image_range as *const () as usize;
+    for &m in &modules[..count] {
+        let mut info: MODULEINFO = std::mem::zeroed();
+        if GetModuleInformation(
+            proc_handle,
+            m,
+            &mut info,
+            std::mem::size_of::<MODULEINFO>() as u32,
+        ) != 0
+            && !info.lpBaseOfDll.is_null()
+        {
+            let start = info.lpBaseOfDll as usize;
+            let size = info.SizeOfImage as usize;
+            if me.wrapping_sub(start) < size {
+                SELF_BASE.store(start, Ordering::Relaxed);
+                SELF_SIZE.store(size, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+}
+
+/// True when the script VM's one native call site no longer holds the title's own
+/// instructions (another mod detours it there, as PandaMart v7 does).
+pub(crate) unsafe fn dispatch_hooked(base: usize) -> bool {
+    if base == 0 {
+        return false;
+    }
+    let mut bytes = [0u8; K_DISPATCH_BYTES.len()];
+    ptr::copy_nonoverlapping(
+        (base + K_DISPATCH_RVA) as *const u8,
+        bytes.as_mut_ptr(),
+        bytes.len(),
+    );
+    bytes != K_DISPATCH_BYTES
+}
+
+/// True when a native call that did not return straight into the title came
+/// through another mod's hook on the same native: a title frame sits a few
+/// frames up the stack, past at most three frames of other modules.
+pub(crate) unsafe fn through_a_hook(base: usize) -> bool {
+    const FRAMES: usize = 12;
+    const MAX_OTHER: usize = 3;
+    let mut frames = [ptr::null_mut::<c_void>(); FRAMES];
+    let got =
+        RtlCaptureStackBackTrace(0, FRAMES as u32, frames.as_mut_ptr(), ptr::null_mut()) as usize;
+    let mut others = 0usize;
+    for &f in &frames[..got.min(FRAMES)] {
+        let at = f as usize;
+        if at == 0 || in_self(at) {
+            continue;
+        }
+        if in_title(base, at) {
+            return true;
+        }
+        others += 1;
+        if others == MAX_OTHER {
+            return false;
+        }
+    }
+    false
+}
+
+/// A call of a tick native from the title's own code is a script tick. A call
+/// from outside still is one when the script VM's dispatch site or a tick native
+/// is detoured by another mod; a mod's own calls from its scripts or thread are not.
+pub(crate) fn caller_starts_tick(
+    from_title: bool,
+    from_self: bool,
+    dispatched_by_mod: bool,
+    chained_hook: bool,
+) -> bool {
+    from_title || from_self || dispatched_by_mod || chained_hook
+}
 
 pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -200,11 +322,6 @@ core::arch::global_asm!(
     "mov rdx, [rsp]",
     "mov r8d, 2",
     "jmp {dispatch}",
-    ".global gtavimap_tick_hook_3",
-    "gtavimap_tick_hook_3:",
-    "mov rdx, [rsp]",
-    "mov r8d, 3",
-    "jmp {dispatch}",
     dispatch = sym crate::gtavimap_tick_dispatch,
 );
 
@@ -212,7 +329,6 @@ extern "C" {
     pub(crate) fn gtavimap_tick_hook_0(frame: *mut Frame);
     pub(crate) fn gtavimap_tick_hook_1(frame: *mut Frame);
     pub(crate) fn gtavimap_tick_hook_2(frame: *mut Frame);
-    pub(crate) fn gtavimap_tick_hook_3(frame: *mut Frame);
 }
 
 #[cfg(test)]
@@ -245,5 +361,30 @@ mod tests {
         // push rsi (56); sub rsp, 20h (48 83 EC 20); mov rsi, rdx (48 89 D6)
         let bytes = [0x56u8, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xD6];
         assert_eq!(fnv1a_64(&bytes), K_START_ROUTE_HASH);
+    }
+
+    #[test]
+    fn frame_prologue_matches_pause_safe_tick_hash() {
+        // push rsi; push rdi; sub rsp, 28h (measured at 0x00B0C990 on 1.0.2.1)
+        assert_eq!(fnv1a_64(&[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28]), K_FRAME_HASH);
+        assert_eq!(K_FRAME_STOLEN, 6);
+    }
+
+    #[test]
+    fn tick_natives_never_detour_player_ped_id() {
+        // Other mods (PandaMart, VISE adapters) detour PLAYER_PED_ID too; a second
+        // detour on it recursed or blocked them (x3GPS 0.3.0, issue #5).
+        assert!(K_TICK_NATIVES.iter().all(|n| n.rva != 0x0450_4480));
+        assert_eq!(K_TICK_NATIVES.len(), 3);
+    }
+
+    #[test]
+    fn tick_caller_accepts_title_self_and_chained_mod_calls() {
+        assert!(caller_starts_tick(true, false, false, false));
+        assert!(caller_starts_tick(false, true, false, false));
+        assert!(caller_starts_tick(false, false, true, false));
+        assert!(caller_starts_tick(false, false, false, true));
+        // A mod calling a tick native from its own script or thread is not a script tick.
+        assert!(!caller_starts_tick(false, false, false, false));
     }
 }
