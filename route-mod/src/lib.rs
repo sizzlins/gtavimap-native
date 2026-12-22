@@ -39,6 +39,11 @@ use windows_sys::Win32::System::Threading::{
     ReleaseSRWLockExclusive, SRWLOCK, SRWLOCK_INIT, Sleep,
 };
 
+mod planner;
+use planner::{
+    Action, BlipRef, FreshJob, HelperId, JobId, Observation, Planner, RouteObservation, Slot,
+};
+
 // Build 1.0.2.1 image & hook constants (from Alexr03/x3GPS, MIT).
 const K_IMAGE_SIZE: u32 = 0x0B06_D000;
 const K_COFF_TIMESTAMP: u32 = 0x6AF7_83D4;
@@ -70,15 +75,6 @@ const K_TRIAL_SLOT: i32 = 3;
 const K_HELPER_STYLE: u32 = 0x1857_A152; // "blip_style_objective"
 const K_HIDDEN_MODIFIER: u32 = 0xB946_AEF0; // joaat("blip_modifier_hidden")
 
-const K_RINGS: [f32; 2] = [14.0, 28.0];
-const K_DIRECTIONS: usize = 8;
-const K_TRIALS: usize = K_DIRECTIONS * K_RINGS.len();
-const K_END_SLACK: f32 = 30.0;
-const K_MIN_GAIN: f32 = 60.0;
-const K_MIN_GAIN_SHARE: f32 = 0.10;
-const K_TOO_SHORT: f32 = 150.0;
-const K_CLEAR_GAIN: f32 = 0.25;
-const K_TRIAL_MS: u64 = 2500;
 const K_MAX_EXPORT_POINTS: usize = 1024;
 
 // Native handler RVAs for build 1.0.2.1 (from Alexr03/x3GPS, MIT).
@@ -116,7 +112,7 @@ const K_TICK_NATIVES: [TickNative; 4] = [
 type StartRouteFn = unsafe extern "C" fn(*mut c_void, *mut u8);
 type HandlerFn = unsafe extern "C" fn(*mut Frame);
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 struct Point {
     x: f32,
     y: f32,
@@ -343,42 +339,6 @@ fn sample_step(count: usize, max_points: usize) -> usize {
     } else {
         (count / max_points).max(1)
     }
-}
-
-fn trial_offset(trial: usize) -> (f32, f32) {
-    const ORDER: [usize; K_DIRECTIONS] = [0, 4, 2, 6, 1, 5, 3, 7];
-    let ring = K_RINGS[trial / K_DIRECTIONS];
-    let angle = std::f32::consts::TAU * (ORDER[trial % K_DIRECTIONS] as f32) / (K_DIRECTIONS as f32);
-    (ring * angle.cos(), ring * angle.sin())
-}
-
-fn effective_trial_baseline(game_fastest: bool, baseline_len: f32, slot0_start: f32, cur_slot0: f32) -> f32 {
-    if game_fastest && cur_slot0 > 0.0 {
-        return cur_slot0;
-    }
-    let driven = (slot0_start - cur_slot0).max(0.0);
-    (baseline_len - driven).max(1.0)
-}
-
-fn is_meaningful_gain(baseline_len: f32, gain: f32) -> bool {
-    baseline_len > 0.0 && gain >= K_MIN_GAIN && gain >= baseline_len * K_MIN_GAIN_SHARE
-}
-
-fn can_claim_trial_slot(trial_owned: bool, preempted: bool, slot_busy: bool) -> bool {
-    !preempted && (trial_owned || !slot_busy)
-}
-
-fn can_claim_trial_state(
-    trial_owned: bool,
-    trial_slot_ours: bool,
-    preempted: bool,
-    slot_busy: bool,
-) -> bool {
-    can_claim_trial_slot(trial_owned || trial_slot_ours, preempted, slot_busy)
-}
-
-fn should_stop_trial_slot(trial_owned: bool, preempted: bool) -> bool {
-    trial_owned && !preempted
 }
 
 fn supported_pe_header(buf: &[u8]) -> bool {
@@ -799,21 +759,6 @@ unsafe fn create_hidden_helper(at: Point) -> i32 {
     helper
 }
 
-unsafe fn drop_helper() {
-    let mut blip = with_shared(|sh| {
-        let b = sh.helper;
-        sh.helper = 0;
-        sh.answered_for = 0;
-        b
-    });
-    if blip == 0 {
-        return;
-    }
-    let mut c = Call::new();
-    c.push_u64(&mut blip as *mut i32 as u64);
-    c.run(N_REMOVE_BLIP);
-}
-
 unsafe fn ask(from: &Seen, slot: i32, to: i32, fastest: bool) {
     let mut request = from.request;
     let mut destination = from.destination;
@@ -842,190 +787,61 @@ unsafe fn ask(from: &Seen, slot: i32, to: i32, fastest: bool) {
     leave(lock);
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Idle,
-    WaitBaseline,
-    AppBaseline,
-    Trial,
-    AppRefresh,
+struct RouteCache {
+    key: Option<(i32, u32, u32, u32, u32)>,
+    points: Vec<(f32, f32)>,
 }
 
-struct TickState {
-    phase: Phase,
-    job: Seen,
-    have_job: bool,
-    pin: Point,
-    best: Point,
-    baseline_len: f32,
-    baseline_end_dist: f32,
-    slot0_at_trials_start: f32,
-    best_gain: f32,
-    best_len: f32,
-    best_points: Vec<(f32, f32)>,
-    scratch_pts: Vec<(f32, f32)>,
+impl RouteCache {
+    fn new() -> Self {
+        Self {
+            key: None,
+            points: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.key = None;
+        self.points.clear();
+    }
+}
+
+struct TickAdapter {
+    planner: Planner,
+    job: Option<(JobId, Seen)>,
+    next_job_id: u64,
+    helper: Option<(HelperId, i32)>,
     scratch_out: String,
-    trial: usize,
-    trial_began: u64,
-    trials_began: u64,
-    clear: bool,
-    cfg_read_ms: u64,
     wp_cmd_read_ms: u64,
     last_wp_cmd_seq: u64,
     wp_cmd_seeded: bool,
-    last_export_ms: u64,
-    last_slot0_sig: (i32, i32),
-    game_fastest: bool,
-    cfg_initialized: bool,
-    trial_owned: bool,
-    // Slot 3 was last filled by us and no game script took it since; a leftover
-    // busy state (stop on a still-pending request) is our orphan, not the game's.
-    trial_slot_ours: bool,
+    cfg_read_ms: Option<u64>,
+    slot0_cache: RouteCache,
+    trial_cache: RouteCache,
 }
 
-impl TickState {
+fn slot_runtime(slot: Slot) -> i32 {
+    match slot {
+        Slot::Waypoint => K_WAYPOINT_SLOT,
+        Slot::Trial => K_TRIAL_SLOT,
+    }
+}
+
+impl TickAdapter {
     fn new() -> Self {
         Self {
-            phase: Phase::Idle,
-            job: Seen::zeroed(),
-            have_job: false,
-            pin: Point::default(),
-            best: Point::default(),
-            baseline_len: 0.0,
-            baseline_end_dist: 0.0,
-            slot0_at_trials_start: 0.0,
-            best_gain: 0.0,
-            best_len: 0.0,
-            best_points: Vec::new(),
-            scratch_pts: Vec::new(),
+            planner: Planner::new(),
+            job: None,
+            next_job_id: 0,
+            helper: None,
             scratch_out: String::new(),
-            trial: 0,
-            trial_began: 0,
-            trials_began: 0,
-            clear: false,
-            cfg_read_ms: 0,
             wp_cmd_read_ms: 0,
             last_wp_cmd_seq: 0,
             wp_cmd_seeded: false,
-            last_export_ms: 0,
-            last_slot0_sig: (0, 0),
-            game_fastest: true,
-            cfg_initialized: false,
-            trial_owned: false,
-            trial_slot_ours: false,
+            cfg_read_ms: None,
+            slot0_cache: RouteCache::new(),
+            trial_cache: RouteCache::new(),
         }
-    }
-
-    fn trial_point(&self, trial: usize) -> Point {
-        let (dx, dy) = trial_offset(trial);
-        Point { x: self.pin.x + dx, y: self.pin.y + dy, z: self.pin.z }
-    }
-
-    unsafe fn stop_our_trial(&mut self) {
-        if should_stop_trial_slot(self.trial_owned, TRIAL_SLOT_PREEMPTED.load(Ordering::Acquire)) {
-            stop_route(K_TRIAL_SLOT);
-        }
-        self.trial_owned = false;
-    }
-
-    unsafe fn try_ask_trial(&mut self, to: i32) -> bool {
-        let preempted = TRIAL_SLOT_PREEMPTED.load(Ordering::Acquire);
-        let busy = slot_busy(K_TRIAL_SLOT);
-        if !can_claim_trial_state(
-            self.trial_owned,
-            self.trial_slot_ours,
-            preempted,
-            busy,
-        ) {
-            return false;
-        }
-        if self.trial_owned || busy {
-            stop_route(K_TRIAL_SLOT);
-        }
-        ask(&self.job, K_TRIAL_SLOT, to, true);
-        self.trial_owned = true;
-        self.trial_slot_ours = true;
-        true
-    }
-
-    unsafe fn begin_trial(&mut self, helper: i32) {
-        move_blip(helper, self.trial_point(self.trial));
-        if self.try_ask_trial(helper) {
-            self.trial_began = GetTickCount64();
-        } else {
-            self.finish_trials();
-        }
-    }
-
-    unsafe fn start_trials(&mut self, baseline_len: f32, end: Point) {
-        self.baseline_len = baseline_len;
-        self.baseline_end_dist = (end.x - self.pin.x).hypot(end.y - self.pin.y);
-        if baseline_len < K_TOO_SHORT {
-            with_shared(|sh| sh.answered_for = self.job.waypoint);
-            self.phase = Phase::Idle;
-            return;
-        }
-        let helper = create_hidden_helper(self.pin);
-        if helper == 0 {
-            with_shared(|sh| sh.answered_for = self.job.waypoint);
-            self.phase = Phase::Idle;
-            return;
-        }
-        with_shared(|sh| sh.helper = helper);
-        self.slot0_at_trials_start = if route_ready(K_WAYPOINT_SLOT) {
-            route_length(K_WAYPOINT_SLOT)
-        } else {
-            baseline_len
-        };
-        self.best_gain = 0.0;
-        self.best_len = 0.0;
-        self.best_points.clear();
-        self.trial = 0;
-        self.clear = false;
-        self.trials_began = GetTickCount64();
-        self.phase = Phase::Trial;
-        self.begin_trial(helper);
-    }
-
-    unsafe fn finish_trials(&mut self) {
-        self.stop_our_trial();
-        self.phase = Phase::Idle;
-        let elapsed = (GetTickCount64().saturating_sub(self.trials_began)) as f32 / 1000.0;
-        let cur_base = effective_trial_baseline(
-            self.game_fastest,
-            self.baseline_len,
-            self.slot0_at_trials_start,
-            if route_ready(K_WAYPOINT_SLOT) { route_length(K_WAYPOINT_SLOT) } else { self.slot0_at_trials_start },
-        );
-        if self.best_len <= 0.0 || !is_meaningful_gain(cur_base, self.best_gain) {
-            log_line(&format!(
-                "kept fastest baseline {:.0} m (best gain {:.0} m, {:.1} s)",
-                cur_base, self.best_gain, elapsed
-            ));
-            drop_helper();
-            with_shared(|sh| sh.answered_for = self.job.waypoint);
-            return;
-        }
-
-        let helper = with_shared(|sh| {
-            sh.answered_for = self.job.waypoint;
-            sh.helper
-        });
-        if helper != 0 {
-            move_blip(helper, self.best);
-            if self.game_fastest {
-                ask(&self.job, K_WAYPOINT_SLOT, helper, true);
-            }
-        }
-        if self.best_points.len() >= 2 {
-            export_route_buf(&mut self.scratch_out, self.pin, self.best_len, self.game_fastest, &self.best_points);
-            self.last_export_ms = GetTickCount64();
-        }
-        let dist = (self.best.x - self.pin.x).hypot(self.best.y - self.pin.y);
-        log_line(&format!(
-            "improved route {:.0} m -> {:.0} m (aimed {:.0} m from pin, game_fastest={}, {:.1} s)",
-            self.baseline_len, self.best_len, dist, self.game_fastest, elapsed
-        ));
     }
 
     unsafe fn poll_waypoint_cmd(&mut self, now: u64) {
@@ -1062,276 +878,169 @@ impl TickState {
         }
     }
 
+    unsafe fn observe_route(slot: i32, cache: &mut RouteCache) -> RouteObservation {
+        if !route_ready(slot) {
+            cache.clear();
+            return RouteObservation::default();
+        }
+        let count = route_point_count(slot);
+        let length = route_length(slot);
+        let end = route_end(slot);
+        let key = (
+            count,
+            length.to_bits(),
+            end.map_or(0, |p| p.x.to_bits()),
+            end.map_or(0, |p| p.y.to_bits()),
+            end.map_or(0, |p| p.z.to_bits()),
+        );
+        if cache.key != Some(key) {
+            read_route_points_into(slot, &mut cache.points);
+            cache.key = Some(key);
+        }
+        RouteObservation {
+            ready: true,
+            length,
+            count,
+            end,
+            points: cache.points.clone(),
+        }
+    }
+
+    unsafe fn execute(&mut self, actions: Vec<Action>) {
+        for action in actions {
+            match action {
+                Action::Log(msg) => log_line(&msg),
+                Action::Ask { job, slot, target, fastest } => {
+                    let Some((current_job, seen)) = self.job else {
+                        continue;
+                    };
+                    if current_job != job {
+                        continue;
+                    }
+                    let to = match target {
+                        BlipRef::Job => seen.waypoint,
+                        BlipRef::Helper(id) => match self.helper {
+                            Some((helper_id, blip)) if helper_id == id => blip,
+                            _ => continue,
+                        },
+                    };
+                    ask(&seen, slot_runtime(slot), to, fastest);
+                    match slot {
+                        Slot::Waypoint => self.slot0_cache.clear(),
+                        Slot::Trial => self.trial_cache.clear(),
+                    }
+                }
+                Action::StopRoute { slot } => {
+                    stop_route(slot_runtime(slot));
+                    if matches!(slot, Slot::Trial) {
+                        self.trial_cache.clear();
+                    }
+                }
+                Action::ClearPreempted => TRIAL_SLOT_PREEMPTED.store(false, Ordering::Release),
+                Action::SetAnswered { job } => {
+                    if let Some((current_job, seen)) = self.job {
+                        if current_job == job {
+                            with_shared(|sh| sh.answered_for = seen.waypoint);
+                        }
+                    }
+                }
+                Action::CreateHelper { id, at } => {
+                    let helper = create_hidden_helper(at);
+                    if helper != 0 {
+                        with_shared(|sh| sh.helper = helper);
+                        self.helper = Some((id, helper));
+                    }
+                }
+                Action::DropHelper => {
+                    let mut blip = with_shared(|sh| {
+                        let b = sh.helper;
+                        sh.helper = 0;
+                        sh.answered_for = 0;
+                        b
+                    });
+                    self.helper = None;
+                    if blip != 0 {
+                        let mut c = Call::new();
+                        c.push_u64(&mut blip as *mut i32 as u64);
+                        c.run(N_REMOVE_BLIP);
+                    }
+                }
+                Action::MoveHelper { id, to } => {
+                    if let Some((helper_id, blip)) = self.helper {
+                        if helper_id == id {
+                            move_blip(blip, to);
+                        }
+                    }
+                }
+                Action::ExportRoute { pin, length_m, game_fastest, points } => {
+                    export_route_buf(&mut self.scratch_out, pin, length_m, game_fastest, &points);
+                }
+                Action::ClearExport => export_cleared(),
+            }
+        }
+    }
+
     unsafe fn tick(&mut self) {
         let now = GetTickCount64();
         self.poll_waypoint_cmd(now);
-        let mut cfg_changed = false;
-        if !self.cfg_initialized || now.saturating_sub(self.cfg_read_ms) >= 300 {
-            self.cfg_read_ms = now;
+        let cfg = if self.cfg_read_ms.map_or(true, |t| now.saturating_sub(t) >= 300) {
+            self.cfg_read_ms = Some(now);
             let want = read_game_fastest_cfg();
-            cfg_changed = self.cfg_initialized && want != self.game_fastest;
-            self.game_fastest = want;
-            self.cfg_initialized = true;
             GAME_FASTEST.store(want, Ordering::Relaxed);
-            if cfg_changed {
-                log_line(&format!(
-                    "in-game route cfg -> {} (legal)",
-                    if want { "on" } else { "off" }
-                ));
-            }
-        }
+            Some(want)
+        } else {
+            None
+        };
 
-        if TRIAL_SLOT_PREEMPTED.load(Ordering::Acquire) {
-            self.trial_owned = false;
-            self.trial_slot_ours = false;
-            if matches!(self.phase, Phase::AppBaseline | Phase::Trial | Phase::AppRefresh) {
-                self.phase = Phase::Idle;
-            }
-            if !slot_busy(K_TRIAL_SLOT) {
-                TRIAL_SLOT_PREEMPTED.store(false, Ordering::Release);
-            }
-        }
-
-        let fresh = with_shared(|sh| {
+        let fresh_seen = with_shared(|sh| {
             if sh.seen.fresh {
-                self.job = sh.seen;
                 sh.seen.fresh = false;
-                true
+                Some(sh.seen)
             } else {
-                false
+                None
             }
         });
-        if fresh {
-            self.stop_our_trial();
-            drop_helper();
-            self.phase = Phase::WaitBaseline;
-            self.have_job = true;
-            self.best_points.clear();
-            self.last_slot0_sig = (0, 0);
-            export_cleared();
-            log_line(&format!("new waypoint {:x} (game_fastest={})", self.job.waypoint, self.game_fastest));
-            return;
-        }
-
-        if !self.have_job {
-            return;
-        }
-
-        if !waypoint_active() {
-            self.stop_our_trial();
-            drop_helper();
-            self.phase = Phase::Idle;
-            self.have_job = false;
-            self.best_points.clear();
-            self.best_points.shrink_to_fit();
-            self.scratch_pts.clear();
-            self.scratch_pts.shrink_to_fit();
-            self.scratch_out.clear();
-            self.scratch_out.shrink_to_fit();
-            export_cleared();
-            return;
-        }
-
-        if self.phase == Phase::Idle && now.saturating_sub(self.last_export_ms) >= 500 {
-            if let Some(cur_pin) = blip_coords(self.job.waypoint) {
-                if (cur_pin.x - self.pin.x).hypot(cur_pin.y - self.pin.y) > 10.0 {
-                    self.stop_our_trial();
-                    drop_helper();
-                    self.best_points.clear();
-                    self.last_slot0_sig = (0, 0);
-                    export_cleared();
-                    ask(&self.job, K_WAYPOINT_SLOT, self.job.waypoint, self.game_fastest);
-                    self.phase = Phase::WaitBaseline;
-                    return;
-                }
-            }
-        }
-
-        if cfg_changed {
-            self.stop_our_trial();
-            drop_helper();
-            self.best_points.clear();
-            self.last_slot0_sig = (0, 0);
-            ask(&self.job, K_WAYPOINT_SLOT, self.job.waypoint, self.game_fastest);
-            self.phase = Phase::WaitBaseline;
-            return;
-        }
-
-        match self.phase {
-            Phase::WaitBaseline => {
-                if !route_ready(K_WAYPOINT_SLOT) {
-                    return;
-                }
-                let Some(pin) = blip_coords(self.job.waypoint) else {
-                    return;
-                };
-                self.pin = pin;
-                let s0_count = route_point_count(K_WAYPOINT_SLOT);
-                let s0_len = route_length(K_WAYPOINT_SLOT);
-                self.last_slot0_sig = (s0_count, s0_len.round() as i32);
-                if self.game_fastest {
-                    read_route_points_into(K_WAYPOINT_SLOT, &mut self.scratch_pts);
-                    if self.scratch_pts.len() >= 2 {
-                        export_route_buf(&mut self.scratch_out, self.pin, s0_len, true, &self.scratch_pts);
-                        self.last_export_ms = now;
-                    }
-                    if let Some(end) = route_end(K_WAYPOINT_SLOT) {
-                        self.start_trials(s0_len, end);
-                    } else {
-                        with_shared(|sh| sh.answered_for = self.job.waypoint);
-                        self.phase = Phase::Idle;
-                    }
-                } else if self.try_ask_trial(self.job.waypoint) {
-                    // Slot 0 stays vanilla; run the app's fastest baseline invisibly in slot 3.
-                    self.trial_began = now;
-                    self.phase = Phase::AppBaseline;
-                } else {
-                    // Trial slot busy with a game script; fall back to exporting slot 0 without interfering.
-                    read_route_points_into(K_WAYPOINT_SLOT, &mut self.scratch_pts);
-                    if self.scratch_pts.len() >= 2 {
-                        export_route_buf(&mut self.scratch_out, self.pin, s0_len, false, &self.scratch_pts);
-                        self.last_export_ms = now;
-                    }
-                    self.phase = Phase::Idle;
-                }
-            }
-            Phase::AppBaseline => {
-                let ready = route_ready(K_TRIAL_SLOT);
-                if !ready && now.saturating_sub(self.trial_began) < K_TRIAL_MS {
-                    return;
-                }
-                if !ready {
-                    self.stop_our_trial();
-                    self.phase = Phase::Idle;
-                    return;
-                }
-                let len = route_length(K_TRIAL_SLOT);
-                read_route_points_into(K_TRIAL_SLOT, &mut self.scratch_pts);
-                if self.scratch_pts.len() >= 2 {
-                    export_route_buf(&mut self.scratch_out, self.pin, len, false, &self.scratch_pts);
-                    self.last_export_ms = now;
-                }
-                if let Some(end) = route_end(K_TRIAL_SLOT) {
-                    self.start_trials(len, end);
-                } else {
-                    self.stop_our_trial();
-                    with_shared(|sh| sh.answered_for = self.job.waypoint);
-                    self.phase = Phase::Idle;
-                }
-            }
-            Phase::Trial => {
-                // Keep the app's live route moving while trials run in-game.
-                if self.game_fastest && now.saturating_sub(self.last_export_ms) >= 500 && route_ready(K_WAYPOINT_SLOT) {
-                    let count = route_point_count(K_WAYPOINT_SLOT);
-                    let len = route_length(K_WAYPOINT_SLOT);
-                    let sig = (count, len.round() as i32);
-                    if sig != self.last_slot0_sig && count >= 2 {
-                        read_route_points_into(K_WAYPOINT_SLOT, &mut self.scratch_pts);
-                        if self.scratch_pts.len() >= 2 {
-                            export_route_buf(&mut self.scratch_out, self.pin, len, true, &self.scratch_pts);
-                            self.last_slot0_sig = sig;
-                        }
-                    }
-                    self.last_export_ms = now;
-                }
-                let ready = route_ready(K_TRIAL_SLOT);
-                if !ready && now.saturating_sub(self.trial_began) < K_TRIAL_MS {
-                    return;
-                }
-                let cur_slot0 = if route_ready(K_WAYPOINT_SLOT) {
-                    route_length(K_WAYPOINT_SLOT)
-                } else {
-                    self.slot0_at_trials_start
-                };
-                let cur_base = effective_trial_baseline(
-                    self.game_fastest,
-                    self.baseline_len,
-                    self.slot0_at_trials_start,
-                    cur_slot0,
-                );
-                if ready {
-                    if let Some(end) = route_end(K_TRIAL_SLOT) {
-                        let end_dist = (end.x - self.pin.x).hypot(end.y - self.pin.y);
-                        if end_dist <= self.baseline_end_dist + K_END_SLACK {
-                            let len = route_length(K_TRIAL_SLOT);
-                            let trial_gain = cur_base - len;
-                            if len > 0.0 && trial_gain > self.best_gain {
-                                self.best_gain = trial_gain;
-                                self.best_len = len;
-                                self.best = self.trial_point(self.trial);
-                                read_route_points_into(K_TRIAL_SLOT, &mut self.best_points);
-                                self.clear = trial_gain > cur_base * K_CLEAR_GAIN;
-                            }
-                        }
-                    }
-                }
-                let gain = is_meaningful_gain(cur_base, self.best_gain);
-                self.trial += 1;
-                if self.trial < K_TRIALS && !self.clear && !(gain && self.trial % K_DIRECTIONS == 0) {
-                    let helper = with_shared(|sh| sh.helper);
-                    if helper != 0 {
-                        self.begin_trial(helper);
-                    } else {
-                        self.finish_trials();
-                    }
-                } else {
-                    self.finish_trials();
-                }
-            }
-            Phase::AppRefresh => {
-                let ready = route_ready(K_TRIAL_SLOT);
-                if !ready && now.saturating_sub(self.trial_began) < K_TRIAL_MS {
-                    return;
-                }
-                if ready {
-                    let len = route_length(K_TRIAL_SLOT);
-                    read_route_points_into(K_TRIAL_SLOT, &mut self.scratch_pts);
-                    if self.scratch_pts.len() >= 2 {
-                        export_route_buf(&mut self.scratch_out, self.pin, len, false, &self.scratch_pts);
-                    }
-                }
-                self.stop_our_trial();
-                self.last_export_ms = now;
-                self.phase = Phase::Idle;
-            }
-            Phase::Idle => {
-                if self.game_fastest {
-                    if now.saturating_sub(self.last_export_ms) >= 350 && route_ready(K_WAYPOINT_SLOT) {
-                        let count = route_point_count(K_WAYPOINT_SLOT);
-                        let len = route_length(K_WAYPOINT_SLOT);
-                        let sig = (count, len.round() as i32);
-                        if sig != self.last_slot0_sig && count >= 2 {
-                            read_route_points_into(K_WAYPOINT_SLOT, &mut self.scratch_pts);
-                            if self.scratch_pts.len() >= 2 {
-                                export_route_buf(&mut self.scratch_out, self.pin, len, true, &self.scratch_pts);
-                                self.last_slot0_sig = sig;
-                            }
-                        }
-                        self.last_export_ms = now;
-                    }
-                } else if now.saturating_sub(self.last_export_ms) >= 600 && route_ready(K_WAYPOINT_SLOT) {
-                    // Only refresh hidden slot 3 when slot 0 actually changed (driving), never while parked/paused.
-                    let count = route_point_count(K_WAYPOINT_SLOT);
-                    let len = route_length(K_WAYPOINT_SLOT);
-                    let sig = (count, len.round() as i32);
-                    if sig != self.last_slot0_sig && count >= 2 {
-                        let target = with_shared(|sh| if sh.helper != 0 { sh.helper } else { self.job.waypoint });
-                        if self.try_ask_trial(target) {
-                            self.last_slot0_sig = sig;
-                            self.trial_began = now;
-                            self.phase = Phase::AppRefresh;
-                            return;
-                        }
-                    }
-                    self.last_export_ms = now;
-                }
-            }
-        }
+        let fresh_job = if let Some(seen) = fresh_seen {
+            self.next_job_id += 1;
+            let id = self.next_job_id;
+            self.job = Some((id, seen));
+            Some(FreshJob {
+                id,
+                log_waypoint: seen.waypoint,
+            })
+        } else {
+            None
+        };
+        let job_pin = match self.job {
+            Some((_, seen)) => blip_coords(seen.waypoint),
+            None => None,
+        };
+        let waypoint_active_now = if self.job.is_some() {
+            waypoint_active()
+        } else {
+            false
+        };
+        let slot0 = Self::observe_route(K_WAYPOINT_SLOT, &mut self.slot0_cache);
+        let trial = Self::observe_route(K_TRIAL_SLOT, &mut self.trial_cache);
+        let obs = Observation {
+            now_ms: now,
+            cfg,
+            fresh_job,
+            job_pin,
+            waypoint_active: waypoint_active_now,
+            slot0,
+            trial,
+            trial_busy: slot_busy(K_TRIAL_SLOT),
+            trial_preempted: TRIAL_SLOT_PREEMPTED.load(Ordering::Acquire),
+            helper_present: with_shared(|sh| sh.helper != 0),
+        };
+        let actions = self.planner.step(obs);
+        self.execute(actions);
     }
 }
 
 // Single-owner tick state protected by the `TICKING` atomic gate above.
-static mut GLOBAL_TICK: Option<TickState> = None;
+static mut GLOBAL_TICK: Option<TickAdapter> = None;
 
 unsafe fn tick_from(caller: usize, which: usize) {
     let base = GAME_BASE.load(Ordering::Acquire);
@@ -1353,7 +1062,7 @@ unsafe fn tick_from(caller: usize, which: usize) {
     if !TICK_SEEN[which].swap(true, Ordering::Relaxed) {
         log_line(&format!("ticks active via {}", K_TICK_NATIVES[which].name));
     }
-    let state = (*ptr::addr_of_mut!(GLOBAL_TICK)).get_or_insert_with(TickState::new);
+    let state = (*ptr::addr_of_mut!(GLOBAL_TICK)).get_or_insert_with(TickAdapter::new);
     state.tick();
     IN_TICK.with(|c| c.set(false));
     TICKING.store(false, Ordering::Release);
@@ -1518,33 +1227,6 @@ mod tests {
     }
 
     #[test]
-    fn trial_offsets_cover_both_rings_opposite_first() {
-        let (x0, y0) = trial_offset(0);
-        let (x1, y1) = trial_offset(1);
-        assert!((x0 - 14.0).abs() < 1e-3 && y0.abs() < 1e-3);
-        assert!((x1 + 14.0).abs() < 1e-3 && y1.abs() < 1e-3);
-        let (x8, y8) = trial_offset(8);
-        assert!((x8 - 28.0).abs() < 1e-3 && y8.abs() < 1e-3);
-    }
-
-    #[test]
-    fn gain_threshold_matches_distance_and_share() {
-        assert!(!is_meaningful_gain(500.0, 40.0)); // 40 m < 60 m
-        assert!(!is_meaningful_gain(1000.0, 70.0)); // 70 m < 10%
-        assert!(is_meaningful_gain(1000.0, 110.0)); // 110 m >= 60 m and >= 10%
-    }
-
-    #[test]
-    fn effective_baseline_compensates_for_driving_during_trials() {
-        // Parked car: unchanged.
-        assert_eq!(effective_trial_baseline(false, 4000.0, 4200.0, 4200.0), 4000.0);
-        // Drove 300 m closer during trials: baseline shrinks by 300 m too.
-        assert_eq!(effective_trial_baseline(false, 4000.0, 4200.0, 3900.0), 3700.0);
-        // In-game fastest mode uses live slot 0 directly.
-        assert_eq!(effective_trial_baseline(true, 4000.0, 4000.0, 3550.0), 3550.0);
-    }
-
-    #[test]
     fn legal_rules_keep_one_way_and_clear_distance() {
         let base = 0x1000 | K_ONE_WAY;
         let legal = apply_legal_rules(base);
@@ -1587,19 +1269,7 @@ mod tests {
     }
 
     #[test]
-    fn trial_slot_avoids_rydeme_slot_and_respects_game_ownership() {
+    fn trial_slot_is_free_slot_three() {
         assert_eq!(K_TRIAL_SLOT, 3);
-        assert!(can_claim_trial_slot(false, false, false));
-        assert!(!can_claim_trial_slot(false, false, true)); // game already using slot
-        assert!(can_claim_trial_slot(true, false, true)); // we own the active slot
-        assert!(!can_claim_trial_slot(true, true, true)); // game preempted us
-        // A busy slot left by our own stopped request is reclaimable; a game-used slot is not.
-        assert!(can_claim_trial_state(false, true, false, true));
-        assert!(!can_claim_trial_state(false, false, false, true));
-        assert!(!can_claim_trial_state(false, true, true, true));
-        assert!(can_claim_trial_state(false, true, false, false));
-        assert!(should_stop_trial_slot(true, false));
-        assert!(!should_stop_trial_slot(false, false));
-        assert!(!should_stop_trial_slot(true, true));
     }
 }
