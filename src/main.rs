@@ -3362,11 +3362,13 @@ impl AppState {
         let Some(m) = self.data.markers.get(mi) else { return };
         let cat = &self.data.categories[m.cat_idx];
         let found = self.progress.found.contains(&m.key);
+        let (status_text, done_label, status_col) = marker_status(cat, found);
 
         let pad = 10;
         let card_w = self.scaled(370).min((mw - 16).max(240));
         let inner_w = (card_w - pad * 2).max(120);
-        let status_w = self.scaled(62);
+        SelectObject(hdc, self.font_small);
+        let status_w = measure_line_width(hdc, status_text).max(self.scaled(50));
         let title_w = (inner_w - status_w - 6).max(100);
 
         let dist_part = self.live.player.as_ref().map(|p| {
@@ -3475,10 +3477,10 @@ impl AppState {
         draw_text_wrapped(hdc, &m.name, tx + pad, y, tx + pad + title_w, y + title_h);
 
         SelectObject(hdc, self.font_small);
-        SetTextColor(hdc, rgb_to_colorref(if found { COL_GREEN } else { COL_AMBER }));
+        SetTextColor(hdc, rgb_to_colorref(status_col));
         draw_text_line(
             hdc,
-            if found { "[FOUND]" } else { "[TODO]" },
+            status_text,
             tx + card_w - pad - status_w,
             y,
             tx + card_w - pad,
@@ -3557,9 +3559,9 @@ impl AppState {
         } else if self.hovered_stack > 1 {
             format!("{} stacked pins · Right-click to pick", self.hovered_stack)
         } else if found {
-            "Left-click to mark unfound".to_string()
+            "Left-click to unmark".to_string()
         } else {
-            "Left-click to mark found".to_string()
+            format!("Left-click to mark {}", done_label.trim_matches(['[', ']']).to_ascii_lowercase())
         };
         draw_text_line(
             hdc,
@@ -3792,6 +3794,36 @@ unsafe fn draw_text_line(hdc: HDC, s: &str, l: i32, t: i32, r: i32, b: i32, flag
     let mut rc = RECT { left: l, top: t, right: r, bottom: b };
     let w = to_wide(s);
     DrawTextW(hdc, w.as_ptr(), -1, &mut rc, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+}
+
+fn marker_status(cat: &crate::data::Category, found: bool) -> (&'static str, &'static str, u32) {
+    let (todo, done, todo_col) = if is_permanent_category(cat) {
+        let label = if cat.group == "Places" { "[PLACE]" } else { "[SPOT]" };
+        (label, "[VISITED]", COL_MUTED)
+    } else {
+        match cat.key.as_str() {
+            "flamingo" => ("[SMASH]", "[SMASHED]", COL_AMBER),
+            "kittylab" => ("[BUST]", "[BUSTED]", COL_AMBER),
+            "gang" | "gang-compound" => ("[CLEAR]", "[CLEARED]", COL_AMBER),
+            "bank" | "store" | "smash" | "towatm" | "payday" => ("[ROB]", "[ROBBED]", COL_AMBER),
+            "safe" | "loot" | "scoop" => ("[LOOT]", "[LOOTED]", COL_AMBER),
+            "waink" => ("[SCAN]", "[SCANNED]", COL_AMBER),
+            "mural" | "streetart" => ("[PHOTO]", "[SNAPPED]", COL_AMBER),
+            "event" => ("[EVENT]", "[SEEN]", COL_MUTED),
+            "fishing" | "hunting" => ("[SPOT]", "[VISITED]", COL_MUTED),
+            "race" | "drone" => ("[RACE]", "[DONE]", COL_AMBER),
+            "easteregg" => ("[FIND]", "[FOUND]", COL_AMBER),
+            k if k.starts_with("vehicle-request") => ("[CAR]", "[DELIVERED]", COL_AMBER),
+            _ if cat.group == "Activities" => ("[TODO]", "[DONE]", COL_AMBER),
+            _ if cat.group == "Other" => ("[SPOT]", "[VISITED]", COL_MUTED),
+            _ => ("[FIND]", "[FOUND]", COL_AMBER),
+        }
+    };
+    if found {
+        (done, done, COL_GREEN)
+    } else {
+        (todo, done, todo_col)
+    }
 }
 
 unsafe fn measure_line_width(hdc: HDC, s: &str) -> i32 {
@@ -8323,5 +8355,30 @@ mod state_tests {
         assert!(st.live.pending_pickups.is_empty());
         st.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn marker_status_varies_by_category_type() {
+        let cases = [
+            ("safehouse", "Places", "[PLACE]", "[VISITED]", COL_MUTED),
+            ("fence", "Crime", "[SPOT]", "[VISITED]", COL_MUTED),
+            ("flamingo", "Collectibles", "[SMASH]", "[SMASHED]", COL_AMBER),
+            ("bank", "Crime", "[ROB]", "[ROBBED]", COL_AMBER),
+            ("gang-compound", "Crime", "[CLEAR]", "[CLEARED]", COL_AMBER),
+            ("waink", "Collectibles", "[SCAN]", "[SCANNED]", COL_AMBER),
+            ("loot", "Collectibles", "[LOOT]", "[LOOTED]", COL_AMBER),
+            ("vehicle-request-randy", "Collectibles", "[CAR]", "[DELIVERED]", COL_AMBER),
+            ("race", "Activities", "[RACE]", "[DONE]", COL_AMBER),
+            ("stunt", "Activities", "[TODO]", "[DONE]", COL_AMBER),
+            ("fishing", "Activities", "[SPOT]", "[VISITED]", COL_MUTED),
+            ("event", "Activities", "[EVENT]", "[SEEN]", COL_MUTED),
+            ("card", "Collectibles", "[FIND]", "[FOUND]", COL_AMBER),
+            ("easteregg", "Other", "[FIND]", "[FOUND]", COL_AMBER),
+        ];
+        for (key, group, todo, done, col) in cases {
+            let c = category(key, group, true, vec![]);
+            assert_eq!(marker_status(&c, false), (todo, done, col), "{key} unmarked");
+            assert_eq!(marker_status(&c, true), (done, done, COL_GREEN), "{key} marked");
+        }
     }
 }
