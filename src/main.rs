@@ -7,6 +7,7 @@ mod http;
 mod icons;
 mod live;
 mod render;
+mod runner;
 mod save;
 mod tiles;
 mod update;
@@ -24,6 +25,7 @@ use found::{FoundLedger, FoundSnapshot};
 use http::HttpClient;
 use live::{ram_category_matches, LivePlayer, LiveTracker, LiveWishlistCar};
 use render::{rgb_to_colorref, PixelCanvas};
+use runner::TargetReport;
 use save::{
     load_crypto_params, read_save_collectibles, CryptoParams, SaveBridge, SaveSummary,
     WishlistSaveState,
@@ -870,7 +872,7 @@ struct AppState {
     declined_mod_version: Option<String>,
     skipped_update: Option<String>,
     onboarding_rev: u32,
-    install_targets: Vec<PathBuf>,
+    install_targets: TargetReport,
     install_yes_btn: Option<BtnRect>,
     install_no_btn: Option<BtnRect>,
     update_slot: Arc<Mutex<Option<String>>>,
@@ -1616,13 +1618,13 @@ impl AppState {
         self.wishlist_prompt_no_btn = None;
         if enabled {
             self.wishlist_snoozed.clear();
-            let missing = self
+            let report = self
                 .live
-                .missing_script_targets(EMBEDDED_SYNC_LUAU.as_bytes(), EMBEDDED_ROUTE_ASI);
-            if !missing.is_empty() {
+                .target_report(EMBEDDED_SYNC_LUAU.as_bytes(), EMBEDDED_ROUTE_ASI);
+            if !report.is_empty() {
                 self.declined_mod_install = false;
                 self.declined_mod_version = None;
-                self.install_targets = missing;
+                self.install_targets = report;
                 self.loading_msg =
                     "Randy's Wish List radar enabled · install/update VISE script below to activate".into();
             } else if !self.wishlist_unlocked() {
@@ -1712,14 +1714,14 @@ impl AppState {
         let declined_this_version = self.declined_mod_install
             && self.declined_mod_version.as_deref() == Some(env!("CARGO_PKG_VERSION"));
         if declined_this_version {
-            self.install_targets.clear();
+            self.install_targets = TargetReport::default();
             self.install_yes_btn = None;
             self.install_no_btn = None;
             return;
         }
         self.install_targets = self
             .live
-            .missing_script_targets(EMBEDDED_SYNC_LUAU.as_bytes(), EMBEDDED_ROUTE_ASI);
+            .target_report(EMBEDDED_SYNC_LUAU.as_bytes(), EMBEDDED_ROUTE_ASI);
         if self.install_targets.is_empty() {
             self.install_yes_btn = None;
             self.install_no_btn = None;
@@ -1727,11 +1729,11 @@ impl AppState {
     }
 
     fn accept_mod_install(&mut self, asi_bytes: &[u8]) {
-        match install_mods_to_targets(&self.install_targets, asi_bytes) {
+        match self
+            .install_targets
+            .install(EMBEDDED_SYNC_LUAU.as_bytes(), asi_bytes)
+        {
             Ok((n_files, n_asi)) => {
-                self.install_targets.clear();
-                self.install_yes_btn = None;
-                self.install_no_btn = None;
                 let note = if n_asi > 0 && self.live.game_running {
                     " (restart game once to load gtavimap_route.asi)"
                 } else {
@@ -1745,13 +1747,14 @@ impl AppState {
                 self.loading_msg = format!("Mod install failed: {e}");
             }
         }
+        self.refresh_install_prompt();
         self.invalidate();
     }
 
     fn decline_mod_install(&mut self) {
         self.declined_mod_install = true;
         self.declined_mod_version = Some(env!("CARGO_PKG_VERSION").to_string());
-        self.install_targets.clear();
+        self.install_targets = TargetReport::default();
         self.install_yes_btn = None;
         self.install_no_btn = None;
         self.save_progress();
@@ -3144,24 +3147,9 @@ impl AppState {
                 let max_cw = (mw - self.scaled(16)).max(self.scaled(200));
                 let cw = self.scaled(370).min(max_cw);
                 let title = "Install Live Mods Automatically?";
-                let places: Vec<String> = self
-                    .install_targets
-                    .iter()
-                    .map(|p| p.parent().unwrap_or(p).display().to_string())
-                    .collect();
-                let need_sync = self.install_targets.iter().any(|s| {
-                    std::fs::read(s.join("gtavimap_sync.luau")).ok().as_deref()
-                        != Some(EMBEDDED_SYNC_LUAU.as_bytes())
-                });
-                let need_asi = !EMBEDDED_ROUTE_ASI.is_empty()
-                    && self.install_targets.iter().any(|s| {
-                        s.parent().is_some_and(|p| {
-                            let pl = p.join("plugins");
-                            pl.is_dir()
-                                && std::fs::read(pl.join("gtavimap_route.asi")).ok().as_deref()
-                                    != Some(EMBEDDED_ROUTE_ASI)
-                        })
-                    });
+                let places = self.install_targets.places();
+                let need_sync = self.install_targets.need_sync();
+                let need_asi = self.install_targets.need_asi();
                 let what = match (need_sync, need_asi) {
                     (true, true) => "gtavimap_sync.luau & gtavimap_route.asi",
                     (true, false) => "gtavimap_sync.luau",
@@ -4173,51 +4161,6 @@ fn waypoint_script(gx: f64, gy: f64, clear: bool) -> String {
             &format!("local WAYPOINT_Y = {gy:.1}"),
             1,
         )
-}
-
-/// Write missing or outdated `gtavimap_sync.luau` and install or update
-/// `gtavimap_route.asi` when embedded bytes differ from disk.
-fn install_mods_to_targets(targets: &[PathBuf], asi_bytes: &[u8]) -> Result<(usize, usize), String> {
-    let mut written = 0usize;
-    let mut asi_written = 0usize;
-    for scripts in targets {
-        if !asi_bytes.is_empty() {
-            if let Some(plugins) = scripts.parent().map(|p| p.join("plugins")) {
-                if plugins.is_dir() {
-                    let asi_dst = plugins.join("gtavimap_route.asi");
-                    let up_to_date = std::fs::read(&asi_dst).ok().as_deref() == Some(asi_bytes);
-                    if !up_to_date {
-                        let tmp = plugins.join("gtavimap_route.asi.tmp");
-                        std::fs::write(&tmp, asi_bytes)
-                            .map_err(|e| format!("{}: {e}", asi_dst.display()))?;
-                        if let Err(e) = std::fs::rename(&tmp, &asi_dst) {
-                            let _ = std::fs::remove_file(&tmp);
-                            return Err(format!("Close the game first to update {}: {e}", asi_dst.display()));
-                        }
-                        written += 1;
-                        asi_written += 1;
-                    }
-                }
-            }
-        }
-        let sync_dst = scripts.join("gtavimap_sync.luau");
-        let existing_sync = std::fs::read(&sync_dst).ok();
-        let sync_up_to_date = existing_sync.as_deref() == Some(EMBEDDED_SYNC_LUAU.as_bytes());
-        if !sync_up_to_date {
-            if let Some(old) = existing_sync.as_deref() {
-                let _ = std::fs::write(scripts.join("gtavimap_sync.luau.bak"), old);
-            }
-            let tmp = scripts.join("gtavimap_sync.luau.tmp");
-            std::fs::write(&tmp, EMBEDDED_SYNC_LUAU)
-                .map_err(|e| format!("{}: {e}", sync_dst.display()))?;
-            if let Err(e) = std::fs::rename(&tmp, &sync_dst) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(format!("{}: {e}", sync_dst.display()));
-            }
-            written += 1;
-        }
-    }
-    Ok((written, asi_written))
 }
 
 /// Atomically replace the bridge script (temp file plus rename in the same
@@ -5799,7 +5742,7 @@ fn main() {
         declined_mod_version: progress.declined_mod_version,
         skipped_update: progress.skipped_update,
         onboarding_rev: progress.onboarding_rev,
-        install_targets: Vec::new(),
+        install_targets: TargetReport::default(),
         install_yes_btn: None,
         install_no_btn: None,
         update_slot: Arc::clone(&update_slot),
@@ -6592,7 +6535,7 @@ mod state_tests {
             declined_mod_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             skipped_update: None,
             onboarding_rev: ONBOARDING_REV,
-            install_targets: Vec::new(),
+            install_targets: TargetReport::default(),
             install_yes_btn: None,
             install_no_btn: None,
             update_slot: Arc::new(Mutex::new(None)),
@@ -7687,8 +7630,11 @@ mod state_tests {
         let runner = st.exe_dir.join("RunnerTest");
         std::fs::create_dir_all(runner.join("scripts")).unwrap();
         std::fs::create_dir_all(runner.join("plugins")).unwrap();
+        let only_layout = vec![runner::RunnerLayout::for_root(&runner)];
+        st.live.test_set_candidate_layouts(only_layout.clone());
         st.declined_mod_install = false;
-        st.install_targets = vec![runner.join("scripts")];
+        st.refresh_install_prompt();
+        assert!(!st.install_targets.is_empty());
         st.accept_mod_install(b"FAKEASI");
         assert!(st.install_targets.is_empty());
         assert!(runner.join("scripts").join("gtavimap_sync.luau").is_file());
@@ -7699,7 +7645,8 @@ mod state_tests {
         // Outdated gtavimap_sync.luau and gtavimap_route.asi both update in place,
         // keeping a .bak copy of the replaced sync script.
         std::fs::write(runner.join("scripts").join("gtavimap_sync.luau"), b"OLD_SYNC").unwrap();
-        assert_eq!(install_mods_to_targets(&[runner.join("scripts")], b"NEW_ASI").unwrap(), (2, 1));
+        let report = runner::target_report(&only_layout, EMBEDDED_SYNC_LUAU.as_bytes(), b"NEW_ASI");
+        assert_eq!(report.install(EMBEDDED_SYNC_LUAU.as_bytes(), b"NEW_ASI").unwrap(), (2, 1));
         assert_eq!(
             std::fs::read(runner.join("scripts").join("gtavimap_sync.luau")).unwrap(),
             EMBEDDED_SYNC_LUAU.as_bytes()
@@ -7713,7 +7660,8 @@ mod state_tests {
             b"NEW_ASI"
         );
         // Identical sync script + route plugin is a no-op.
-        assert_eq!(install_mods_to_targets(&[runner.join("scripts")], b"NEW_ASI").unwrap(), (0, 0));
+        let report = runner::target_report(&only_layout, EMBEDDED_SYNC_LUAU.as_bytes(), b"NEW_ASI");
+        assert!(report.is_empty());
         // Direct waypoint command path when route plugin is installed.
         let wp_cmd = st.exe_dir.join("wp_cmd.txt");
         st.live.test_set_waypoint_cmd_path(wp_cmd.clone());
@@ -7723,7 +7671,10 @@ mod state_tests {
         st.clear_waypoint();
         assert!(std::fs::read_to_string(&wp_cmd).unwrap().contains(" clear"));
         // Clicking No persists declined_mod_install.
-        st.install_targets = vec![runner.join("scripts")];
+        st.live.test_set_candidate_layouts(only_layout.clone());
+        std::fs::write(runner.join("scripts").join("gtavimap_sync.luau"), b"OLD_SYNC").unwrap();
+        st.install_targets = runner::target_report(&only_layout, EMBEDDED_SYNC_LUAU.as_bytes(), EMBEDDED_ROUTE_ASI);
+        assert!(!st.install_targets.is_empty());
         st.install_no_btn = Some(BtnRect { id: 0, x: 400, y: 400, w: 56, h: 26, label: "No" });
         st.tip_step = None;
         st.handle_click(410, 410, false);
