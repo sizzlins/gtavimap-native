@@ -278,9 +278,8 @@ impl LiveTracker {
 
     pub fn new() -> Self {
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let exe_path = std::env::current_exe().ok();
+        let exe_dir = exe_path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf));
         let mut larp_root: Option<PathBuf> = None;
         let mut runner_root: Option<PathBuf> = None;
         if let Some(dir) = std::env::var_os("LARP_DIR")
@@ -309,6 +308,17 @@ impl LiveTracker {
                     .clone()
                     .filter(|p| is_runner_root(p))
                     .or_else(|| candidates.iter().find(|p| is_runner_root(p)).cloned());
+            }
+        }
+        // GTAVIMap.exe may sit in a runner subfolder (for example <runner>\mods).
+        if larp_root.is_none() || runner_root.is_none() {
+            if let Some(exe) = exe_path.as_deref() {
+                if larp_root.is_none() {
+                    larp_root = runner_root_from_path(exe);
+                }
+                if runner_root.is_none() {
+                    runner_root = runner_dir_from_path(exe);
+                }
             }
         }
         if larp_root.is_none() || runner_root.is_none() {
@@ -1136,7 +1146,10 @@ fn is_runner_root(root: &Path) -> bool {
 /// itself (VODKA keeps `plugins\`, `scripts\` and `mods\` beside `vodka.exe`,
 /// even for non-portable installs whose saves live under `%LOCALAPPDATA%\larp`).
 fn normalize_runner_dir(dir: &Path) -> PathBuf {
-    if !has_game_data(dir) {
+    // VODKA keeps plugins, scripts and mods beside vodka.exe. Do not climb to its
+    // parent just because the parent has a data folder; a VODKA folder inside the
+    // GTA VI game directory would otherwise resolve to the game directory.
+    if !dir.join("vodka.exe").is_file() && !has_game_data(dir) {
         if let Some(parent) = dir.parent() {
             if parent.join("data").exists() || parent.join("logs").exists() {
                 return parent.to_path_buf();
@@ -3482,6 +3495,37 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert!(!tracker.route_plugin_installed());
         fs::write(current.join("plugins").join("gtavimap_route.asi"), b"asi").unwrap();
         assert!(tracker.route_plugin_installed());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vodka_inside_a_game_data_folder_resolves_to_the_vodka_folder() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_vodka_in_game_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let game = dir.join("game");
+        fs::create_dir_all(game.join("data")).unwrap();
+        let vodka = game.join("vodka");
+        fs::create_dir_all(vodka.join("plugins")).unwrap();
+        fs::create_dir_all(vodka.join("scripts").join(".data")).unwrap();
+        fs::write(vodka.join("vodka.exe"), b"x").unwrap();
+        fs::write(vodka.join("plugins").join("gtavimap_route.asi"), b"asi").unwrap();
+        let exe = vodka.join("vodka.exe");
+        assert_eq!(resolve_runner_from_exe(&exe), Some(vodka.clone()));
+        let cfg = serde_json::json!({
+            "paths": { "larpExe": exe }
+        });
+        assert_eq!(roots_from_config_json(cfg.to_string().as_bytes()).1, Some(vodka.clone()));
+        // Waypoint from GTAVIMap.exe placed under <runner>\mods also finds the runner.
+        let mods = vodka.join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        let app = mods.join("GTAVIMap.exe");
+        fs::write(&app, b"x").unwrap();
+        assert_eq!(runner_dir_from_path(&app), Some(vodka.clone()));
+        let mut t = LiveTracker::new();
+        t.mod_file = Some(vodka.join("scripts").join(".data").join("gtavimap_sync.json"));
+        t.larp_root = None;
+        t.runner_root = Some(vodka.clone());
+        assert!(t.route_plugin_installed());
         let _ = fs::remove_dir_all(&dir);
     }
 }
