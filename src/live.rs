@@ -694,7 +694,7 @@ impl LiveTracker {
         changed
     }
 
-    /// Persist the in-game Fastest GPS toggle so `gtavimap_route.asi` picks it up live.
+    /// Persist the in-game route toggle so `gtavimap_route.asi` picks it up live.
     pub fn write_fastest_gps_setting(&self, enabled: bool) -> std::io::Result<()> {
         write_atomic(&self.route_cfg_file, if enabled { "1\n" } else { "0\n" })
     }

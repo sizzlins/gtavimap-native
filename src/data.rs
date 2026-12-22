@@ -249,7 +249,7 @@ pub struct UserProgress {
     /// Named category-selection presets saved by the user; missing in older files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub category_presets: Vec<CategoryPreset>,
-    /// Route the in-game GPS via the fastest path (app map always shows the fastest path).
+    /// Keep the in-game GPS on the correct side (legal routing) while GTAVIMap is open.
     #[serde(default = "default_true")]
     pub fastest_game_gps: bool,
     /// One-time migration flag so v0.6.0-0.6.2 users who defaulted off get turned on once.

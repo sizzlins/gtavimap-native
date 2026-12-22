@@ -270,7 +270,7 @@ fn tip_content(step: u8) -> (&'static str, &'static str) {
         ),
         TIP_FASTEST_GPS => (
             "Fastest GPS — Live Game Routing (3/4)",
-            "GTAVIMap always draws the fastest road route to your pin. Click Fastest GPS to switch the live in-game minimap and map routing too. Click card for next tip.",
+            "GTAVIMap draws a live route to your pin. Click Fastest GPS to switch between the legal route (default) and the game's own routing. Auto Drive and RydeMe stay on the correct side either way. Click card for next tip.",
         ),
         TIP_STAR => (
             "Star GTAVIMap on GitHub (4/4)",
@@ -720,6 +720,7 @@ fn compute_map_buttons(
     follow_player: bool,
     show_trail: bool,
     aim_camera: bool,
+    fastest_label: &'static str,
 ) -> [BtnRect; 8] {
     let s = |v: i32| scaled_px(v, text_scale, dpi_scale);
     let margin = s(8);
@@ -766,9 +767,17 @@ fn compute_map_buttons(
         s(4),
         if aim_camera { "Camera \u{25BE}" } else { "Player \u{25BE}" },
     );
-    let fastest_gps = next(aim_mode, BTN_FASTEST_GPS, s(96), margin, "Fastest GPS");
+    let fastest_gps = next(aim_mode, BTN_FASTEST_GPS, s(96), margin, fastest_label);
     let github_star = next(fastest_gps, BTN_GITHUB_STAR, toggle_d, margin, "");
     [toggle, follow, trail, nearest, auto_open, aim_mode, fastest_gps, github_star]
+}
+
+fn fastest_gps_label(enabled: bool) -> &'static str {
+    if enabled {
+        "Fastest GPS"
+    } else {
+        "Fastest off"
+    }
 }
 
 struct AppState {
@@ -899,7 +908,7 @@ struct AppState {
     auto_open: bool,
     /// Rotate the map so the live look direction points up while following.
     compass_rotate: bool,
-    /// Switch the live in-game GPS to the fastest route (the app map always shows the fastest route).
+    /// Keep the live in-game GPS on the correct side (legal routing; one-way streets respected).
     fastest_game_gps: bool,
     fastest_gps_default_migrated: bool,
     /// Hidden progress.json `hide_star` switch (true hides the GitHub star button and star tips).
@@ -1083,6 +1092,7 @@ impl AppState {
             self.follow_player,
             self.show_trail,
             self.aim_camera,
+            fastest_gps_label(self.fastest_game_gps),
         )
     }
 
@@ -1236,6 +1246,7 @@ impl AppState {
         self.invalidate();
     }
 
+    /// Toggle the live legal route, writing the plugin config.
     fn toggle_fastest_game_gps(&mut self) {
         self.fastest_game_gps = !self.fastest_game_gps;
         let write_res = self.live.write_fastest_gps_setting(self.fastest_game_gps);
@@ -1245,10 +1256,10 @@ impl AppState {
                 "Fastest GPS needs gtavimap_route.asi in your runner's plugins folder".into()
             }
             Ok(()) if self.fastest_game_gps => {
-                "Fastest GPS on: in-game map now uses the fastest route".into()
+                "Fastest GPS on: legal route by travel time (one-way streets respected)".into()
             }
             Ok(()) => {
-                "Fastest GPS off: in-game map uses default routing (app keeps fastest route)".into()
+                "Fastest GPS off: in-game map uses vanilla routing (app keeps the route)".into()
             }
         };
         self.save_progress();
@@ -5427,7 +5438,7 @@ unsafe extern "system" fn wishlist_wnd_proc(
                     let cars = state.visible_wishlist_cars();
                     if let Some(car) = cars.get(idx) {
                         state.set_waypoint(car.x, car.y);
-                        state.loading_msg = format!("Fastest GPS -> {} ({}m {})", car.name, car.dist_m, car.dir);
+                        state.loading_msg = format!("Route set to {} ({}m {})", car.name, car.dist_m, car.dir);
                         state.invalidate();
                     }
                 }
@@ -6336,7 +6347,7 @@ mod font_scale_tests {
 
     #[test]
     fn map_buttons_stay_inline_when_wide_and_wrap_when_narrow() {
-        let wide = compute_map_buttons(336, 1280, 1.0, 1.0, true, false, true, true);
+        let wide = compute_map_buttons(336, 1280, 1.0, 1.0, true, false, true, true, "Fastest GPS");
         assert_eq!(wide.map(|b| b.id), [
             BTN_TOGGLE_SIDEBAR,
             BTN_FOLLOW,
@@ -6354,7 +6365,7 @@ mod font_scale_tests {
         assert_eq!(wide[5].x, wide[4].x + wide[4].w + 4);
 
         // Narrow map forces wrapping onto a second row aligned with mx + margin.
-        let narrow = compute_map_buttons(336, 600, 1.0, 1.0, false, true, false, false);
+        let narrow = compute_map_buttons(336, 600, 1.0, 1.0, false, true, false, false, "Fastest GPS");
         assert_eq!(narrow[0].label, ">");
         assert_eq!(narrow[1].label, "Following");
         assert_eq!(narrow[2].label, "Trail off");
@@ -6422,7 +6433,7 @@ mod font_scale_tests {
 
     #[test]
     fn map_buttons_labels_scale_and_unique_ids() {
-        let btns = compute_map_buttons(100, 4000, 1.5, 1.0, false, true, false, false);
+        let btns = compute_map_buttons(100, 4000, 1.5, 1.0, false, true, false, false, "Fastest GPS");
         assert_eq!(btns.map(|b| b.label), [
             ">",
             "Following",
@@ -7477,18 +7488,27 @@ mod state_tests {
         let (prog, _) = UserProgress::load(&st.progress_path);
         assert!(!prog.compass_rotate);
 
-        // Fastest GPS toggle writes the plugin config file and persists in progress.json.
+        // Route toggle switches Correct side on/off, writing the plugin config and progress.json.
         let cfg_path = st.exe_dir.join("route_cfg.txt");
         st.live.test_set_route_cfg_path(cfg_path.clone());
         let fastest_btn = *st.map_buttons().iter().find(|b| b.id == BTN_FASTEST_GPS).unwrap();
         st.handle_click(fastest_btn.x + 4, fastest_btn.y + 4, false);
         assert!(st.fastest_game_gps);
-        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap().trim(), "1");
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "1\n");
+        assert_eq!(st.map_buttons().iter().find(|b| b.id == BTN_FASTEST_GPS).unwrap().label, "Fastest GPS");
         let (prog, _) = UserProgress::load(&st.progress_path);
         assert!(prog.fastest_game_gps);
         st.handle_click(fastest_btn.x + 4, fastest_btn.y + 4, false);
         assert!(!st.fastest_game_gps);
-        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap().trim(), "0");
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "0\n");
+        assert_eq!(st.map_buttons().iter().find(|b| b.id == BTN_FASTEST_GPS).unwrap().label, "Fastest off");
+        let (prog, _) = UserProgress::load(&st.progress_path);
+        assert!(!prog.fastest_game_gps);
+        st.handle_click(fastest_btn.x + 4, fastest_btn.y + 4, false);
+        assert!(st.fastest_game_gps);
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "1\n");
+        assert_eq!(fastest_gps_label(false), "Fastest off");
+        assert_eq!(fastest_gps_label(true), "Fastest GPS");
 
         // Full progress round-trip through save_progress.
         st.collected = ["a", "b"].into_iter().map(String::from).collect();

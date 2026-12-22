@@ -44,15 +44,15 @@ On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 M
 
 1. Double-click anywhere on the map to drop a waypoint in both GTAVIMap and the live game.
 2. Press `Delete` to clear it in both. Setting a destination inside the game updates the pin here too.
-3. While you are in a vehicle, GTAVIMap permanently draws the fastest road path to your pin (ignoring one-way streets, minimizing road distance, and picking the better side of the road near the pin).
-4. `Fastest GPS` in the top toolbar is on by default so the live in-game minimap and pause map use that same fastest route. Turn it off anytime to keep vanilla routing in game while the app still shows the fastest route.
+3. While you're in a vehicle, GTAVIMap draws a live route to your pin.
+4. Click `Fastest GPS` to switch between `Fastest GPS` (default) and `Fastest off`. `Fastest GPS` plans by travel time, respects one-way streets, and aims for the better side of your pin when that saves enough distance. Auto Drive and RydeMe stay on the correct side either way: Auto Drive follows the live route, and `Fastest off` leaves the game's own legal routing in place.
 5. Do not run `x3GPS.dll` alongside `gtavimap_route.asi`; both hook the same game route function.
 
 ## Randy's Wish List live radar
 
 1. On first launch, GTAVIMap asks if you want the live Wish List radar on. You can toggle `Wish List: On/Off` in the sidebar header anytime, and it stays quiet until you unlock Randy's Wish List and turns itself off once you finish it.
 2. When an undelivered Wish List car spawns within 180 m, `gtavimap_sync.luau` adds a gold highlight to the car in game and drops a gold pin on the companion map with a short name tag.
-3. Hover the gold pin for the full car name and distance, or double-click it to route Fastest GPS straight there. A small nearby card also sits next to GTAVIMap (never over the game) when at least one wanted car is in range.
+3. Hover the gold pin for the full car name and distance, or double-click it to set a route straight there. A small nearby card sits next to GTAVIMap (never over the game) when a wanted car is in range.
 4. Once you WAiNK-scan, interact with, or get into the car, its gold highlight turns off on its own. Already delivered cars sync from your save so they stop lighting up.
 
 ![Live Randy's Wish List gold pin and compact Growler tag on the companion map](assets/wishlist-map.jpg)
@@ -85,7 +85,7 @@ On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 M
 
 ## How the embedded mods work
 
-- `gtavimap_route.asi` runs inside GTA VI build `1.0.2.1` (VODKA `plugins\` or LarpCity `bin\plugins\`, or renamed to `.dll` in `%LOCALAPPDATA%\larp\mods\`). It places and clears waypoints directly, exports the fastest road path to GTAVIMap, and switches in-game slot 0 when `Fastest GPS` is on.
+- `gtavimap_route.asi` runs inside GTA VI build `1.0.2.1` (VODKA `plugins\` or LarpCity `bin\plugins\`, or renamed to `.dll` in `%LOCALAPPDATA%\larp\mods\`). It places and clears waypoints directly, exports the live legal road path to GTAVIMap, and switches in-game slot 0 when `Fastest GPS` is on.
 - `gtavimap_sync.luau` runs in VISE `scripts\` to report live robbery/stunt/gang stats, owned unique weapons, fallback camera yaw, in-game waypoint position, and nearby Randy's Wish List cars (with in-game gold highlights) to `scripts\.data\gtavimap_sync.json`.
 - Older drag-and-drop installs of `gtavimap_waypoint.luau` stay idle once `gtavimap_route.asi` is present, so nothing double-fires. Outdated `gtavimap_sync.luau` / `gtavimap_route.asi` update in place, keeping a `.bak` copy of the previous sync script.
 

@@ -256,9 +256,13 @@ fn parse_cfg_bool(text: &str) -> bool {
     matches!(text.trim(), "1" | "true" | "on" | "yes")
 }
 
+fn parse_cfg_enabled(text: &str) -> bool {
+    text.lines().next().map(parse_cfg_bool).unwrap_or(true)
+}
+
 fn read_game_fastest_cfg() -> bool {
     fs::read_to_string(temp_file("gtavimap_route_cfg.txt"))
-        .map(|s| parse_cfg_bool(&s))
+        .map(|s| parse_cfg_enabled(&s))
         .unwrap_or(true)
 }
 
@@ -320,8 +324,9 @@ fn export_cleared() {
     atomic_write_text(&temp_file("gtavimap_route_path.txt"), &text);
 }
 
-fn apply_fastest_rules(rules: u32) -> u32 {
-    (rules & !K_ONE_WAY) | K_BY_DISTANCE
+/// Correct-side routing: keep/force one-way streets and plan by the game's travel-time cost.
+fn apply_legal_rules(rules: u32) -> u32 {
+    (rules | K_ONE_WAY) & !K_BY_DISTANCE
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -555,7 +560,7 @@ unsafe extern "C" fn start_route_hook(manager: *mut c_void, request: *mut u8) {
     if !request.is_null() && *request.add(K_SLOT) == K_WAYPOINT_SLOT as u8 && game_fastest {
         let mut rules_bytes = [0u8; 4];
         ptr::copy_nonoverlapping(request.add(K_RULES), rules_bytes.as_mut_ptr(), 4);
-        let rules = apply_fastest_rules(u32::from_le_bytes(rules_bytes));
+        let rules = apply_legal_rules(u32::from_le_bytes(rules_bytes));
         ptr::copy_nonoverlapping(rules.to_le_bytes().as_ptr(), request.add(K_RULES), 4);
     }
 
@@ -815,9 +820,9 @@ unsafe fn ask(from: &Seen, slot: i32, to: i32, fastest: bool) {
     destination[0x10..0x14].copy_from_slice(&to.to_le_bytes());
     request[K_SLOT] = slot as u8;
     if fastest {
-        let rules = apply_fastest_rules(u32::from_le_bytes(
-            request[K_RULES..K_RULES + 4].try_into().unwrap(),
-        ));
+        let rules = apply_legal_rules(
+            u32::from_le_bytes(request[K_RULES..K_RULES + 4].try_into().unwrap()),
+        );
         request[K_RULES..K_RULES + 4].copy_from_slice(&rules.to_le_bytes());
     }
     if slot != K_WAYPOINT_SLOT {
@@ -1069,7 +1074,10 @@ impl TickState {
             self.cfg_initialized = true;
             GAME_FASTEST.store(want, Ordering::Relaxed);
             if cfg_changed {
-                log_line(&format!("in-game fastest GPS toggled -> {want}"));
+                log_line(&format!(
+                    "in-game route cfg -> {} (legal)",
+                    if want { "on" } else { "off" }
+                ));
             }
         }
 
@@ -1401,7 +1409,7 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> u32 {
     reset_log();
     let initial_cfg = read_game_fastest_cfg();
     GAME_FASTEST.store(initial_cfg, Ordering::Relaxed);
-    log_line(&format!("gtavimap_route starting (in-game fastest={initial_cfg})"));
+    log_line(&format!("gtavimap_route starting (in-game route override={initial_cfg}, legal routing)"));
 
     let mut base = 0usize;
     for _ in 0..12_000 {
@@ -1537,12 +1545,13 @@ mod tests {
     }
 
     #[test]
-    fn fastest_rules_clears_one_way_and_sets_shortest_distance() {
+    fn legal_rules_keep_one_way_and_clear_distance() {
         let base = 0x1000 | K_ONE_WAY;
-        let out = apply_fastest_rules(base);
-        assert_eq!(out & K_ONE_WAY, 0);
-        assert_ne!(out & K_BY_DISTANCE, 0);
-        assert_eq!(out & 0x1000, 0x1000);
+        let legal = apply_legal_rules(base);
+        assert_ne!(legal & K_ONE_WAY, 0);
+        assert_eq!(legal & K_BY_DISTANCE, 0);
+        assert_eq!(legal & 0x1000, 0x1000);
+        assert_eq!(apply_legal_rules(base | K_BY_DISTANCE) & K_BY_DISTANCE, 0);
     }
 
     #[test]
@@ -1553,6 +1562,17 @@ mod tests {
         assert_eq!(parse_waypoint_cmd("43 clear\n"), Some(WaypointCmd::Clear(43)));
         assert_eq!(parse_waypoint_cmd("44 set NaN 1.0"), None);
         assert_eq!(parse_waypoint_cmd("bad"), None);
+    }
+
+    #[test]
+    fn cfg_parsing_takes_only_the_first_line() {
+        assert!(parse_cfg_enabled("1\n"));
+        assert!(parse_cfg_enabled("1\nlegal\n"));
+        assert!(parse_cfg_enabled("on\n0\n"));
+        assert!(!parse_cfg_enabled("0\n"));
+        assert!(!parse_cfg_enabled("0\nshortest\n"));
+        assert!(!parse_cfg_enabled("what\n"));
+        assert!(parse_cfg_enabled(""));
     }
 
     #[test]
