@@ -255,12 +255,7 @@ fn collect_cache_files(
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
-            let own_pid = format!(".{}.", std::process::id());
-            let is_live = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.contains(&own_pid));
-            if !is_live {
+            if !crate::data::is_own_tmp_file(&path) {
                 let _ = fs::remove_file(&path);
             }
             continue;

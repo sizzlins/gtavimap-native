@@ -554,6 +554,13 @@ pub(crate) fn unique_tmp_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+pub(crate) fn is_own_tmp_file(path: &Path) -> bool {
+    let tag = format!(".{}.", std::process::id());
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".tmp") && n.contains(&tag))
+}
+
 pub(crate) fn write_cache_atomic(path: &Path, bytes: &[u8]) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);

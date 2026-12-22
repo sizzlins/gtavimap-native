@@ -110,6 +110,7 @@ fn split_https(url: &str) -> Option<(String, String)> {
 /// version tag when a verified update is sitting next to the exe.
 /// `skipped_version` is the tag the user clicked Skip on last time.
 pub fn check_and_stage(
+    http: &HttpClient,
     current_exe: &Path,
     current_version: &str,
     skipped_version: Option<&str>,
@@ -118,7 +119,6 @@ pub fn check_and_stage(
         return Ok(None);
     }
     discard_staged(current_exe);
-    let http = HttpClient::new()?;
     let json = http.get_https("api.github.com", &format!("/repos/{REPO}/releases/latest"))?;
     let latest = parse_latest(&json).ok_or("latest release has no GTAVIMap.exe asset")?;
     if !should_offer(&latest.tag, current_version, skipped_version) {

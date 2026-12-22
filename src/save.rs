@@ -545,6 +545,27 @@ fn key_eq(key: &str, want: &str) -> bool {
     norm_key(key).eq_ignore_ascii_case(norm_key(want))
 }
 
+macro_rules! ignore_scalars {
+    ($ret:expr) => {
+        fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok($ret) }
+        fn visit_none<E>(self) -> Result<Self::Value, E> { Ok($ret) }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok($ret) }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok($ret) }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok($ret) }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok($ret) }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok($ret) }
+    };
+}
+
+macro_rules! ignore_seq {
+    ($ret:expr) => {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while let Some(IgnoredAny) = seq.next_element()? {}
+            Ok($ret)
+        }
+    };
+}
+
 struct SaveRootSeed<'a> {
     out: &'a mut DecodedSaveCollectibles,
 }
@@ -613,13 +634,7 @@ impl<'de, 'a> Visitor<'de> for BlocksVisitor<'a> {
         Ok(())
     }
 
-    fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
-    fn visit_none<E>(self) -> Result<(), E> { Ok(()) }
-    fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
-    fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
-    fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
-    fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
-    fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+    ignore_scalars!(());
 }
 
 struct WrapperSeed<'a> {
@@ -647,8 +662,6 @@ impl<'de, 'a> Visitor<'de> for WrapperVisitor<'a> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         let out = self.out;
-        let mut block_name: Option<String> = None;
-        let mut block_data: Option<Value> = None;
         while let Some(key) = map.next_key::<String>()? {
             if key_eq(&key, SEC_STATS) {
                 map.next_value_seed(StatsSeed { out: &mut *out })?;
@@ -669,37 +682,15 @@ impl<'de, 'a> Visitor<'de> for WrapperVisitor<'a> {
                 extract_script_fence_payload(&fence, &mut out.wishlist);
             } else if key_eq(&key, "7a47cb05") || key_eq(&key, "24d043f2") {
                 map.next_value_seed(WrapperSeed { out: &mut *out })?;
-            } else if key.eq_ignore_ascii_case("Name") {
-                block_name = map.next_value::<Value>()?.as_str().map(str::to_string);
-            } else if key.eq_ignore_ascii_case("Data") {
-                block_data = Some(map.next_value::<Value>()?);
             } else {
                 let _ = map.next_value::<IgnoredAny>()?;
-            }
-        }
-        if let (Some(name), Some(payload)) = (block_name.as_deref(), block_data.as_ref()) {
-            if key_eq(name, SEC_DISCOVERY) {
-                extract_discovery_payload(payload, &mut out.discovery_found);
-            } else if key_eq(name, SEC_ENTERPRISES) {
-                extract_gang_cleared_payload(payload, &mut out.gang_cleared);
-            } else if key_eq(name, SEC_DISCOVERABLE) {
-                extract_discovered_vehicles_payload(payload, &mut out.discovered_vehicles);
             }
         }
         Ok(())
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while let Some(IgnoredAny) = seq.next_element()? {}
-        Ok(())
-    }
-    fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
-    fn visit_none<E>(self) -> Result<(), E> { Ok(()) }
-    fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
-    fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
-    fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
-    fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
-    fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+    ignore_seq!(());
+    ignore_scalars!(());
 }
 
 #[derive(Default)]
@@ -774,11 +765,11 @@ impl<'de, 'a> Visitor<'de> for StatsVisitor<'a> {
         let mut acc = StatsAccum::default();
         while let Some(key) = map.next_key::<String>()? {
             if key_eq(&key, STATS_BASES) {
-                acc.bases = map.next_value_seed(HashVecSeed)?;
+                acc.bases = map.next_value_seed(JsavArraySeed(HashValSeed))?;
             } else if key_eq(&key, STATS_ITEMS) {
-                acc.items = map.next_value_seed(HashVecSeed)?;
+                acc.items = map.next_value_seed(JsavArraySeed(HashValSeed))?;
             } else if key_eq(&key, STATS_SCOPES) {
-                acc.scopes = map.next_value_seed(HashVecSeed)?;
+                acc.scopes = map.next_value_seed(JsavArraySeed(HashValSeed))?;
             } else {
                 acc.tables.push(map.next_value_seed(StatsTableSeed)?);
             }
@@ -787,17 +778,8 @@ impl<'de, 'a> Visitor<'de> for StatsVisitor<'a> {
         Ok(())
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while let Some(IgnoredAny) = seq.next_element()? {}
-        Ok(())
-    }
-    fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
-    fn visit_none<E>(self) -> Result<(), E> { Ok(()) }
-    fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
-    fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
-    fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
-    fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
-    fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+    ignore_seq!(());
+    ignore_scalars!(());
 }
 
 struct StatsTableSeed;
@@ -823,13 +805,13 @@ impl<'de> Visitor<'de> for StatsTableVisitor {
         let mut table = StatsTable::default();
         while let Some(key) = map.next_key::<String>()? {
             if key_eq(&key, STATS_COL_BASE) {
-                table.base = map.next_value_seed(IndexVecSeed)?;
+                table.base = map.next_value_seed(JsavArraySeed(IndexElemSeed))?;
             } else if key_eq(&key, STATS_COL_ITEM) {
-                table.item = map.next_value_seed(IndexVecSeed)?;
+                table.item = map.next_value_seed(JsavArraySeed(IndexElemSeed))?;
             } else if key_eq(&key, STATS_COL_SCOPE) {
-                table.scope = map.next_value_seed(IndexVecSeed)?;
+                table.scope = map.next_value_seed(JsavArraySeed(IndexElemSeed))?;
             } else if key_eq(&key, STATS_COL_VALUE) {
-                table.value = map.next_value_seed(NonzeroVecSeed)?;
+                table.value = map.next_value_seed(JsavArraySeed(NonzeroElemSeed))?;
             } else {
                 let _ = map.next_value::<IgnoredAny>()?;
             }
@@ -837,51 +819,41 @@ impl<'de> Visitor<'de> for StatsTableVisitor {
         Ok(table)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<StatsTable, A::Error> {
-        while let Some(IgnoredAny) = seq.next_element()? {}
-        Ok(StatsTable::default())
-    }
-    fn visit_unit<E>(self) -> Result<StatsTable, E> { Ok(StatsTable::default()) }
-    fn visit_none<E>(self) -> Result<StatsTable, E> { Ok(StatsTable::default()) }
-    fn visit_bool<E>(self, _: bool) -> Result<StatsTable, E> { Ok(StatsTable::default()) }
-    fn visit_i64<E>(self, _: i64) -> Result<StatsTable, E> { Ok(StatsTable::default()) }
-    fn visit_u64<E>(self, _: u64) -> Result<StatsTable, E> { Ok(StatsTable::default()) }
-    fn visit_f64<E>(self, _: f64) -> Result<StatsTable, E> { Ok(StatsTable::default()) }
-    fn visit_str<E>(self, _: &str) -> Result<StatsTable, E> { Ok(StatsTable::default()) }
+    ignore_seq!(StatsTable::default());
+    ignore_scalars!(StatsTable::default());
 }
 
-struct HashVecSeed;
+#[derive(Clone, Copy)]
+struct JsavArraySeed<S>(S);
 
-impl<'de> DeserializeSeed<'de> for HashVecSeed {
-    type Value = Vec<u32>;
+impl<'de, S: Copy + DeserializeSeed<'de>> DeserializeSeed<'de> for JsavArraySeed<S> {
+    type Value = Vec<S::Value>;
 
-    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Vec<u32>, D::Error> {
-        deserializer.deserialize_any(HashVecVisitor)
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
     }
 }
 
-struct HashVecVisitor;
-
-impl<'de> Visitor<'de> for HashVecVisitor {
-    type Value = Vec<u32>;
+impl<'de, S: Copy + DeserializeSeed<'de>> Visitor<'de> for JsavArraySeed<S> {
+    type Value = Vec<S::Value>;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("a hash array")
+        f.write_str("a JSAV array")
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u32>, A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut out = Vec::new();
-        while let Some(v) = seq.next_element_seed(HashValSeed)? {
+        while let Some(v) = seq.next_element_seed(self.0)? {
             out.push(v);
         }
         Ok(out)
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Vec<u32>, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut out = Vec::new();
         while let Some(key) = map.next_key::<String>()? {
             if key_eq(&key, "data") {
-                out = map.next_value_seed(HashVecSeed)?;
+                out = map.next_value_seed(self)?;
             } else {
                 let _ = map.next_value::<IgnoredAny>()?;
             }
@@ -889,28 +861,21 @@ impl<'de> Visitor<'de> for HashVecVisitor {
         Ok(out)
     }
 
-    fn visit_unit<E>(self) -> Result<Vec<u32>, E> { Ok(Vec::new()) }
-    fn visit_none<E>(self) -> Result<Vec<u32>, E> { Ok(Vec::new()) }
-    fn visit_bool<E>(self, _: bool) -> Result<Vec<u32>, E> { Ok(Vec::new()) }
-    fn visit_i64<E>(self, _: i64) -> Result<Vec<u32>, E> { Ok(Vec::new()) }
-    fn visit_u64<E>(self, _: u64) -> Result<Vec<u32>, E> { Ok(Vec::new()) }
-    fn visit_f64<E>(self, _: f64) -> Result<Vec<u32>, E> { Ok(Vec::new()) }
-    fn visit_str<E>(self, _: &str) -> Result<Vec<u32>, E> { Ok(Vec::new()) }
+    ignore_scalars!(Vec::new());
 }
 
+#[derive(Clone, Copy)]
 struct HashValSeed;
 
 impl<'de> DeserializeSeed<'de> for HashValSeed {
     type Value = u32;
 
     fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<u32, D::Error> {
-        deserializer.deserialize_any(HashValVisitor)
+        deserializer.deserialize_any(self)
     }
 }
 
-struct HashValVisitor;
-
-impl<'de> Visitor<'de> for HashValVisitor {
+impl<'de> Visitor<'de> for HashValSeed {
     type Value = u32;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -925,83 +890,31 @@ impl<'de> Visitor<'de> for HashValVisitor {
         let mut out = 0;
         while let Some(key) = map.next_key::<String>()? {
             if key_eq(&key, "data") {
-                out = map.next_value_seed(HashValSeed)?;
+                out = map.next_value_seed(self)?;
             } else {
                 let _ = map.next_value::<IgnoredAny>()?;
             }
         }
         Ok(out)
     }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<u32, A::Error> {
-        while let Some(IgnoredAny) = seq.next_element()? {}
-        Ok(0)
-    }
+    ignore_seq!(0);
     fn visit_unit<E>(self) -> Result<u32, E> { Ok(0) }
     fn visit_none<E>(self) -> Result<u32, E> { Ok(0) }
     fn visit_bool<E>(self, _: bool) -> Result<u32, E> { Ok(0) }
 }
 
-struct IndexVecSeed;
-
-impl<'de> DeserializeSeed<'de> for IndexVecSeed {
-    type Value = Vec<u64>;
-
-    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Vec<u64>, D::Error> {
-        deserializer.deserialize_any(IndexVecVisitor)
-    }
-}
-
-struct IndexVecVisitor;
-
-impl<'de> Visitor<'de> for IndexVecVisitor {
-    type Value = Vec<u64>;
-
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("an index array")
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u64>, A::Error> {
-        let mut out = Vec::new();
-        while let Some(v) = seq.next_element_seed(IndexElemSeed)? {
-            out.push(v);
-        }
-        Ok(out)
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Vec<u64>, A::Error> {
-        let mut out = Vec::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if key_eq(&key, "data") {
-                out = map.next_value_seed(IndexVecSeed)?;
-            } else {
-                let _ = map.next_value::<IgnoredAny>()?;
-            }
-        }
-        Ok(out)
-    }
-
-    fn visit_unit<E>(self) -> Result<Vec<u64>, E> { Ok(Vec::new()) }
-    fn visit_none<E>(self) -> Result<Vec<u64>, E> { Ok(Vec::new()) }
-    fn visit_bool<E>(self, _: bool) -> Result<Vec<u64>, E> { Ok(Vec::new()) }
-    fn visit_i64<E>(self, _: i64) -> Result<Vec<u64>, E> { Ok(Vec::new()) }
-    fn visit_u64<E>(self, _: u64) -> Result<Vec<u64>, E> { Ok(Vec::new()) }
-    fn visit_f64<E>(self, _: f64) -> Result<Vec<u64>, E> { Ok(Vec::new()) }
-    fn visit_str<E>(self, _: &str) -> Result<Vec<u64>, E> { Ok(Vec::new()) }
-}
-
+#[derive(Clone, Copy)]
 struct IndexElemSeed;
 
 impl<'de> DeserializeSeed<'de> for IndexElemSeed {
     type Value = u64;
 
     fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<u64, D::Error> {
-        deserializer.deserialize_any(IndexElemVisitor)
+        deserializer.deserialize_any(self)
     }
 }
 
-struct IndexElemVisitor;
-
-impl<'de> Visitor<'de> for IndexElemVisitor {
+impl<'de> Visitor<'de> for IndexElemSeed {
     type Value = u64;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -1017,84 +930,32 @@ impl<'de> Visitor<'de> for IndexElemVisitor {
         let mut out = u64::MAX;
         while let Some(key) = map.next_key::<String>()? {
             if key_eq(&key, "data") {
-                out = map.next_value_seed(IndexElemSeed)?;
+                out = map.next_value_seed(self)?;
             } else {
                 let _ = map.next_value::<IgnoredAny>()?;
             }
         }
         Ok(out)
     }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<u64, A::Error> {
-        while let Some(IgnoredAny) = seq.next_element()? {}
-        Ok(u64::MAX)
-    }
+    ignore_seq!(u64::MAX);
     fn visit_unit<E>(self) -> Result<u64, E> { Ok(u64::MAX) }
     fn visit_none<E>(self) -> Result<u64, E> { Ok(u64::MAX) }
     fn visit_bool<E>(self, _: bool) -> Result<u64, E> { Ok(u64::MAX) }
     fn visit_str<E>(self, _: &str) -> Result<u64, E> { Ok(u64::MAX) }
 }
 
-struct NonzeroVecSeed;
-
-impl<'de> DeserializeSeed<'de> for NonzeroVecSeed {
-    type Value = Vec<bool>;
-
-    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Vec<bool>, D::Error> {
-        deserializer.deserialize_any(NonzeroVecVisitor)
-    }
-}
-
-struct NonzeroVecVisitor;
-
-impl<'de> Visitor<'de> for NonzeroVecVisitor {
-    type Value = Vec<bool>;
-
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("a value array")
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<bool>, A::Error> {
-        let mut out = Vec::new();
-        while let Some(v) = seq.next_element_seed(NonzeroElemSeed)? {
-            out.push(v);
-        }
-        Ok(out)
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Vec<bool>, A::Error> {
-        let mut out = Vec::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if key_eq(&key, "data") {
-                out = map.next_value_seed(NonzeroVecSeed)?;
-            } else {
-                let _ = map.next_value::<IgnoredAny>()?;
-            }
-        }
-        Ok(out)
-    }
-
-    fn visit_unit<E>(self) -> Result<Vec<bool>, E> { Ok(Vec::new()) }
-    fn visit_none<E>(self) -> Result<Vec<bool>, E> { Ok(Vec::new()) }
-    fn visit_bool<E>(self, _: bool) -> Result<Vec<bool>, E> { Ok(Vec::new()) }
-    fn visit_i64<E>(self, _: i64) -> Result<Vec<bool>, E> { Ok(Vec::new()) }
-    fn visit_u64<E>(self, _: u64) -> Result<Vec<bool>, E> { Ok(Vec::new()) }
-    fn visit_f64<E>(self, _: f64) -> Result<Vec<bool>, E> { Ok(Vec::new()) }
-    fn visit_str<E>(self, _: &str) -> Result<Vec<bool>, E> { Ok(Vec::new()) }
-}
-
+#[derive(Clone, Copy)]
 struct NonzeroElemSeed;
 
 impl<'de> DeserializeSeed<'de> for NonzeroElemSeed {
     type Value = bool;
 
     fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
-        deserializer.deserialize_any(NonzeroElemVisitor)
+        deserializer.deserialize_any(self)
     }
 }
 
-struct NonzeroElemVisitor;
-
-impl<'de> Visitor<'de> for NonzeroElemVisitor {
+impl<'de> Visitor<'de> for NonzeroElemSeed {
     type Value = bool;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -1109,21 +970,19 @@ impl<'de> Visitor<'de> for NonzeroElemVisitor {
         let mut out = false;
         while let Some(key) = map.next_key::<String>()? {
             if key_eq(&key, "data") {
-                out = map.next_value_seed(NonzeroElemSeed)?;
+                out = map.next_value_seed(self)?;
             } else {
                 let _ = map.next_value::<IgnoredAny>()?;
             }
         }
         Ok(out)
     }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
-        while let Some(IgnoredAny) = seq.next_element()? {}
-        Ok(false)
-    }
+    ignore_seq!(false);
     fn visit_unit<E>(self) -> Result<bool, E> { Ok(false) }
     fn visit_none<E>(self) -> Result<bool, E> { Ok(false) }
     fn visit_str<E>(self, _: &str) -> Result<bool, E> { Ok(false) }
 }
+
 #[cfg(test)]
 fn extract_save_sections(doc: &Value, completion_pct: f32) -> DecodedSaveCollectibles {
     let mut out = DecodedSaveCollectibles {
@@ -1139,53 +998,6 @@ fn extract_save_sections(doc: &Value, completion_pct: f32) -> DecodedSaveCollect
         out.wishlist.completed = true;
     }
     out
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-fn extract_save_sections_value(doc: &Value, completion_pct: f32) -> DecodedSaveCollectibles {
-    let mut out = DecodedSaveCollectibles {
-        completion_pct,
-        ..Default::default()
-    };
-    if let Some(script_blocks) = doc.get("ScriptSaveBlocks").and_then(Value::as_array) {
-        extract_script_fence_wishlist(script_blocks, &mut out.wishlist);
-    }
-    if out.wishlist.delivered_models.len() >= crate::data::RANDY_WISHLIST_MODELS.len() {
-        out.wishlist.completed = true;
-    }
-    let Some(blocks) = doc.get("CodeSaveBlocks").and_then(Value::as_array) else {
-        return out;
-    };
-
-    // Unique / Infinite collectibles (section e4fcc5fa), first matching block wins.
-    for blk in blocks {
-        if let Some(stats) = find_object_key_ci(blk, SEC_STATS) {
-            read_stats(stats, &mut out);
-        }
-    }
-
-    for blk in blocks {
-        let Some(sec) = find_object_key_ci(blk, SEC_COLLECTIBLES) else {
-            continue;
-        };
-        extract_collectibles_section(sec, &mut out);
-        break;
-    }
-
-    extract_discovery(blocks, &mut out.discovery_found);
-    extract_gang_cleared(blocks, &mut out.gang_cleared);
-    extract_discovered_vehicles(blocks, &mut out.discovered_vehicles);
-    out
-}
-
-#[cfg(test)]
-fn extract_script_fence_wishlist(blocks: &[Value], out: &mut WishlistSaveState) {
-    for blk in blocks {
-        if let Some(fence) = find_object_key_ci(blk, SEC_SCRIPT_FENCE) {
-            extract_script_fence_payload(fence, out);
-        }
-    }
 }
 
 fn extract_script_fence_payload(fence: &Value, out: &mut WishlistSaveState) {
@@ -1218,32 +1030,6 @@ fn norm_key(s: &str) -> &str {
     let s = s.trim();
     let s = s.strip_prefix('$').unwrap_or(s);
     s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s)
-}
-
-/// Stats are stored column-wise per value type: `baseIds`/`itemIds`/`scopes` index into the
-/// `UniqueBaseIds`/`UniqueItemIds`/`UniqueScopes` hash lists, `DataValues` holds the values.
-#[cfg(test)]
-fn read_stats(stats: &Value, out: &mut DecodedSaveCollectibles) {
-    let list = |k: &str| stats.get(k).and_then(as_jsav_array).map(Vec::as_slice).unwrap_or(&[]);
-    let (bases, items, scopes) = (list(STATS_BASES), list(STATS_ITEMS), list(STATS_SCOPES));
-    let Some(obj) = stats.as_object() else { return };
-    for table in obj.values() {
-        let col = |k: &str| table.get(k).and_then(as_jsav_array);
-        let (Some(b), Some(i), Some(sc), Some(v)) = (col(STATS_COL_BASE), col(STATS_COL_ITEM), col(STATS_COL_SCOPE), col(STATS_COL_VALUE)) else {
-            continue;
-        };
-        for r in 0..b.len().min(i.len()).min(sc.len()).min(v.len()) {
-            let at = |ids: &[Value], idx: &Value| idx.as_u64().and_then(|n| ids.get(n as usize)).and_then(parse_hash_val);
-            let (Some(base), Some(item), Some(scope)) = (at(bases, &b[r]), at(items, &i[r]), at(scopes, &sc[r])) else {
-                continue;
-            };
-            let nonzero = v[r].as_f64().is_some_and(|x| x != 0.0) || v[r].as_bool() == Some(true);
-            if !nonzero {
-                continue;
-            }
-            apply_stat_row(base, item, scope, out);
-        }
-    }
 }
 
 fn apply_stat_row(base: u32, item: u32, scope: u32, out: &mut DecodedSaveCollectibles) {
@@ -1337,36 +1123,6 @@ fn collect_records<'a>(v: &'a Value, pred: &dyn Fn(&Value) -> bool, out: &mut Ve
     }
 }
 
-/// Payload(s) for a CodeSaveBlocks section: either the block whose `Name`
-/// equals the section id (payload = its `Data`), or a direct `$0x<id>` key
-/// nested anywhere in the block (real JSAV wraps sections two levels deep).
-#[cfg(test)]
-fn section_payloads<'a>(blocks: &'a [Value], section: &str) -> Vec<&'a Value> {
-    let want = norm_key(section);
-    let mut out = Vec::new();
-    for blk in blocks {
-        if let Some(name) = get_field(blk, &["name"]) {
-            if let Some(id) = parse_hash_val(name) {
-                if format!("{id:08x}").eq_ignore_ascii_case(want) {
-                    out.push(get_field(blk, &["data"]).unwrap_or(blk));
-                    continue;
-                }
-            }
-        }
-        if let Some(v) = find_object_key_norm(blk, want) {
-            out.push(v);
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-fn extract_discovery(blocks: &[Value], out_found: &mut HashSet<u32>) {
-    for payload in section_payloads(blocks, SEC_DISCOVERY) {
-        extract_discovery_payload(payload, out_found);
-    }
-}
-
 fn extract_discovery_payload(payload: &Value, out_found: &mut HashSet<u32>) {
     let mut recs = Vec::new();
     // Real JSAV field keys are hashed: acec22be = location hash, 56df0684 = state flags.
@@ -1387,13 +1143,6 @@ fn extract_discovery_payload(payload: &Value, out_found: &mut HashSet<u32>) {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-fn extract_gang_cleared(blocks: &[Value], out_cleared: &mut HashSet<u32>) {
-    for payload in section_payloads(blocks, SEC_ENTERPRISES) {
-        extract_gang_cleared_payload(payload, out_cleared);
     }
 }
 
@@ -1425,13 +1174,6 @@ fn extract_gang_cleared_payload(payload: &Value, out_cleared: &mut HashSet<u32>)
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-fn extract_discovered_vehicles(blocks: &[Value], out_found: &mut HashSet<u32>) {
-    for payload in section_payloads(blocks, SEC_DISCOVERABLE) {
-        extract_discovered_vehicles_payload(payload, out_found);
     }
 }
 
@@ -2428,8 +2170,10 @@ mod tests {
                 "$0x450ce2f0": {"$data": [1, 3, 0, 1]},
             },
         });
-        let mut out = DecodedSaveCollectibles::default();
-        read_stats(&stats, &mut out);
+        let doc = serde_json::json!({
+            "CodeSaveBlocks": [{ "$0x7a47cb05": { "$0x0635cbd9": stats } }]
+        });
+        let out = extract_save_sections(&doc, 0.0);
         assert_eq!(out.robbed, HashSet::from([0x0179_139D]));
         assert_eq!(out.stunts_done, HashSet::from([0x00F5_81FB]));
     }
@@ -2454,34 +2198,25 @@ mod tests {
 
     #[test]
     fn extract_save_sections_decodes_discovery_gang_and_vehicles() {
-        // Name/Data block shape (0x-prefixed ids, $data typed arrays).
+        // Unhashed field names inside direct `$0x<section>` blocks.
         let doc: Value = serde_json::json!({
             "CodeSaveBlocks": [
-                {
-                    "Name": "0x940e954d",
-                    "Data": {"FlagState": [
-                        {"Name": "0x03aa7058", "StateFlags": 0x80680},
-                        {"Name": "0x11111111", "StateFlags": 0x7f},
-                    ]},
-                },
-                {
-                    "Name": "0xdee848ca",
-                    "Data": {"Data": [
-                        {"Id": "0x865ff13b", "Status": 0x8be},
-                        {"Id": "0x22222222", "Status": 0x7ff},
-                    ]},
-                },
-                {
-                    "Name": "0xdbf71c51",
-                    "Data": {"Discoverables": [
-                        {"DiscoverableType": 3,
-                         "NameHashes": {"$data": [0xc1e908d2u32, 0x1044926fu32]},
-                         "Flags": {"$data": [3, 0]}},
-                        {"DiscoverableType": 2,
-                         "NameHashes": [0x33333333u32],
-                         "Flags": [1]},
-                    ]},
-                },
+                {"$0x940e954d": {"FlagState": [
+                    {"Name": "0x03aa7058", "StateFlags": 0x80680},
+                    {"Name": "0x11111111", "StateFlags": 0x7f},
+                ]}},
+                {"$0xdee848ca": {"Data": [
+                    {"Id": "0x865ff13b", "Status": 0x8be},
+                    {"Id": "0x22222222", "Status": 0x7ff},
+                ]}},
+                {"$0xdbf71c51": {"Discoverables": [
+                    {"DiscoverableType": 3,
+                     "NameHashes": {"$data": [0xc1e908d2u32, 0x1044926fu32]},
+                     "Flags": {"$data": [3, 0]}},
+                    {"DiscoverableType": 2,
+                     "NameHashes": [0x33333333u32],
+                     "Flags": [1]},
+                ]}},
             ]
         });
         let dec = extract_save_sections(&doc, 12.5);
@@ -3214,16 +2949,16 @@ mod tests {
         let params = test_crypto_params();
         let raw = build_test_save(&params, &jsav, true);
         let streamed = read_save_collectibles(&params, &raw).unwrap();
-        let expected = extract_save_sections(&doc, streamed.completion_pct);
         assert_eq!(streamed.completion_pct, 42.0);
-        assert_eq!(streamed.unique_found, expected.unique_found);
-        assert_eq!(streamed.infinite_found, expected.infinite_found);
-        assert_eq!(streamed.robbed, expected.robbed);
-        assert_eq!(streamed.stunts_done, expected.stunts_done);
-        assert_eq!(streamed.gang_cleared, expected.gang_cleared);
-        assert_eq!(streamed.discovered_vehicles, expected.discovered_vehicles);
-        assert_eq!(streamed.discovery_found, expected.discovery_found);
-        assert_eq!(streamed.wishlist, expected.wishlist);
+        assert_eq!(streamed.unique_found, HashSet::from([0x1234_5678]));
+        assert!(streamed.infinite_found.is_empty());
+        assert_eq!(streamed.robbed, HashSet::from([0x1111_1111]));
+        assert!(streamed.stunts_done.is_empty());
+        assert_eq!(streamed.gang_cleared, HashSet::from([0x2222_2222]));
+        assert_eq!(streamed.discovered_vehicles, HashSet::from([0x4444_4444]));
+        assert_eq!(streamed.discovery_found, HashSet::from([0xffe1_c6ce]));
+        assert!(streamed.wishlist.unlocked);
+        assert!(!streamed.wishlist.completed);
         assert_eq!(streamed.wishlist.delivered_models, HashSet::from(["zorrusso".to_string(), "dubsta".to_string()]));
     }
 }

@@ -5352,7 +5352,7 @@ fn main() {
         font_bold,
         font_small,
         edit_bg_brush,
-        client,
+        client: Arc::clone(&client),
         tiles,
         screenshots,
         data: MapData::default(),
@@ -5483,14 +5483,18 @@ fn main() {
             SetWindowLongPtrW(wishlist_hwnd, GWLP_USERDATA, state_ptr as isize);
         }
         let update_slot_thread = Arc::clone(&update_slot);
+        let update_client = Arc::clone(&client);
         if let Ok(exe_path) = std::env::current_exe() {
             let version = env!("CARGO_PKG_VERSION").to_string();
             let hwnd_val = hwnd as isize;
             std::thread::spawn(move || {
-                if let Ok(Some(tag)) =
-                    update::check_and_stage(&exe_path, &version, startup_skipped_update.as_deref())
-                {
-                    *update_slot_thread.lock().unwrap() = Some(tag);
+                if let Ok(Some(tag)) = update::check_and_stage(
+                    &update_client,
+                    &exe_path,
+                    &version,
+                    startup_skipped_update.as_deref(),
+                ) {
+                    *update_slot_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(tag);
                     PostMessageW(hwnd_val as HWND, WM_UPDATE_READY, 0, 0);
                 }
             });
