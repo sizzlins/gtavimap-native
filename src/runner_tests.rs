@@ -99,7 +99,7 @@
         );
         let active = RunnerLayout::new(Some(data), install.clone());
         assert_eq!(active.install_root, install);
-        assert_eq!(active.script_dirs[0], active.install_root.join("scripts"));
+        assert_eq!(active.script_dirs()[0], active.install_root.join("scripts"));
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -249,8 +249,8 @@
         }
         let layout = RunnerLayout::for_root(&root);
         assert_eq!(
-            layout.script_dirs,
-            vec![root.join("scripts"), root.join("bin").join("scripts")]
+            layout.script_dirs(),
+            [root.join("scripts"), root.join("bin").join("scripts")]
         );
         let report = target_report(&[layout.clone(), layout.clone()], b"NEW", b"ASI");
         assert_eq!(

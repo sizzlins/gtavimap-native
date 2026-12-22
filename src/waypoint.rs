@@ -1,7 +1,9 @@
+//! App-side waypoint round trip: grace window, session freshness, and route ownership.
+
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::live::{LiveRoute, LiveTracker};
+use crate::live::{LiveRoute, RouteUpdate};
 
 const WAYPOINT_REPORT_GRACE: Duration = Duration::from_secs(3);
 
@@ -10,47 +12,6 @@ pub(super) fn waypoint_report_matches(a: Option<(f64, f64)>, b: Option<(f64, f64
         (None, None) => true,
         (Some(a), Some(b)) => (a.0 - b.0).abs() <= 1.0 && (a.1 - b.1).abs() <= 1.0,
         _ => false,
-    }
-}
-
-pub trait WaypointSink {
-    fn write(&self, pin: Option<(f64, f64)>) -> Result<(), String>;
-    fn via(&self) -> &'static str;
-}
-
-pub struct PluginWriter<'a> {
-    pub live: &'a LiveTracker,
-}
-
-impl WaypointSink for PluginWriter<'_> {
-    fn write(&self, pin: Option<(f64, f64)>) -> Result<(), String> {
-        match pin {
-            Some((x, y)) => self.live.write_waypoint_cmd(x, y, false),
-            None => self.live.write_waypoint_cmd(0.0, 0.0, true),
-        }
-        .map_err(|e| e.to_string())
-    }
-
-    fn via(&self) -> &'static str {
-        "plugin"
-    }
-}
-
-pub struct ScriptWriter<'a> {
-    pub path: &'a Path,
-}
-
-impl WaypointSink for ScriptWriter<'_> {
-    fn write(&self, pin: Option<(f64, f64)>) -> Result<(), String> {
-        match pin {
-            Some((x, y)) => write_waypoint_request(self.path, x, y, false),
-            None => write_waypoint_request(self.path, 0.0, 0.0, true),
-        }
-        .map_err(|e| e.to_string())
-    }
-
-    fn via(&self) -> &'static str {
-        "VISE mod"
     }
 }
 
@@ -94,6 +55,15 @@ impl WaypointExchange {
         self.pending = None;
     }
 
+    /// Route matching the current waypoint (within 50 m and at least 2 points).
+    pub fn active_route(&self) -> Option<&LiveRoute> {
+        let (gx, gy) = self.waypoint?;
+        let route = self.route.as_ref()?;
+        let d = (route.waypoint.0 - gx).hypot(route.waypoint.1 - gy);
+        (d <= 50.0 && route.points_uv.len() >= 2).then_some(route)
+    }
+
+    #[cfg(test)]
     pub fn route(&self) -> Option<&LiveRoute> {
         self.route.as_ref()
     }
@@ -102,10 +72,10 @@ impl WaypointExchange {
         &mut self,
         pin: (f64, f64),
         now: Instant,
-        writer: &dyn WaypointSink,
-    ) -> Result<&'static str, String> {
+        write: impl FnOnce((f64, f64)) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         self.pending = None;
-        writer.write(Some(pin))?;
+        write(pin)?;
         self.report_floor = self.last_report_mtime;
         if !waypoint_report_matches(self.waypoint, Some(pin)) {
             self.route = None;
@@ -115,27 +85,27 @@ impl WaypointExchange {
             expected: Some(pin),
             deadline: now + WAYPOINT_REPORT_GRACE,
         });
-        Ok(writer.via())
+        Ok(())
     }
 
     pub fn clear(
         &mut self,
         now: Instant,
-        writer: Option<&dyn WaypointSink>,
-    ) -> Result<Option<&'static str>, String> {
+        write: Option<impl FnOnce() -> std::io::Result<()>>,
+    ) -> std::io::Result<bool> {
         self.waypoint = None;
         self.route = None;
         self.pending = None;
         self.report_floor = self.last_report_mtime;
-        let Some(writer) = writer else {
-            return Ok(None);
+        let Some(write) = write else {
+            return Ok(false);
         };
-        writer.write(None)?;
+        write()?;
         self.pending = Some(PendingRequest {
             expected: None,
             deadline: now + WAYPOINT_REPORT_GRACE,
         });
-        Ok(Some(writer.via()))
+        Ok(true)
     }
 
     pub fn observe_report(&mut self, report: WaypointReport, now: Instant) -> bool {
@@ -167,13 +137,10 @@ impl WaypointExchange {
         false
     }
 
-    /// `None` = no valid route file read this tick; `Some(None)` = route cleared;
-    /// `Some(Some(route))` = active route.
-    pub fn observe_route(&mut self, observed: Option<Option<LiveRoute>>) -> bool {
-        match observed {
-            None => false,
-            Some(None) => self.route.take().is_some(),
-            Some(Some(route)) => {
+    pub fn observe_route(&mut self, update: RouteUpdate) -> bool {
+        match update {
+            RouteUpdate::Cleared => self.route.take().is_some(),
+            RouteUpdate::Active(route) => {
                 if self.route.as_ref() == Some(&route) {
                     false
                 } else {
@@ -239,34 +206,6 @@ pub(super) fn write_waypoint_request(path: &Path, gx: f64, gy: f64, clear: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
-
-    struct MemoryWriter {
-        writes: RefCell<Vec<Option<(f64, f64)>>>,
-    }
-
-    impl MemoryWriter {
-        fn new() -> Self {
-            Self {
-                writes: RefCell::new(Vec::new()),
-            }
-        }
-
-        fn writes(&self) -> Vec<Option<(f64, f64)>> {
-            self.writes.borrow().clone()
-        }
-    }
-
-    impl WaypointSink for MemoryWriter {
-        fn write(&self, pin: Option<(f64, f64)>) -> Result<(), String> {
-            self.writes.borrow_mut().push(pin);
-            Ok(())
-        }
-
-        fn via(&self) -> &'static str {
-            "memory"
-        }
-    }
 
     fn route(waypoint: (f64, f64)) -> LiveRoute {
         LiveRoute {
@@ -287,28 +226,29 @@ mod tests {
 
     #[test]
     fn request_ignores_stale_echo_inside_grace_then_accepts_expected_report() {
-        let writer = MemoryWriter::new();
+        let mut writes = Vec::new();
         let now = Instant::now();
         let mut ex = WaypointExchange::new(None);
-        assert_eq!(ex.request((20.0, 20.0), now, &writer).unwrap(), "memory");
-        assert_eq!(writer.writes(), vec![Some((20.0, 20.0))]);
+        ex.request((20.0, 20.0), now, |p| {
+            writes.push(Some(p));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(writes, vec![Some((20.0, 20.0))]);
         assert_eq!(ex.waypoint(), Some((20.0, 20.0)));
 
         assert!(!ex.observe_report(fresh(Some((10.0, 10.0))), now + Duration::from_millis(50)));
         assert_eq!(ex.waypoint(), Some((20.0, 20.0)));
 
-        // Rounded match resolves the pending request without changing the pin.
         assert!(!ex.observe_report(fresh(Some((20.4, 19.8))), now + Duration::from_millis(100)));
         assert_eq!(ex.waypoint(), Some((20.0, 20.0)));
 
-        // Pending is gone, so a different report before the deadline is adopted.
         assert!(ex.observe_report(fresh(Some((11.5, 19.8))), now + Duration::from_millis(150)));
         assert_eq!(ex.waypoint(), Some((11.5, 19.8)));
     }
 
     #[test]
     fn unchanged_pre_request_report_is_suppressed_until_rewritten() {
-        let writer = MemoryWriter::new();
         let now = Instant::now();
         let started = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
         let old_mtime = started + Duration::from_secs(1);
@@ -321,7 +261,7 @@ mod tests {
         assert!(ex.observe_report(old_report, now));
         assert_eq!(ex.waypoint(), Some((5.0, 5.0)));
 
-        ex.request((20.0, 20.0), now, &writer).unwrap();
+        ex.request((20.0, 20.0), now, |_| Ok(())).unwrap();
         assert!(!ex.observe_report(old_report, now + Duration::from_secs(4)));
         assert_eq!(ex.waypoint(), Some((20.0, 20.0)), "old raw report is not re-adopted");
 
@@ -335,10 +275,9 @@ mod tests {
 
     #[test]
     fn report_after_grace_wins_over_pending_request() {
-        let writer = MemoryWriter::new();
         let now = Instant::now();
         let mut ex = WaypointExchange::new(None);
-        ex.request((30.0, 30.0), now, &writer).unwrap();
+        ex.request((30.0, 30.0), now, |_| Ok(())).unwrap();
         let deadline = now + Duration::from_secs(3);
         assert!(!ex.observe_report(fresh(Some((40.0, 40.0))), deadline - Duration::from_millis(1)));
         assert_eq!(ex.waypoint(), Some((30.0, 30.0)));
@@ -348,51 +287,58 @@ mod tests {
 
     #[test]
     fn clear_clears_route_and_waits_for_cleared_report() {
-        let writer = MemoryWriter::new();
+        let mut cleared = false;
         let now = Instant::now();
         let mut ex = WaypointExchange::new(None);
-        ex.request((1.0, 2.0), now, &writer).unwrap();
-        assert!(ex.observe_route(Some(Some(route((1.0, 2.0))))));
-        assert!(ex.route().is_some());
+        ex.request((1.0, 2.0), now, |_| Ok(())).unwrap();
+        assert!(ex.observe_route(RouteUpdate::Active(route((1.0, 2.0)))));
+        assert!(ex.active_route().is_some());
 
-        assert_eq!(ex.clear(now + Duration::from_millis(10), Some(&writer)).unwrap(), Some("memory"));
+        assert!(ex
+            .clear(
+                now + Duration::from_millis(10),
+                Some(|| {
+                    cleared = true;
+                    Ok(())
+                })
+            )
+            .unwrap());
+        assert!(cleared);
         assert_eq!(ex.waypoint(), None);
         assert!(ex.route().is_none());
-        assert_eq!(writer.writes(), vec![Some((1.0, 2.0)), None]);
 
-        // Stale active report inside grace is ignored; a cleared report resolves it.
         assert!(!ex.observe_report(fresh(Some((1.0, 2.0))), now + Duration::from_millis(20)));
         assert_eq!(ex.waypoint(), None);
         assert!(!ex.observe_report(fresh(None), now + Duration::from_millis(30)));
-        // A later active report before the deadline is unsolicited and adopted.
         assert!(ex.observe_report(fresh(Some((7.0, 8.0))), now + Duration::from_millis(40)));
         assert_eq!(ex.waypoint(), Some((7.0, 8.0)));
     }
 
     #[test]
-    fn unsolicited_in_game_pin_is_adopted_and_none_invalidates_route() {
+    fn unsolicited_in_game_pin_is_adopted_and_moving_invalidates_route() {
         let mut ex = WaypointExchange::new(None);
         let now = Instant::now();
         assert!(ex.observe_report(fresh(Some((7.0, 8.0))), now));
         assert_eq!(ex.waypoint(), Some((7.0, 8.0)));
         assert!(!ex.observe_report(fresh(Some((7.4, 7.6))), now));
-        assert!(ex.observe_route(Some(Some(route((7.0, 8.0))))));
-        assert!(!ex.observe_route(Some(Some(route((7.0, 8.0))))));
+        assert!(ex.observe_route(RouteUpdate::Active(route((7.0, 8.0)))));
+        assert!(!ex.observe_route(RouteUpdate::Active(route((7.0, 8.0)))));
+        assert!(ex.active_route().is_some());
+        assert!(ex.observe_route(RouteUpdate::Active(route((500.0, 500.0)))));
+        assert!(ex.active_route().is_none(), "route > 50m from current pin is not active");
+
         assert!(ex.observe_report(fresh(None), now));
         assert_eq!(ex.waypoint(), None);
         assert!(ex.route().is_none());
-        assert!(ex.observe_route(Some(Some(route((9.0, 9.0))))));
-        assert!(ex.observe_route(Some(None)));
+        assert!(ex.observe_route(RouteUpdate::Active(route((9.0, 9.0)))));
+        assert!(ex.observe_route(RouteUpdate::Cleared));
         assert!(ex.route().is_none());
-        assert!(!ex.observe_route(None));
 
-        // Moving the waypoint clears any route drawn for the previous pin.
-        let writer = MemoryWriter::new();
-        ex.request((1.0, 1.0), now, &writer).unwrap();
-        assert!(ex.observe_route(Some(Some(route((1.0, 1.0))))));
-        ex.request((500.0, 500.0), now + Duration::from_secs(1), &writer).unwrap();
+        ex.request((1.0, 1.0), now, |_| Ok(())).unwrap();
+        assert!(ex.observe_route(RouteUpdate::Active(route((1.0, 1.0)))));
+        ex.request((500.0, 500.0), now + Duration::from_secs(1), |_| Ok(())).unwrap();
         assert!(ex.route().is_none());
-        assert!(ex.observe_route(Some(Some(route((500.0, 500.0))))));
+        assert!(ex.observe_route(RouteUpdate::Active(route((500.0, 500.0)))));
         let newer = WaypointReport {
             mtime: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(102)),
             ..fresh(Some((900.0, 900.0)))
@@ -403,11 +349,10 @@ mod tests {
 
     #[test]
     fn stale_session_report_is_ignored() {
-        let writer = MemoryWriter::new();
         let now = Instant::now();
         let mut ex = WaypointExchange::new(Some((1.0, 1.0)));
-        ex.request((20.0, 20.0), now, &writer).unwrap();
-        ex.observe_route(Some(Some(route((20.0, 20.0)))));
+        ex.request((20.0, 20.0), now, |_| Ok(())).unwrap();
+        ex.observe_route(RouteUpdate::Active(route((20.0, 20.0))));
         let started = SystemTime::UNIX_EPOCH + Duration::from_secs(500);
         let stale = WaypointReport {
             reported: None,

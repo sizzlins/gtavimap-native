@@ -168,6 +168,39 @@ enum ScanResult {
     Collectibles(CollectibleScanOutcome),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum RouteUpdate {
+    Active(LiveRoute),
+    Cleared,
+}
+
+pub enum WaypointTarget {
+    Plugin,
+    Script(PathBuf),
+}
+
+impl WaypointTarget {
+    pub fn via(&self) -> &'static str {
+        match self {
+            Self::Plugin => "plugin",
+            Self::Script(_) => "VISE mod",
+        }
+    }
+
+    pub fn write(&self, live: &LiveTracker, pin: Option<(f64, f64)>) -> std::io::Result<()> {
+        match self {
+            Self::Plugin => match pin {
+                Some((x, y)) => live.write_waypoint_cmd(x, y, false),
+                None => live.write_waypoint_cmd(0.0, 0.0, true),
+            },
+            Self::Script(path) => match pin {
+                Some((x, y)) => crate::waypoint::write_waypoint_request(path, x, y, false),
+                None => crate::waypoint::write_waypoint_request(path, 0.0, 0.0, true),
+            },
+        }
+    }
+}
+
 pub struct LiveTracker {
     proc_handle: Option<Arc<ProcessHandle>>,
     pid: u32,
@@ -177,7 +210,8 @@ pub struct LiveTracker {
     game_base: usize,
     title_id: String,
     layout: Option<RunnerLayout>,
-    candidate_layouts: Vec<RunnerLayout>,
+    #[cfg(test)]
+    test_candidate_layouts: Option<Vec<RunnerLayout>>,
     last_proc_scan: Option<Instant>,
     last_save_scan: Option<Instant>,
     last_collectible_scan: Option<Instant>,
@@ -207,7 +241,7 @@ pub struct LiveTracker {
     last_route_scan: Option<Instant>,
     route_cfg_file: PathBuf,
     waypoint_cmd_file: PathBuf,
-    route_observation: Option<Option<LiveRoute>>,
+    route_observation: Option<RouteUpdate>,
     vtable_kind: HashMap<u64, u8>,
     collectibles_seeded: bool,
     pub player: Option<LivePlayer>,
@@ -266,7 +300,14 @@ impl LiveTracker {
             self.layout.as_ref().and_then(|l| l.data_root.clone())
         };
         self.layout = Some(RunnerLayout::new(data_root, root));
-        self.candidate_layouts = runner::candidate_layouts(self.layout.as_ref());
+    }
+
+    fn candidate_layouts(&self) -> Vec<RunnerLayout> {
+        #[cfg(test)]
+        if let Some(ref override_layouts) = self.test_candidate_layouts {
+            return override_layouts.clone();
+        }
+        runner::candidate_layouts(self.layout.as_ref())
     }
 
     /// Runner install folder currently known (remembered, resolved from the
@@ -277,11 +318,7 @@ impl LiveTracker {
     }
 
     pub fn new() -> Self {
-        let (data_root, runner_root) = runner::discover_roots();
-        let layout = runner_root
-            .or_else(|| data_root.clone())
-            .map(|install_root| RunnerLayout::new(data_root, install_root));
-        let candidate_layouts = runner::candidate_layouts(layout.as_ref());
+        let layout = runner::discover_layout();
         let (scan_tx, scan_rx) = std::sync::mpsc::channel();
         Self {
             proc_handle: None,
@@ -291,7 +328,8 @@ impl LiveTracker {
             game_base: 0,
             title_id: "7952987A".into(),
             layout,
-            candidate_layouts,
+            #[cfg(test)]
+            test_candidate_layouts: None,
             // None = due immediately on startup without subtracting from boot-time Instant.
             last_proc_scan: None,
             last_save_scan: None,
@@ -361,7 +399,7 @@ impl LiveTracker {
         self.mod_done.clear();
         self.mod_wishlist = None;
         self.mod_file_mtime = None;
-        self.route_observation = Some(None);
+        self.route_observation = Some(RouteUpdate::Cleared);
         self.route_file_mtime = None;
         self.last_route_scan = None;
     }
@@ -401,7 +439,6 @@ impl LiveTracker {
                 .or_else(|| data_root.clone());
             if let Some(install_root) = install_root {
                 self.layout = Some(RunnerLayout::new(data_root, install_root));
-                self.candidate_layouts = runner::candidate_layouts(self.layout.as_ref());
             }
             self.game_running = true;
             self.access_denied = false;
@@ -643,7 +680,7 @@ impl LiveTracker {
     }
 
     /// Route file read produced a fresh raw observation for the waypoint exchange.
-    pub fn take_route_observation(&mut self) -> Option<Option<LiveRoute>> {
+    pub fn take_route_observation(&mut self) -> Option<RouteUpdate> {
         self.route_observation.take()
     }
 
@@ -697,11 +734,19 @@ impl LiveTracker {
         if let Some(layout) = self.layout.as_ref() {
             return layout.route_plugin_installed();
         }
-        runner::route_plugin_installed_in_candidates(&self.candidate_layouts)
+        runner::route_plugin_installed_in_candidates(&self.candidate_layouts())
+    }
+
+    pub fn waypoint_target(&self) -> Option<WaypointTarget> {
+        if self.route_plugin_installed() {
+            Some(WaypointTarget::Plugin)
+        } else {
+            self.waypoint_script_path().map(WaypointTarget::Script)
+        }
     }
 
     pub fn target_report(&self, expected_sync: &[u8], expected_asi: &[u8]) -> TargetReport {
-        runner::target_report(&self.candidate_layouts, expected_sync, expected_asi)
+        runner::target_report(&self.candidate_layouts(), expected_sync, expected_asi)
     }
 
     /// Push Randy's Wish List config to every installed VISE `scripts\` directory
@@ -715,36 +760,16 @@ impl LiveTracker {
         snooze_seq: u32,
         delivered: &[String],
     ) {
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        if let Some(scripts) = self
+        let mod_scripts = self
             .mod_file
             .as_ref()
             .and_then(|f| f.parent())
-            .and_then(|d| d.parent())
-        {
-            if scripts.join("gtavimap_sync.luau").is_file() {
-                let key = scripts.to_string_lossy().to_ascii_lowercase();
-                if seen.insert(key) {
-                    dirs.push(scripts.to_path_buf());
-                }
-            }
-        }
-        for layout in &self.candidate_layouts {
-            for scripts in &layout.script_dirs {
-                if !scripts.join("gtavimap_sync.luau").is_file() {
-                    continue;
-                }
-                let key = scripts
-                    .canonicalize()
-                    .unwrap_or_else(|_| scripts.clone())
-                    .to_string_lossy()
-                    .to_ascii_lowercase();
-                if seen.insert(key) {
-                    dirs.push(scripts.clone());
-                }
-            }
-        }
+            .and_then(|d| d.parent());
+        let layouts = self.candidate_layouts();
+        let dirs: Vec<PathBuf> = runner::unique_script_dirs(&layouts, mod_scripts)
+            .into_iter()
+            .filter(|d| d.join("gtavimap_sync.luau").is_file())
+            .collect();
         if dirs.is_empty() {
             return;
         }
@@ -1208,9 +1233,8 @@ pub(crate) fn format_wishlist_cfg_luau(
 }
 
 /// Parse the route file written by `gtavimap_route.asi`.
-/// Returns `None` when the file is for a different PID or malformed,
-/// `Some(None)` when the route was cleared, and `Some(Some(route))` when active.
-fn parse_route_file(text: &str, expected_pid: u32) -> Option<Option<LiveRoute>> {
+/// Returns `None` when the file is for a different PID or malformed.
+fn parse_route_file(text: &str, expected_pid: u32) -> Option<RouteUpdate> {
     let mut lines = text.lines();
     let header = lines.next()?.trim();
     let mut parts = header.split_whitespace();
@@ -1223,7 +1247,7 @@ fn parse_route_file(text: &str, expected_pid: u32) -> Option<Option<LiveRoute>> 
     }
     let third = parts.next()?;
     if third == "none" {
-        return Some(None);
+        return Some(RouteUpdate::Cleared);
     }
     let wx: f64 = third.parse().ok()?;
     let wy: f64 = parts.next()?.parse().ok()?;
@@ -1244,10 +1268,10 @@ fn parse_route_file(text: &str, expected_pid: u32) -> Option<Option<LiveRoute>> 
         }
     }
     if points_uv.len() < 2 {
-        return Some(None);
+        return Some(RouteUpdate::Cleared);
     }
     points_uv.shrink_to_fit();
-    Some(Some(LiveRoute {
+    Some(RouteUpdate::Active(LiveRoute {
         waypoint: (wx, wy),
         length_m,
         points_uv,
@@ -1841,7 +1865,7 @@ fn read_latest_save(larp_root: &Path, title_id: &str) -> Option<SaveInfo> {
 #[cfg(test)]
 impl LiveTracker {
     pub(crate) fn test_set_candidate_layouts(&mut self, layouts: Vec<RunnerLayout>) {
-        self.candidate_layouts = layouts;
+        self.test_candidate_layouts = Some(layouts);
     }
 
     pub(crate) fn test_set_mod_roots(&mut self, mod_file: Option<PathBuf>, larp_root: Option<PathBuf>) {
@@ -1857,7 +1881,7 @@ impl LiveTracker {
             let data_root = runner::has_game_data(&root).then(|| root.clone());
             RunnerLayout::new(data_root, root)
         });
-        self.candidate_layouts = runner::candidate_layouts(self.layout.as_ref());
+        self.test_candidate_layouts = None;
     }
 }
 
@@ -2069,7 +2093,7 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         fs::create_dir_all(&bad).unwrap();
         let mut t = LiveTracker::new();
         t.layout = None;
-        t.candidate_layouts.clear();
+        t.test_candidate_layouts = Some(Vec::new());
         t.set_runner_root(Some(bad.clone()));
         assert!(t.runner_root().is_none(), "a folder without data\\7952987A or runner files is ignored");
         t.set_runner_root(Some(good.clone()));
@@ -2570,12 +2594,14 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
     #[test]
     fn parse_route_file_checks_pid_clear_and_points() {
         let valid = "v1 1234 100.00 -200.00 1321.5 0\n10.00 20.00\n50.00 -50.00\n100.00 -200.00\n";
-        let got = parse_route_file(valid, 1234).unwrap().unwrap();
+        let Some(RouteUpdate::Active(got)) = parse_route_file(valid, 1234) else {
+            panic!("expected active route");
+        };
         assert_eq!(got.waypoint, (100.0, -200.0));
         assert!((got.length_m - 1321.5).abs() < 1e-6);
         assert_eq!(got.points_uv.len(), 3);
         assert!(parse_route_file(valid, 9999).is_none());
-        assert_eq!(parse_route_file("v1 1234 none\n", 1234), Some(None));
+        assert_eq!(parse_route_file("v1 1234 none\n", 1234), Some(RouteUpdate::Cleared));
         assert!(parse_route_file("garbage", 1234).is_none());
     }
 
@@ -2648,7 +2674,6 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
 
         let mut t = LiveTracker::new();
         t.layout = Some(RunnerLayout::new(Some(data), runner));
-        t.candidate_layouts = runner::candidate_layouts(t.layout.as_ref());
         t.mod_file = None;
         assert!(t.route_plugin_installed());
         assert_eq!(t.waypoint_script_path(), Some(script));

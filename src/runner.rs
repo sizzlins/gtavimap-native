@@ -13,25 +13,11 @@ use windows_sys::Win32::UI::Shell::{
 pub struct RunnerLayout {
     pub data_root: Option<PathBuf>,
     pub install_root: PathBuf,
-    pub script_dirs: Vec<PathBuf>,
-    pub plugin_dirs: Vec<PathBuf>,
-    pub mod_dirs: Vec<PathBuf>,
 }
 
 impl RunnerLayout {
     pub fn new(data_root: Option<PathBuf>, install_root: PathBuf) -> Self {
-        let bin = install_root.join("bin");
-        let bases = [install_root.clone(), bin];
-        let script_dirs = bases.iter().map(|b| b.join("scripts")).collect();
-        let plugin_dirs = bases.iter().map(|b| b.join("plugins")).collect();
-        let mod_dirs = bases.iter().map(|b| b.join("mods")).collect();
-        Self {
-            data_root,
-            install_root,
-            script_dirs,
-            plugin_dirs,
-            mod_dirs,
-        }
+        Self { data_root, install_root }
     }
 
     pub fn for_root(root: &Path) -> Self {
@@ -39,23 +25,27 @@ impl RunnerLayout {
         Self::new(data_root, root.to_path_buf())
     }
 
+    pub fn bases(&self) -> [PathBuf; 2] {
+        [self.install_root.clone(), self.install_root.join("bin")]
+    }
+
+    pub fn script_dirs(&self) -> [PathBuf; 2] {
+        self.bases().map(|b| b.join("scripts"))
+    }
+
     pub fn route_plugin_installed(&self) -> bool {
-        self.plugin_dirs
-            .iter()
-            .any(|d| d.join("gtavimap_route.asi").is_file())
-            || self
-                .mod_dirs
-                .iter()
-                .any(|d| d.join("gtavimap_route.dll").is_file())
+        self.bases().iter().any(|b| {
+            b.join("plugins").join("gtavimap_route.asi").is_file()
+                || b.join("mods").join("gtavimap_route.dll").is_file()
+                || b.join("mods").join("gtavimap_route.asi").is_file()
+        })
     }
 
     pub fn mod_storage_file(&self, larp_exe: bool) -> Option<PathBuf> {
-        let root = &self.install_root;
-        let scripts = if larp_exe {
-            [root.join("bin").join("scripts"), root.join("scripts")]
-        } else {
-            [root.join("scripts"), root.join("bin").join("scripts")]
-        };
+        let mut scripts = self.script_dirs();
+        if larp_exe {
+            scripts.reverse();
+        }
         scripts
             .into_iter()
             .map(|d| d.join(".data").join("gtavimap_sync.json"))
@@ -63,8 +53,8 @@ impl RunnerLayout {
     }
 
     pub fn waypoint_script_path(&self) -> Option<PathBuf> {
-        self.script_dirs
-            .iter()
+        self.script_dirs()
+            .into_iter()
             .map(|d| d.join("gtavimap_waypoint.luau"))
             .find(|p| p.is_file())
     }
@@ -86,16 +76,33 @@ pub fn candidate_layouts(active: Option<&RunnerLayout>) -> Vec<RunnerLayout> {
 }
 
 pub fn route_plugin_installed_in_candidates(layouts: &[RunnerLayout]) -> bool {
-    if layouts.iter().any(|l| l.route_plugin_installed()) {
-        return true;
+    layouts.iter().any(RunnerLayout::route_plugin_installed)
+}
+
+fn canonical_dir_key(dir: &Path) -> String {
+    dir.canonicalize()
+        .unwrap_or_else(|_| dir.to_path_buf())
+        .to_string_lossy()
+        .to_ascii_lowercase()
+}
+
+pub fn unique_script_dirs(layouts: &[RunnerLayout], extra: Option<&Path>) -> Vec<PathBuf> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    let mut push = |dir: PathBuf| {
+        if dir.is_dir() && seen.insert(canonical_dir_key(&dir)) {
+            out.push(dir);
+        }
+    };
+    if let Some(dir) = extra {
+        push(dir.to_path_buf());
     }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let mods = PathBuf::from(local).join("larp").join("mods");
-        if mods.join("gtavimap_route.dll").is_file() || mods.join("gtavimap_route.asi").is_file() {
-            return true;
+    for layout in layouts {
+        for dir in layout.script_dirs() {
+            push(dir);
         }
     }
-    false
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,16 +204,13 @@ pub fn target_report(
     let mut seen: HashSet<String> = HashSet::new();
     let mut targets = Vec::new();
     for layout in layouts {
-        for (idx, scripts) in layout.script_dirs.iter().enumerate() {
-            if !scripts.is_dir() {
-                continue;
-            }
-            let key = scripts
-                .canonicalize()
-                .unwrap_or_else(|_| scripts.clone())
-                .to_string_lossy()
-                .to_ascii_lowercase();
-            if !seen.insert(key) {
+        let mod_dll_present = layout
+            .bases()
+            .iter()
+            .any(|b| b.join("mods").join("gtavimap_route.dll").is_file());
+        for base in layout.bases() {
+            let scripts = base.join("scripts");
+            if !scripts.is_dir() || !seen.insert(canonical_dir_key(&scripts)) {
                 continue;
             }
             let sync_path = scripts.join("gtavimap_sync.luau");
@@ -215,23 +219,15 @@ pub fn target_report(
             } else {
                 fs::read(&sync_path).ok().as_deref() != Some(expected_sync)
             };
-            let plugin_dir = layout
-                .plugin_dirs
-                .get(idx)
-                .cloned()
-                .unwrap_or_else(|| scripts.join("..").join("plugins"));
+            let plugin_dir = base.join("plugins");
             let asi_path = plugin_dir.join("gtavimap_route.asi");
-            let mod_dll_present = layout
-                .mod_dirs
-                .iter()
-                .any(|d| d.join("gtavimap_route.dll").is_file());
             let needs_asi = !expected_asi.is_empty()
                 && plugin_dir.is_dir()
                 && !mod_dll_present
                 && fs::read(&asi_path).ok().as_deref() != Some(expected_asi);
             if needs_sync || needs_asi {
                 targets.push(InstallTarget {
-                    scripts_dir: scripts.clone(),
+                    scripts_dir: scripts,
                     sync_path,
                     plugin_dir,
                     asi_path,
@@ -647,7 +643,7 @@ pub(crate) fn resolve_runner_from_exe(exe_path: &Path) -> Option<PathBuf> {
     Some(normalize_runner_dir(exe_path.parent()?))
 }
 
-pub fn discover_roots() -> (Option<PathBuf>, Option<PathBuf>) {
+pub fn discover_layout() -> Option<RunnerLayout> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let exe_path = std::env::current_exe().ok();
     let exe_dir = exe_path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf));
@@ -709,7 +705,8 @@ pub fn discover_roots() -> (Option<PathBuf>, Option<PathBuf>) {
             runner_root = sc_runner;
         }
     }
-    (larp_root, runner_root)
+    let install_root = runner_root.or_else(|| larp_root.clone())?;
+    Some(RunnerLayout::new(larp_root, install_root))
 }
 
 

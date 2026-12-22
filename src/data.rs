@@ -1888,8 +1888,8 @@ mod tests {
         let dir = std::env::temp_dir().join("gtavimap_test_progress");
         let path = dir.join("progress.json");
         let mut p = UserProgress::default();
-        p.found.add_live_found("hidden-package-001");
-        p.found.add_live_found("flamingo-001");
+        p.found.mark_found("hidden-package-001");
+        p.found.mark_found("flamingo-001");
         p.hide_collected = true;
         p.night_mode = true;
         p.save(&path).expect("save");
@@ -2681,8 +2681,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("progress.json");
         let mut p = UserProgress::default();
-        p.found.add_live_found("card-1");
-        p.found.add_live_found("watch-2");
+        p.found.mark_found("card-1");
+        p.found.mark_found("watch-2");
         p.enabled_categories = Some(HashSet::from(["card".into(), "watch".into()]));
         p.hide_collected = true;
         p.night_mode = true;
@@ -2740,7 +2740,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("progress.json");
         let mut p = UserProgress::default();
-        p.found.add_live_found("app");
+        p.found.mark_found("app");
         p.found.apply_save_snapshot(&HashSet::from(["saved".to_string()]));
         p.save(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();

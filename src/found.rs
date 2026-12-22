@@ -1,18 +1,7 @@
+//! Found-pin ledger owning `collected`, `save_synced` provenance, and double-click undo.
+
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FoundDelta {
-    pub added: usize,
-    pub removed: usize,
-    pub changed: bool,
-}
-
-impl FoundDelta {
-    pub fn is_empty(&self) -> bool {
-        self.added == 0 && self.removed == 0 && !self.changed
-    }
-}
 
 #[derive(Debug, Clone)]
 struct UndoState {
@@ -50,7 +39,7 @@ impl FoundLedger {
         self.save_synced.contains(key)
     }
 
-    pub fn toggle_manual(&mut self, key: &str, record_undo: bool) -> FoundDelta {
+    pub fn toggle_manual(&mut self, key: &str, record_undo: bool) {
         let prior_found = self.collected.contains(key);
         let prior_save = self.save_synced.contains(key);
         self.save_synced.remove(key);
@@ -62,45 +51,36 @@ impl FoundLedger {
             found: prior_found,
             save_owned: prior_save,
         });
-        FoundDelta {
-            added: usize::from(!prior_found),
-            removed: usize::from(prior_found),
-            changed: true,
-        }
     }
 
-    pub fn undo(&mut self) -> Option<FoundDelta> {
-        let prior = self.undo.take()?;
-        let current_found = self.collected.contains(&prior.key);
-        let current_save = self.save_synced.contains(&prior.key);
+    pub fn undo(&mut self) -> bool {
+        let Some(prior) = self.undo.take() else {
+            return false;
+        };
         self.collected.remove(&prior.key);
         self.save_synced.remove(&prior.key);
         if prior.found {
             self.collected.insert(prior.key.clone());
         }
         if prior.save_owned {
-            self.save_synced.insert(prior.key.clone());
+            self.save_synced.insert(prior.key);
         }
-        let changed = current_found != prior.found || current_save != prior.save_owned;
-        Some(FoundDelta {
-            added: usize::from(!current_found && prior.found),
-            removed: usize::from(current_found && !prior.found),
-            changed,
-        })
+        true
     }
 
     pub fn clear_undo(&mut self) {
         self.undo = None;
     }
 
-    pub fn apply_save_snapshot(&mut self, matched: &HashSet<String>) -> FoundDelta {
-        let mut delta = FoundDelta::default();
+    /// Reconcile save-owned pins against `matched`, returning `(added, removed)`.
+    pub fn apply_save_snapshot(&mut self, matched: &HashSet<String>) -> (usize, usize) {
+        let mut added = 0usize;
+        let mut removed = 0usize;
         let mut auto = HashSet::new();
         for key in matched {
             if self.save_synced.contains(key) || !self.collected.contains(key) {
                 if self.collected.insert(key.clone()) {
-                    delta.added += 1;
-                    delta.changed = true;
+                    added += 1;
                 }
                 auto.insert(key.clone());
             }
@@ -108,42 +88,29 @@ impl FoundLedger {
         let stale: Vec<String> = self.save_synced.difference(matched).cloned().collect();
         for key in stale {
             if self.collected.remove(&key) {
-                delta.removed += 1;
-                delta.changed = true;
+                removed += 1;
             }
         }
         self.save_synced = auto;
-        delta
+        (added, removed)
     }
 
-    pub fn add_mod_done<I>(&mut self, keys: I) -> FoundDelta
-    where
-        I: IntoIterator<Item = String>,
-    {
-        let mut delta = FoundDelta::default();
+    pub fn mark_found(&mut self, key: &str) -> bool {
+        self.collected.insert(key.to_string())
+    }
+
+    pub fn extend_found<I: IntoIterator<Item = String>>(&mut self, keys: I) -> usize {
+        let mut added = 0usize;
         for key in keys {
-            if self.collected.insert(key.clone()) {
-                delta.added += 1;
-                delta.changed = true;
+            if self.collected.insert(key) {
+                added += 1;
             }
         }
-        delta
+        added
     }
 
-    pub fn add_live_found(&mut self, key: &str) -> FoundDelta {
-        if self.collected.insert(key.to_string()) {
-            FoundDelta {
-                added: 1,
-                removed: 0,
-                changed: true,
-            }
-        } else {
-            FoundDelta::default()
-        }
-    }
-
-    pub fn migrate_aliases(&mut self, aliases: &HashMap<String, String>) -> FoundDelta {
-        let mut delta = FoundDelta::default();
+    pub fn migrate_aliases(&mut self, aliases: &HashMap<String, String>) -> bool {
+        let mut changed = false;
         for (old, new) in aliases {
             let old_found = self.collected.remove(old);
             let old_save = self.save_synced.remove(old);
@@ -156,17 +123,13 @@ impl FoundLedger {
             let new_was_found = self.collected.contains(new);
             if old_found {
                 self.collected.insert(new.clone());
-                if !new_was_found {
-                    delta.added += 1;
-                }
-                delta.removed += 1;
             }
             if old_save && old_found && !new_was_found {
                 self.save_synced.insert(new.clone());
             }
-            delta.changed = true;
+            changed = true;
         }
-        delta
+        changed
     }
 }
 
@@ -190,23 +153,21 @@ mod tests {
     fn manual_toggle_and_undo_restore_exact_state() {
         let mut ledger = ledger(&["saved", "app"], &["saved"]);
 
-        let d = ledger.toggle_manual("saved", true);
-        assert_eq!(d.removed, 1);
+        ledger.toggle_manual("saved", true);
         assert!(!ledger.contains("saved") && !ledger.is_save_owned("saved"));
-        let d = ledger.undo().expect("undo saved pin");
-        assert_eq!(d.added, 1);
+        assert!(ledger.undo());
         assert!(ledger.contains("saved") && ledger.is_save_owned("saved"));
 
         ledger.toggle_manual("app", true);
         assert!(!ledger.contains("app"));
-        ledger.undo().expect("undo app pin");
+        assert!(ledger.undo());
         assert!(ledger.contains("app") && !ledger.is_save_owned("app"));
 
         ledger.toggle_manual("new", true);
         assert!(ledger.contains("new") && !ledger.is_save_owned("new"));
-        ledger.undo().expect("undo new pin");
+        assert!(ledger.undo());
         assert!(!ledger.contains("new"));
-        assert!(ledger.undo().is_none());
+        assert!(!ledger.undo());
     }
 
     #[test]
@@ -214,11 +175,11 @@ mod tests {
         let mut ledger = ledger(&[], &[]);
         ledger.toggle_manual("a", true);
         ledger.toggle_manual("b", false);
-        assert!(ledger.undo().is_none());
+        assert!(!ledger.undo());
         assert_eq!(ledger.collected(), &set(&["a", "b"]));
         ledger.toggle_manual("a", true);
         ledger.clear_undo();
-        assert!(ledger.undo().is_none());
+        assert!(!ledger.undo());
     }
 
     #[test]
@@ -226,8 +187,7 @@ mod tests {
         let mut ledger = ledger(&["pin"], &["pin"]);
         ledger.toggle_manual("pin", false);
         assert!(!ledger.contains("pin") && !ledger.is_save_owned("pin"));
-        let d = ledger.apply_save_snapshot(&set(&["pin"]));
-        assert_eq!(d.added, 1);
+        assert_eq!(ledger.apply_save_snapshot(&set(&["pin"])), (1, 0));
         assert!(ledger.contains("pin") && ledger.is_save_owned("pin"));
     }
 
@@ -235,11 +195,9 @@ mod tests {
     fn manual_mark_is_not_adopted_by_save_and_survives_save_removal() {
         let mut ledger = ledger(&["other"], &["other"]);
         ledger.toggle_manual("manual", false);
-        let d = ledger.apply_save_snapshot(&set(&["other", "manual"]));
-        assert_eq!(d.added, 0);
+        assert_eq!(ledger.apply_save_snapshot(&set(&["other", "manual"])), (0, 0));
         assert!(ledger.contains("manual") && !ledger.is_save_owned("manual"));
-        let d = ledger.apply_save_snapshot(&set(&[]));
-        assert_eq!(d.removed, 1);
+        assert_eq!(ledger.apply_save_snapshot(&set(&[])), (0, 1));
         assert!(!ledger.contains("other"));
         assert!(ledger.contains("manual") && !ledger.is_save_owned("manual"));
     }
@@ -247,11 +205,10 @@ mod tests {
     #[test]
     fn mod_and_live_marks_survive_save_removal() {
         let mut ledger = ledger(&["savepin"], &["savepin"]);
-        assert_eq!(ledger.add_mod_done(set(&["mod", "mod"]).into_iter()).added, 1);
-        assert_eq!(ledger.add_live_found("live").added, 1);
-        assert_eq!(ledger.add_live_found("live").added, 0);
-        let d = ledger.apply_save_snapshot(&set(&[]));
-        assert_eq!(d.removed, 1);
+        assert_eq!(ledger.extend_found(set(&["mod", "mod"])), 1);
+        assert!(ledger.mark_found("live"));
+        assert!(!ledger.mark_found("live"));
+        assert_eq!(ledger.apply_save_snapshot(&set(&[])), (0, 1));
         assert!(!ledger.contains("savepin"));
         assert!(ledger.contains("mod") && !ledger.is_save_owned("mod"));
         assert!(ledger.contains("live") && !ledger.is_save_owned("live"));
@@ -264,14 +221,12 @@ mod tests {
             ("old".to_string(), "new".to_string()),
             ("app-old".to_string(), "app-new".to_string()),
         ]);
-        let d = ledger.migrate_aliases(&aliases);
-        assert!(!d.is_empty());
+        assert!(ledger.migrate_aliases(&aliases));
         assert!(!ledger.contains("old") && !ledger.is_save_owned("old"));
         assert!(ledger.contains("new") && ledger.is_save_owned("new"));
         assert!(ledger.contains("app-new") && !ledger.is_save_owned("app-new"));
 
-        let d = ledger.apply_save_snapshot(&set(&[]));
-        assert_eq!(d.removed, 1);
+        assert_eq!(ledger.apply_save_snapshot(&set(&[])), (0, 1));
         assert!(!ledger.contains("new"));
         assert!(ledger.contains("app-new"));
     }
@@ -288,12 +243,10 @@ mod tests {
             ("ghost-old".to_string(), "ghost-new".to_string()),
         ]);
         ledger.migrate_aliases(&aliases);
-        // "new" was already manually collected, so it must stay app-owned.
         assert!(ledger.contains("new") && !ledger.is_save_owned("new"));
         assert!(!ledger.contains("ghost-new") && !ledger.is_save_owned("ghost-new"));
-        assert!(ledger.undo().is_none(), "stale undo for migrated key must be cleared");
-        let d = ledger.apply_save_snapshot(&set(&[]));
-        assert_eq!(d.removed, 0);
+        assert!(!ledger.undo(), "stale undo for migrated key must be cleared");
+        assert_eq!(ledger.apply_save_snapshot(&set(&[])), (0, 0));
         assert!(ledger.contains("new"));
     }
 
@@ -306,6 +259,6 @@ mod tests {
         let mut copied: FoundLedger = serde_json::from_value(json).unwrap();
         assert_eq!(copied.collected(), &set(&["b"]));
         assert_eq!(copied.save_synced(), &set(&["b"]));
-        assert!(copied.undo().is_none());
+        assert!(!copied.undo());
     }
 }

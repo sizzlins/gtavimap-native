@@ -39,7 +39,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tiles::{ScreenshotCache, TileManager};
-use waypoint::{PluginWriter, ScriptWriter, WaypointExchange, WaypointReport};
+use waypoint::{WaypointExchange, WaypointReport};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -1315,31 +1315,22 @@ impl AppState {
     /// Double-click on the map: send waypoint coordinates via `gtavimap_route.asi`
     /// (preferred, no script hot-reload) or fall back to `gtavimap_waypoint.luau`.
     fn set_waypoint(&mut self, gx: f64, gy: f64) -> bool {
-        let plugin = self.live.route_plugin_installed();
-        let script_path = if plugin {
-            None
-        } else {
-            self.live.waypoint_script_path()
-        };
-        let now = Instant::now();
-        let res = if plugin {
-            self.waypoints
-                .request((gx, gy), now, &PluginWriter { live: &self.live })
-        } else if let Some(path) = script_path.as_deref() {
-            self.waypoints
-                .request((gx, gy), now, &ScriptWriter { path })
-        } else {
+        let Some(target) = self.live.waypoint_target() else {
             self.waypoints.clear_pending();
             self.loading_msg =
                 "Waypoint needs gtavimap_route.asi in your runner's plugins folder".into();
             self.invalidate();
             return false;
         };
-        let ok = match res {
-            Ok(via) => {
+        let live = &self.live;
+        let ok = match self
+            .waypoints
+            .request((gx, gy), Instant::now(), |pin| target.write(live, Some(pin)))
+        {
+            Ok(()) => {
                 self.save_progress();
                 self.loading_msg =
-                    format!("Waypoint requested at ({:.0}, {:.0}) via {via}", gx, gy);
+                    format!("Waypoint requested at ({:.0}, {:.0}) via {}", gx, gy, target.via());
                 true
             }
             Err(e) => {
@@ -1356,27 +1347,15 @@ impl AppState {
         if self.waypoints.waypoint().is_none() {
             return;
         }
-        let plugin = self.live.route_plugin_installed();
-        let script_path = if plugin {
-            None
-        } else {
-            self.live.waypoint_script_path()
-        };
-        let now = Instant::now();
-        let res = if plugin {
-            self.waypoints
-                .clear(now, Some(&PluginWriter { live: &self.live }))
-        } else if let Some(path) = script_path.as_deref() {
-            self.waypoints
-                .clear(now, Some(&ScriptWriter { path }))
-        } else {
-            self.waypoints.clear(now, None)
-        };
+        let target = self.live.waypoint_target();
+        let live = &self.live;
+        let res = self.waypoints.clear(
+            Instant::now(),
+            target.as_ref().map(|t| move || t.write(live, None)),
+        );
         match res {
-            Ok(Some(_)) => {
-                self.loading_msg = "Waypoint cleared".into();
-            }
-            Ok(None) => {
+            Ok(true) => self.loading_msg = "Waypoint cleared".into(),
+            Ok(false) => {
                 self.loading_msg =
                     "Waypoint needs gtavimap_route.asi in your runner's plugins folder".into();
             }
@@ -1549,22 +1528,18 @@ impl AppState {
         self.wishlist_save_ready && !self.progress.wishlist_radar_prompted && !self.wishlist_completed()
     }
 
-    fn visible_wishlist_cars(&self) -> Vec<LiveWishlistCar> {
-        if !self.progress.wishlist_radar_enabled || !self.wishlist_unlocked() || self.wishlist_completed() {
-            return Vec::new();
-        }
-        let Some(ref w) = self.live.mod_wishlist else {
-            return Vec::new();
-        };
-        w.cars
-            .iter()
-            .filter(|c| {
+    fn visible_wishlist_cars(&self) -> impl Iterator<Item = &LiveWishlistCar> {
+        let active = self.progress.wishlist_radar_enabled
+            && self.wishlist_unlocked()
+            && !self.wishlist_completed();
+        let w = if active { self.live.mod_wishlist.as_ref() } else { None };
+        w.into_iter().flat_map(move |w| {
+            w.cars.iter().filter(move |c| {
                 !self.wishlist_snoozed.contains(&c.model)
                     && !self.wishlist_save.delivered_models.contains(&c.model)
                     && !w.delivered_models.contains(&c.model)
             })
-            .cloned()
-            .collect()
+        })
     }
 
     fn sync_wishlist_snooze(&mut self) {
@@ -1592,10 +1567,10 @@ impl AppState {
     }
 
     fn snooze_wishlist_cars(&mut self) {
-        let vis = self.visible_wishlist_cars();
-        if !vis.is_empty() {
-            for c in vis {
-                self.wishlist_snoozed.insert(c.model);
+        let models: Vec<String> = self.visible_wishlist_cars().map(|c| c.model.clone()).collect();
+        if !models.is_empty() {
+            for m in models {
+                self.wishlist_snoozed.insert(m);
             }
             self.progress.wishlist_snooze_seq = self.progress.wishlist_snooze_seq.wrapping_add(1);
             self.save_progress();
@@ -1641,10 +1616,10 @@ impl AppState {
             self.wishlist_popup_visible = false;
             return;
         }
-        let cars = self.visible_wishlist_cars();
+        let car_count = self.visible_wishlist_cars().count();
         let main_hidden = !self.hwnd.is_null()
             && unsafe { IsIconic(self.hwnd) != 0 || IsWindowVisible(self.hwnd) == 0 };
-        if wishlist_window_should_hide(cars.is_empty(), main_hidden, self.progress.wishlist_over_game) {
+        if wishlist_window_should_hide(car_count == 0, main_hidden, self.progress.wishlist_over_game) {
             if self.wishlist_popup_visible {
                 self.wishlist_popup_visible = false;
                 self.wishlist_popup_hover_row = None;
@@ -1654,7 +1629,7 @@ impl AppState {
             }
             return;
         }
-        let (ww, wh) = self.wishlist_popup_size(cars.len());
+        let (ww, wh) = self.wishlist_popup_size(car_count);
         let first_show = !self.wishlist_popup_visible;
         let (wx, wy) = if first_show {
             let mut main_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -1790,10 +1765,6 @@ impl AppState {
         }
     }
 
-    fn active_tip_step(&self) -> Option<u8> {
-        self.tip_step
-    }
-
     fn click_github_star(&mut self) -> ClickAction {
         let was_reminder = self.tip_step == Some(TIP_STAR_REMINDER);
         self.progress.github_starred = true;
@@ -1815,7 +1786,7 @@ impl AppState {
     }
 
     fn advance_or_dismiss_tip(&mut self, inside_card: bool) -> ClickAction {
-        let Some(step) = self.active_tip_step() else {
+        let Some(step) = self.tip_step else {
             return ClickAction::None;
         };
         if !inside_card {
@@ -2027,8 +1998,7 @@ impl AppState {
                 self.aimed_marker = None;
                 self.hovered_marker = None;
                 self.selected_marker = None;
-                let aliases = self.progress.found.migrate_aliases(&self.data.key_aliases);
-                if !aliases.is_empty() {
+                if self.progress.found.migrate_aliases(&self.data.key_aliases) {
                     progress_dirty = true;
                 }
                 self.recompute_found_counts();
@@ -2193,13 +2163,11 @@ impl AppState {
             }
         }
         let synced = outcome.synced.is_some();
-        let mut added = 0usize;
-        let mut removed = 0usize;
-        if synced {
-            let delta = self.progress.found.apply_save_snapshot(&outcome.matched);
-            added = delta.added;
-            removed = delta.removed;
-        }
+        let (added, removed) = if synced {
+            self.progress.found.apply_save_snapshot(&outcome.matched)
+        } else {
+            (0, 0)
+        };
         if added > 0 || removed > 0 {
             self.recompute_found_counts();
             let change = match (added, removed) {
@@ -2234,9 +2202,9 @@ impl AppState {
         let Some(bridge) = self.save_bridge.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
         self.live.mod_done_dirty = false;
         let added = self
-            .progress.found
-            .add_mod_done(bridge.match_hashes(self.live.mod_done.iter()))
-            .added;
+            .progress
+            .found
+            .extend_found(bridge.match_hashes(self.live.mod_done.iter()));
         if added > 0 {
             self.recompute_found_counts();
             self.loading_msg = format!("Mod synced +{added} robbery/stunt/gang/weapon item(s)");
@@ -2264,7 +2232,9 @@ impl AppState {
                         exact_added_hashes.insert(h);
                     }
                     for key in keys {
-                        added += self.progress.found.add_live_found(&key).added;
+                        if self.progress.found.mark_found(&key) {
+                            added += 1;
+                        }
                     }
                 }
             }
@@ -2272,7 +2242,8 @@ impl AppState {
 
         // Category-filtered live proximity fallback for real-time pickups whose JOAAT hash isn't
         // in SaveBridge (e.g. Readable Magazines, Luxury Watches, Basketball Hoops, RNG yellow-box cards).
-        if !self.data.markers.is_empty() && !self.live.pending_pickups.is_empty() {
+        // Wait for an in-flight SaveBridge build so exact JOAAT matching wins first.
+        if !self.bridge_init_in_flight && !self.data.markers.is_empty() && !self.live.pending_pickups.is_empty() {
             let pickups = std::mem::take(&mut self.live.pending_pickups);
             for p in pickups {
                 if exact_added_hashes.contains(&p.hash) {
@@ -2300,7 +2271,7 @@ impl AppState {
                 }
                 let Some((mi, _)) = best.filter(|_| candidates == 1) else { continue };
                 let m = &self.data.markers[mi];
-                if self.progress.found.add_live_found(&m.key).added > 0 {
+                if self.progress.found.mark_found(&m.key) {
                     added += 1;
                     last_name = Some(m.name.clone());
                 }
@@ -2404,12 +2375,11 @@ impl AppState {
         }
         let next_wl = self
             .visible_wishlist_cars()
-            .into_iter()
             .filter_map(|c| {
                 let (u, v) = game_to_uv(c.x, c.y);
                 let (sx, sy) = self.cam.uv_to_viewport(u, v, vp_w, vp_h);
                 let d2 = (sx - vx).powi(2) + (sy - vy).powi(2);
-                (d2 <= 196.0).then_some((d2, c.model))
+                (d2 <= 196.0).then_some((d2, c.model.clone()))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, model)| model);
@@ -2530,6 +2500,8 @@ impl AppState {
             self.follow_player = false;
             let cat_key = self.data.categories[m.cat_idx].key.clone();
             self.enabled_cats.insert(cat_key);
+            self.parked_cats.clear();
+            self.enabled_cats_unset = false;
             self.cam.center_u = m.u;
             self.cam.center_v = m.v;
             if self.cam.zoom < 14.0 {
@@ -2847,23 +2819,16 @@ impl AppState {
                 self.canvas.draw_trail(&self.cam, &self.trail);
             }
             self.canvas.draw_custom_pins(&self.cam, &self.progress.custom_pins);
-            let live_wl_cars = self.visible_wishlist_cars();
-            if !live_wl_cars.is_empty() {
-                let pts: Vec<(f64, f64)> = live_wl_cars.iter().map(|c| (c.x, c.y)).collect();
-                self.canvas.draw_wishlist_cars(&self.cam, &pts);
+            let wl_pts: Vec<(f64, f64)> = self.visible_wishlist_cars().map(|c| (c.x, c.y)).collect();
+            if !wl_pts.is_empty() {
+                self.canvas.draw_wishlist_cars(&self.cam, &wl_pts);
             }
             let player_uv = self
                 .smooth_player
                 .or_else(|| self.live.player.as_ref().map(|p| (p.u, p.v)));
-            let active_route_len = self.waypoints.waypoint().and_then(|(gx, gy)| {
-                let route = self.waypoints.route()?;
-                let d = (route.waypoint.0 - gx).hypot(route.waypoint.1 - gy);
-                if d <= 50.0 && route.points_uv.len() >= 2 {
-                    self.canvas.draw_gps_route(&self.cam, &route.points_uv, player_uv);
-                    Some(route.length_m)
-                } else {
-                    None
-                }
+            let active_route_len = self.waypoints.active_route().map(|route| {
+                self.canvas.draw_gps_route(&self.cam, &route.points_uv, player_uv);
+                route.length_m
             });
             if let Some((gx, gy)) = self.waypoints.waypoint() {
                 self.canvas
@@ -2919,10 +2884,10 @@ impl AppState {
             SetBkMode(mem_dc, TRANSPARENT as i32);
 
             // Compact short-name tag next to each live Randy's Wish List pin (expands on hover).
-            if !live_wl_cars.is_empty() {
+            if !wl_pts.is_empty() {
                 SelectObject(mem_dc, self.font_small);
                 let pad = self.scaled(5);
-                for c in &live_wl_cars {
+                for c in self.visible_wishlist_cars() {
                     let (u, v) = game_to_uv(c.x, c.y);
                     let (sx, sy) = self.cam.uv_to_viewport(u, v, mw as f64, mh as f64);
                     if sx < 0.0 || sy < 0.0 || sx > mw as f64 || sy > mh as f64 {
@@ -3030,7 +2995,7 @@ impl AppState {
                 let txt = format!("Fastest route · {}", format_distance(len_m));
                 draw_text_line(mem_dc, &txt, rx + self.scaled(6), ry, rx + rw - self.scaled(6), ry + rh, DT_CENTER);
             }
-            if let Some(step) = self.active_tip_step() {
+            if let Some(step) = self.tip_step {
                 let pad = self.scaled(10);
                 let arrow_h = self.scaled(7).max(5);
                 let anchor = match step {
@@ -4637,7 +4602,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if wparam == IDT_LIVE_POLL {
                 let mut dirty = state.live.poll();
                 if let Some(observed) = state.live.take_route_observation() {
-                    if state.waypoints.observe_route(Some(observed)) {
+                    if state.waypoints.observe_route(observed) {
                         dirty = true;
                     }
                 }
@@ -4687,7 +4652,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     if state.trail.record(pu, pv) {
                         dirty = true;
                     }
-                    if state.active_tip_step() == Some(TIP_FOLLOW) {
+                    if state.tip_step == Some(TIP_FOLLOW) {
                         state.progress.seen_follow_tip = true;
                         state.tip_step = if state.progress.seen_tips_v2 { None } else { Some(TIP_WAYPOINT) };
                         state.tip_rect = None;
@@ -4781,14 +4746,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let on_overlay = state.on_map_overlay(x, y);
             if x >= state.sidebar_w() && y < state.win_h - state.status_height() && !on_overlay {
                 // The first click of a double-click toggled a marker; undo it.
-                if state.progress.found.undo().is_some() {
+                if state.progress.found.undo() {
                     state.recompute_found_counts();
                     state.save_progress();
                 }
                 let (mx, my, mw, mh) = state.map_rect();
                 let snapped_wl = state
                     .visible_wishlist_cars()
-                    .into_iter()
                     .filter_map(|c| {
                         let (cu, cv) = game_to_uv(c.x, c.y);
                         let (sx, sy) = state.cam.uv_to_viewport(cu, cv, mw as f64, mh as f64);
@@ -5064,10 +5028,13 @@ unsafe extern "system" fn wishlist_wnd_proc(
                 let row_h = state.scaled(24).max(20);
                 if y >= hdr_h {
                     let idx = ((y - hdr_h) / row_h) as usize;
-                    let cars = state.visible_wishlist_cars();
-                    if let Some(car) = cars.get(idx) {
-                        if state.set_waypoint(car.x, car.y) {
-                            state.loading_msg = format!("Route set to {} ({}m {})", car.name, car.dist_m, car.dir);
+                    let clicked = state
+                        .visible_wishlist_cars()
+                        .nth(idx)
+                        .map(|c| (c.x, c.y, c.name.clone(), c.dist_m, c.dir.clone()));
+                    if let Some((cx, cy, name, dist_m, dir)) = clicked {
+                        if state.set_waypoint(cx, cy) {
+                            state.loading_msg = format!("Route set to {name} ({dist_m}m {dir})");
                             state.invalidate();
                         }
                     }
@@ -5116,11 +5083,10 @@ unsafe extern "system" fn wishlist_wnd_proc(
                 SetTextColor(mem_dc, rgb_to_colorref(COL_MUTED));
                 draw_text_line(mem_dc, "X", w - close_w, 1, w - 2, hdr_h - 1, DT_CENTER);
 
-                let cars = state.visible_wishlist_cars();
                 let row_h = state.scaled(24).max(20);
                 let dist_w = state.scaled(72).max(60);
                 SelectObject(mem_dc, state.font_small);
-                for (i, car) in cars.iter().take(8).enumerate() {
+                for (i, car) in state.visible_wishlist_cars().take(8).enumerate() {
                     let ry = hdr_h + i as i32 * row_h;
                     let hovered = state.wishlist_popup_hover_row == Some(i);
                     let row_bg = if hovered { COL_ROW_HOVER } else { 0x111622 };
@@ -6099,12 +6065,6 @@ mod state_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use windows_sys::Win32::System::Threading::{GetGuiResources, GR_GDIOBJECTS};
 
-    fn prompt_card(st: &AppState, kind: PromptKind) -> Option<PromptCard> {
-        st.prompt_layout(|_, _, _| 0)
-            .into_iter()
-            .find(|c| c.kind == kind)
-    }
-
     fn prompt_center(rect: CardRect) -> (i32, i32) {
         (rect.x + rect.w / 2, rect.y + rect.h / 2)
     }
@@ -6124,7 +6084,7 @@ mod state_tests {
     fn set_found(st: &mut AppState, keys: &[&str]) {
         st.progress.found = found::FoundLedger::default();
         for key in keys {
-            st.progress.found.add_live_found(key);
+            st.progress.found.mark_found(key);
         }
     }
 
@@ -6133,7 +6093,7 @@ mod state_tests {
     }
 
     fn mark_found(st: &mut AppState, key: &str) {
-        st.progress.found.add_live_found(key);
+        st.progress.found.mark_found(key);
     }
 
     fn found_keys(st: &AppState) -> HashSet<String> {
@@ -7802,7 +7762,7 @@ mod state_tests {
         st.progress.found.toggle_manual("m0", true);
         st.toggle_marker_found(0, false);
         assert!(!st.progress.found.contains("m0"));
-        assert!(st.progress.found.undo().is_none());
+        assert!(!st.progress.found.undo());
         st.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&st.exe_dir);
     }
@@ -8106,15 +8066,15 @@ mod state_tests {
         });
         click_prompt_button(&mut st, PromptKind::Wishlist, 0, false);
         assert!(st.progress.wishlist_radar_prompted && st.progress.wishlist_radar_enabled);
-        assert!(st.visible_wishlist_cars().is_empty(), "hidden until mission unlocked");
+        assert!(st.visible_wishlist_cars().next().is_none(), "hidden until mission unlocked");
 
         // Unlocking mission reveals the spotted car.
         st.wishlist_save.unlocked = true;
-        assert_eq!(st.visible_wishlist_cars(), vec![car.clone()]);
+        assert_eq!(st.visible_wishlist_cars().cloned().collect::<Vec<_>>(), vec![car.clone()]);
 
         // Snoozing hides the current car until it leaves the loaded area, then resets.
         st.snooze_wishlist_cars();
-        assert!(st.visible_wishlist_cars().is_empty());
+        assert!(st.visible_wishlist_cars().next().is_none());
         assert_eq!(st.progress.wishlist_snooze_seq, 1);
         let (saved, _) = UserProgress::load(&st.progress_path);
         assert_eq!(saved.wishlist_snooze_seq, 1, "snooze seq persists across app restart");
@@ -8122,19 +8082,19 @@ mod state_tests {
         st.sync_wishlist_snooze();
         assert!(st.wishlist_snoozed.is_empty());
         st.live.mod_wishlist.as_mut().unwrap().cars.push(car.clone());
-        assert_eq!(st.visible_wishlist_cars(), vec![car.clone()]);
+        assert_eq!(st.visible_wishlist_cars().cloned().collect::<Vec<_>>(), vec![car.clone()]);
 
         // Delivered model or completed mission never shows again.
         st.wishlist_save.delivered_models.insert("italirsx".into());
-        assert!(st.visible_wishlist_cars().is_empty());
+        assert!(st.visible_wishlist_cars().next().is_none());
         st.wishlist_save.delivered_models.clear();
         st.wishlist_save.completed = true;
-        assert!(st.visible_wishlist_cars().is_empty());
+        assert!(st.visible_wishlist_cars().next().is_none());
         st.wishlist_save.completed = false;
 
         // Disabling via toggle hides and persists to progress.json.
         st.set_wishlist_radar_enabled(false);
-        assert!(!st.progress.wishlist_radar_enabled && st.visible_wishlist_cars().is_empty());
+        assert!(!st.progress.wishlist_radar_enabled && st.visible_wishlist_cars().next().is_none());
         let (p, _) = UserProgress::load(&st.progress_path);
         assert!(p.wishlist_radar_prompted && !p.wishlist_radar_enabled);
         st.tiles.shutdown();
@@ -8216,7 +8176,7 @@ mod state_tests {
     fn app_state_built_from_progress_file_round_trips_change_save_reload() {
         let mut st = test_state("progress_file");
         let mut seeded = UserProgress::default();
-        seeded.found.add_live_found("seed");
+        seeded.found.mark_found("seed");
         seeded.fastest_game_gps = true;
         seeded.hide_collected = true;
         seeded.center_u = Some(0.25);
@@ -8248,7 +8208,7 @@ mod state_tests {
         st.progress.fastest_game_gps = false;
         st.progress.hide_collected = false;
         st.progress.aim_with_player = false;
-        st.progress.found.add_live_found("next");
+        st.progress.found.mark_found("next");
         st.enabled_cats = HashSet::from(["card".to_string()]);
         st.parked_cats = HashSet::from(["parked-key".to_string()]);
         st.cam.center_u = 0.4;
