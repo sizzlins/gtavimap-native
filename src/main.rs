@@ -11,6 +11,7 @@ mod runner;
 mod save;
 mod tiles;
 mod update;
+mod waypoint;
 
 use coords::{
     aimed_point, distance_m, format_distance, game_to_uv, heading_rotation, hit_test,
@@ -32,11 +33,15 @@ use save::{
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tiles::{ScreenshotCache, TileManager};
+use waypoint::{
+    waypoint_report_matches, waypoint_script, write_waypoint_request, PluginWriter, ScriptWriter,
+    WaypointExchange, WaypointReport,
+};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -216,7 +221,6 @@ const MENU_AIM_PLAYER: usize = 2;
 const MENU_COMPASS: usize = 3;
 const COMPASS_SMOOTH_SECS: f64 = 0.14;
 const COMPASS_SMOOTH_EPS: f64 = 1e-5;
-const WAYPOINT_REPORT_GRACE: Duration = Duration::from_secs(3);
 const MENU_PRESET_SAVE: usize = 1;
 const MENU_PRESET_UNDO: usize = 2;
 const MENU_PRESET_LOAD_BASE: usize = 100;
@@ -433,22 +437,6 @@ fn step_compass_rotation(
         (target, None)
     } else {
         (next, Some(tween))
-    }
-}
-
-#[derive(Clone, Copy)]
-struct PendingWaypoint {
-    expected: Option<(f64, f64)>,
-    deadline: Instant,
-}
-
-/// Same tolerance the app uses to treat the game's reported destination (rounded
-/// to 0.1 m by the mod) as matching the exact requested coordinates.
-fn waypoint_report_matches(a: Option<(f64, f64)>, b: Option<(f64, f64)>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => (a.0 - b.0).abs() <= 1.0 && (a.1 - b.1).abs() <= 1.0,
-        _ => false,
     }
 }
 
@@ -790,8 +778,7 @@ struct AppState {
     slider_hwnd: HWND,
     text_scale: f32,
     dpi_scale: f32,
-    waypoint: Option<(f64, f64)>,
-    pending_waypoint: Option<PendingWaypoint>,
+    waypoints: WaypointExchange,
     font_regular: HFONT,
     font_bold: HFONT,
     font_small: HFONT,
@@ -1317,87 +1304,70 @@ impl AppState {
     /// Double-click on the map: send waypoint coordinates via `gtavimap_route.asi`
     /// (preferred, no script hot-reload) or fall back to `gtavimap_waypoint.luau`.
     fn set_waypoint(&mut self, gx: f64, gy: f64) {
-        self.pending_waypoint = None;
-        let res = if self.live.route_plugin_installed() {
-            Some((self.live.write_waypoint_cmd(gx, gy, false), "plugin"))
+        let plugin = self.live.route_plugin_installed();
+        let script_path = if plugin {
+            None
         } else {
-            self.live
-                .waypoint_script_path()
-                .map(|path| (write_waypoint_request(&path, gx, gy, false), "VISE mod"))
+            self.live.waypoint_script_path()
+        };
+        let now = Instant::now();
+        let res = if plugin {
+            self.waypoints
+                .request((gx, gy), now, &PluginWriter { live: &self.live })
+        } else if let Some(path) = script_path.as_deref() {
+            self.waypoints
+                .request((gx, gy), now, &ScriptWriter { path })
+        } else {
+            self.waypoints.clear_pending();
+            self.loading_msg =
+                "Waypoint needs gtavimap_route.asi in your runner's plugins folder".into();
+            self.invalidate();
+            return;
         };
         match res {
-            Some((Ok(()), via)) => {
-                self.waypoint = Some((gx, gy));
-                // Ignore stale mod reports until the mod polls the new request.
-                self.live.mod_waypoint = None;
-                self.pending_waypoint = Some(PendingWaypoint {
-                    expected: Some((gx, gy)),
-                    deadline: Instant::now() + WAYPOINT_REPORT_GRACE,
-                });
+            Ok(via) => {
                 self.save_progress();
                 self.loading_msg =
                     format!("Waypoint requested at ({:.0}, {:.0}) via {via}", gx, gy);
             }
-            Some((Err(e), _)) => self.loading_msg = format!("Waypoint write failed: {e}"),
-            None => {
-                self.loading_msg =
-                    "Waypoint needs gtavimap_route.asi in your runner's plugins folder".into();
-            }
+            Err(e) => self.loading_msg = format!("Waypoint write failed: {e}"),
         }
         self.invalidate();
     }
 
     /// Delete key: drop the app pin and clear the in-game waypoint.
     fn clear_waypoint(&mut self) {
-        if self.waypoint.is_none() {
+        if self.waypoints.waypoint().is_none() {
             return;
         }
-        self.waypoint = None;
-        self.live.mod_waypoint = None;
-        self.live.route = None;
-        self.pending_waypoint = None;
-        let res = if self.live.route_plugin_installed() {
-            Some(self.live.write_waypoint_cmd(0.0, 0.0, true))
+        let plugin = self.live.route_plugin_installed();
+        let script_path = if plugin {
+            None
         } else {
-            self.live
-                .waypoint_script_path()
-                .map(|path| write_waypoint_request(&path, 0.0, 0.0, true))
+            self.live.waypoint_script_path()
+        };
+        let now = Instant::now();
+        let res = if plugin {
+            self.waypoints
+                .clear(now, Some(&PluginWriter { live: &self.live }))
+        } else if let Some(path) = script_path.as_deref() {
+            self.waypoints
+                .clear(now, Some(&ScriptWriter { path }))
+        } else {
+            self.waypoints.clear(now, None)
         };
         match res {
-            Some(Ok(())) => {
-                self.pending_waypoint = Some(PendingWaypoint {
-                    expected: None,
-                    deadline: Instant::now() + WAYPOINT_REPORT_GRACE,
-                });
+            Ok(Some(_)) => {
                 self.loading_msg = "Waypoint cleared".into();
             }
-            Some(Err(e)) => self.loading_msg = format!("Waypoint clear failed: {e}"),
-            None => {
+            Ok(None) => {
                 self.loading_msg =
                     "Waypoint needs gtavimap_route.asi in your runner's plugins folder".into();
             }
+            Err(e) => self.loading_msg = format!("Waypoint clear failed: {e}"),
         }
         self.save_progress();
         self.invalidate();
-    }
-
-    /// Adopt the mod's reported destination unless a fresh local request is
-    /// still waiting for the mod to poll it. Returns true when the pin changed.
-    fn apply_mod_waypoint_report(&mut self, reported: Option<(f64, f64)>, now: Instant) -> bool {
-        if let Some(pending) = self.pending_waypoint {
-            if waypoint_report_matches(pending.expected, reported) || now >= pending.deadline {
-                self.pending_waypoint = None;
-            }
-        }
-        if self.pending_waypoint.is_none() && !waypoint_report_matches(self.waypoint, reported) {
-            self.waypoint = reported;
-            if reported.is_none() {
-                self.live.route = None;
-            }
-            self.save_progress();
-            return true;
-        }
-        false
     }
 
     fn add_custom_pin_at(&mut self, u: f64, v: f64) {
@@ -1513,7 +1483,7 @@ impl AppState {
             compass_rotate: self.compass_rotate,
             new_icons: self.new_icons,
             text_scale: self.text_scale,
-            waypoint: self.waypoint,
+            waypoint: self.waypoints.waypoint(),
             categories_migrated: self.categories_migrated,
             category_presets: self.category_presets.clone(),
             fastest_game_gps: self.fastest_game_gps,
@@ -2911,8 +2881,8 @@ impl AppState {
             let player_uv = self
                 .smooth_player
                 .or_else(|| self.live.player.as_ref().map(|p| (p.u, p.v)));
-            let active_route_len = self.waypoint.and_then(|(gx, gy)| {
-                let route = self.live.route.as_ref()?;
+            let active_route_len = self.waypoints.waypoint().and_then(|(gx, gy)| {
+                let route = self.waypoints.route()?;
                 let d = (route.waypoint.0 - gx).hypot(route.waypoint.1 - gy);
                 if d <= 50.0 && route.points_uv.len() >= 2 {
                     self.canvas.draw_gps_route(&self.cam, &route.points_uv, player_uv);
@@ -2921,7 +2891,7 @@ impl AppState {
                     None
                 }
             });
-            if let Some((gx, gy)) = self.waypoint {
+            if let Some((gx, gy)) = self.waypoints.waypoint() {
                 self.canvas
                     .draw_waypoint(&self.cam, gx, gy, self.scaled(9).max(6));
             }
@@ -4132,57 +4102,6 @@ fn card_buttons(
     (yes_btn, no_btn)
 }
 
-/// The waypoint bridge script with the clicked coordinates baked in. VISE
-/// hot-reloads it on change and the fresh copy places the waypoint once.
-/// Keep the body in sync with `mod/gtavimap_waypoint.luau`.
-fn waypoint_script(gx: f64, gy: f64, clear: bool) -> String {
-    static WP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let ts = SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let seq = WP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let req_id = format!("{ts}-{seq}");
-    include_str!("../mod/gtavimap_waypoint.luau")
-        .replacen("local ENABLED = false", "local ENABLED = true", 1)
-        .replacen("local REQ_ID = \"\"", &format!("local REQ_ID = \"{req_id}\""), 1)
-        .replacen(
-            "local CLEAR_WAYPOINT = false",
-            &format!("local CLEAR_WAYPOINT = {clear}"),
-            1,
-        )
-        .replacen(
-            "local WAYPOINT_X = 0.0",
-            &format!("local WAYPOINT_X = {gx:.1}"),
-            1,
-        )
-        .replacen(
-            "local WAYPOINT_Y = 0.0",
-            &format!("local WAYPOINT_Y = {gy:.1}"),
-            1,
-        )
-}
-
-/// Atomically replace the bridge script (temp file plus rename in the same
-/// folder, so the VISE watcher sees one clean change).
-fn write_waypoint_request(path: &Path, gx: f64, gy: f64, clear: bool) -> std::io::Result<()> {
-    if !clear && (!gx.is_finite() || !gy.is_finite()) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "non-finite waypoint coordinates",
-        ));
-    }
-    let tmp = path.with_file_name("gtavimap_waypoint.luau.tmp");
-    std::fs::write(&tmp, waypoint_script(gx, gy, clear))?;
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
-}
-
 unsafe fn make_font(height: i32, bold: bool) -> HFONT {
     let face = to_wide("Segoe UI");
     CreateFontW(
@@ -4939,6 +4858,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_TIMER => {
             if wparam == IDT_LIVE_POLL {
                 let mut dirty = state.live.poll();
+                if let Some(observed) = state.live.take_route_observation() {
+                    if state.waypoints.observe_route(Some(observed)) {
+                        dirty = true;
+                    }
+                }
                 state.adopt_live_runner_root();
                 if state.live.game_running && !state.was_game_running {
                     state.was_game_running = true;
@@ -4961,7 +4885,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 // adopt whatever the mod reports (within a metre of rounding),
                 // including a cleared destination set inside the game.
                 if let Some(reported) = state.live.mod_waypoint {
-                    dirty |= state.apply_mod_waypoint_report(reported, Instant::now());
+                    let mtime = state.live.mod_waypoint_mtime;
+                    let session_started_at = state.live.session_started_at;
+                    let changed = state.waypoints.observe_report(
+                        WaypointReport {
+                            reported,
+                            mtime,
+                            session_started_at,
+                        },
+                        Instant::now(),
+                    );
+                    if changed {
+                        state.save_progress();
+                        dirty = true;
+                    }
                 }
                 state.sync_live_collectibles();
                 state.maybe_start_save_sync();
@@ -5670,8 +5607,7 @@ fn main() {
         slider_hwnd,
         text_scale,
         dpi_scale,
-        waypoint: progress.waypoint,
-        pending_waypoint: None,
+        waypoints: WaypointExchange::new(progress.waypoint),
         font_regular,
         font_bold,
         font_small,
@@ -6472,8 +6408,7 @@ mod state_tests {
             slider_hwnd: std::ptr::null_mut(),
             text_scale: 1.0,
             dpi_scale: 1.0,
-            waypoint: None,
-            pending_waypoint: None,
+            waypoints: WaypointExchange::new(None),
             font_regular: std::ptr::null_mut(),
             font_bold: std::ptr::null_mut(),
             font_small: std::ptr::null_mut(),
@@ -7354,11 +7289,8 @@ mod state_tests {
         st.live.test_set_mod_roots(Some(sync), None);
         st.live.mod_waypoint = Some(Some((1.0, 2.0)));
         st.set_waypoint(123.4, -567.8);
-        assert_eq!(st.waypoint, Some((123.4, -567.8)));
-        let pending = st.pending_waypoint.expect("pending waypoint request");
-        assert_eq!(pending.expected, Some((123.4, -567.8)));
-        assert!(pending.deadline > Instant::now());
-        assert!(st.live.mod_waypoint.is_none());
+        assert_eq!(st.waypoints.waypoint(), Some((123.4, -567.8)));
+        assert_eq!(st.live.mod_waypoint, Some(Some((1.0, 2.0))));
         assert!(
             st.loading_msg.contains("Waypoint requested at (123, -568) via VISE mod"),
             "{}",
@@ -7373,8 +7305,7 @@ mod state_tests {
         assert_eq!(prog.waypoint, Some((123.4, -567.8)));
 
         st.clear_waypoint();
-        assert_eq!(st.waypoint, None);
-        assert_eq!(st.pending_waypoint.as_ref().unwrap().expected, None);
+        assert_eq!(st.waypoints.waypoint(), None);
         assert_eq!(st.loading_msg, "Waypoint cleared");
         let content = std::fs::read_to_string(&script).unwrap();
         assert!(content.contains("local CLEAR_WAYPOINT = true"));
@@ -7383,12 +7314,11 @@ mod state_tests {
 
         std::fs::remove_file(&script).unwrap();
         st.set_waypoint(1.0, 2.0);
-        assert_eq!(st.waypoint, None);
-        assert!(st.pending_waypoint.is_none());
+        assert_eq!(st.waypoints.waypoint(), None);
         assert!(st.loading_msg.contains("needs gtavimap_route.asi"), "{}", st.loading_msg);
-        st.waypoint = Some((5.0, 6.0));
+        st.waypoints = WaypointExchange::new(Some((5.0, 6.0)));
         st.clear_waypoint();
-        assert_eq!(st.waypoint, None);
+        assert_eq!(st.waypoints.waypoint(), None);
         assert!(st.loading_msg.contains("needs gtavimap_route.asi"));
 
         // Compass toggle snaps to the direct camera while following and saves state.
@@ -7458,7 +7388,7 @@ mod state_tests {
         st.compass_rotate = true;
         st.new_icons = true;
         st.text_scale = 1.5;
-        st.waypoint = Some((10.0, 20.0));
+        st.waypoints = WaypointExchange::new(Some((10.0, 20.0)));
         st.category_presets = vec![CategoryPreset {
             name: "P".into(),
             categories: vec!["card".into()],
@@ -7726,45 +7656,6 @@ mod state_tests {
         assert_eq!(coll.enabled_cats, expected);
         coll.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&coll.exe_dir);
-    }
-
-    #[test]
-    fn mod_waypoint_report_grace_ignores_stale_reports_then_adopts() {
-        let mut st = test_state("wpgrace");
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let before_deadline = deadline - Duration::from_millis(1);
-        // Local request for (20, 20) with the mod report still pending.
-        st.waypoint = Some((20.0, 20.0));
-        st.pending_waypoint = Some(PendingWaypoint { expected: Some((20.0, 20.0)), deadline });
-        // Stale report from the previous destination is ignored while pending.
-        assert!(!st.apply_mod_waypoint_report(Some((10.0, 10.0)), before_deadline));
-        assert_eq!(st.waypoint, Some((20.0, 20.0)));
-        assert!(st.pending_waypoint.is_some());
-        // Matching report (within 1 m rounding) clears the pending request.
-        assert!(!st.apply_mod_waypoint_report(Some((20.4, 19.8)), before_deadline));
-        assert!(st.pending_waypoint.is_none());
-        assert_eq!(st.waypoint, Some((20.0, 20.0)));
-        // A fresh request is adopted once the deadline passes (now == deadline).
-        st.pending_waypoint = Some(PendingWaypoint { expected: Some((30.0, 30.0)), deadline });
-        assert!(st.apply_mod_waypoint_report(Some((40.0, 40.0)), deadline));
-        assert!(st.pending_waypoint.is_none());
-        assert_eq!(st.waypoint, Some((40.0, 40.0)));
-        // Clearing locally: stale active report ignored until the game reports none.
-        st.waypoint = None;
-        st.pending_waypoint = Some(PendingWaypoint { expected: None, deadline });
-        assert!(!st.apply_mod_waypoint_report(Some((40.0, 40.0)), before_deadline));
-        assert!(st.pending_waypoint.is_some());
-        assert!(!st.apply_mod_waypoint_report(None, before_deadline));
-        assert!(st.pending_waypoint.is_none());
-        // Without a pending request a changed report is adopted and reported dirty.
-        assert!(st.apply_mod_waypoint_report(Some((7.0, 8.0)), deadline));
-        assert_eq!(st.waypoint, Some((7.0, 8.0)));
-        assert!(!st.apply_mod_waypoint_report(Some((7.0, 8.0)), deadline));
-        let (prog, warn) = UserProgress::load(&st.progress_path);
-        assert!(warn.is_none());
-        assert_eq!(prog.waypoint, Some((7.0, 8.0)));
-        st.tiles.shutdown();
-        let _ = std::fs::remove_dir_all(&st.exe_dir);
     }
 
     #[test]
@@ -8254,7 +8145,7 @@ mod state_tests {
             CustomPin { u: 0.4, v: 0.4, label: "Pin 1".into() },
             CustomPin { u: 0.6, v: 0.6, label: "Pin 2".into() },
         ];
-        st.waypoint = Some((0.0, 0.0));
+        st.waypoints = WaypointExchange::new(Some((0.0, 0.0)));
         st.live.player = Some(LivePlayer {
             x: 0.0,
             y: 0.0,

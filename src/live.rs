@@ -186,7 +186,7 @@ pub struct LiveTracker {
     mod_file_mtime: Option<SystemTime>,
     /// Lower bound for mod writes from the current game session (game process
     /// start time, or attach time if the process timestamp is unavailable).
-    session_started_at: Option<SystemTime>,
+    pub session_started_at: Option<SystemTime>,
     /// Unit camera forward (East, North), read from the rendered camera matrix
     /// every poll when available; falls back to the mod's `cam_yaw`.
     pub cam_fwd: Option<(f64, f64)>,
@@ -196,6 +196,7 @@ pub struct LiveTracker {
     /// or mod absent), `Some(None)` = game has no destination,
     /// `Some(Some((x, y)))` = active destination in game-world metres.
     pub mod_waypoint: Option<Option<(f64, f64)>>,
+    pub mod_waypoint_mtime: Option<SystemTime>,
     /// Ids the `gtavimap_sync.luau` VISE mod reports as done (robberies, stunts, gang ops, owned unique weapons).
     pub mod_done: HashSet<u32>,
     pub mod_done_dirty: bool,
@@ -208,6 +209,7 @@ pub struct LiveTracker {
     waypoint_cmd_file: PathBuf,
     /// Active fastest road route exported by `gtavimap_route.asi` for the live game session.
     pub route: Option<LiveRoute>,
+    route_observation: Option<Option<LiveRoute>>,
     vtable_kind: HashMap<u64, u8>,
     collectibles_seeded: bool,
     pub player: Option<LivePlayer>,
@@ -310,6 +312,7 @@ impl LiveTracker {
             cam_fwd: None,
             cam_fwd_direct: false,
             mod_waypoint: None,
+            mod_waypoint_mtime: None,
             mod_done: HashSet::new(),
             mod_done_dirty: false,
             mod_wishlist: None,
@@ -319,6 +322,7 @@ impl LiveTracker {
             route_cfg_file: std::env::temp_dir().join("gtavimap_route_cfg.txt"),
             waypoint_cmd_file: std::env::temp_dir().join("gtavimap_waypoint_cmd.txt"),
             route: None,
+            route_observation: None,
             access_denied: false,
             attach_in_flight: false,
             scan_tx,
@@ -355,10 +359,12 @@ impl LiveTracker {
         self.cam_fwd = None;
         self.cam_fwd_direct = false;
         self.mod_waypoint = None;
+        self.mod_waypoint_mtime = None;
         self.mod_done.clear();
         self.mod_wishlist = None;
         self.mod_file_mtime = None;
         self.route = None;
+        self.route_observation = Some(None);
         self.route_file_mtime = None;
         self.last_route_scan = None;
     }
@@ -595,12 +601,11 @@ impl LiveTracker {
                                 self.cam_fwd = cam_fwd;
                                 changed = true;
                             }
-                            if fresh {
-                                if let Some(wp) = parse_mod_waypoint_value(&v) {
-                                    if self.mod_waypoint != Some(wp) {
-                                        self.mod_waypoint = Some(wp);
-                                        changed = true;
-                                    }
+                            if let Some(wp) = parse_mod_waypoint_value(&v) {
+                                self.mod_waypoint_mtime = Some(mtime);
+                                if self.mod_waypoint != Some(wp) {
+                                    self.mod_waypoint = Some(wp);
+                                    changed = true;
                                 }
                             }
                             let wl_next = if fresh { parse_mod_wishlist_value(&v) } else { None };
@@ -631,6 +636,7 @@ impl LiveTracker {
                     if let Ok(text) = fs::read_to_string(&self.route_file) {
                         self.route_file_mtime = Some(mtime);
                         if let Some(parsed) = parse_route_file(&text, self.pid) {
+                            self.route_observation = Some(parsed.clone());
                             if self.route != parsed {
                                 self.route = parsed;
                                 changed = true;
@@ -642,6 +648,11 @@ impl LiveTracker {
         }
 
         changed
+    }
+
+    /// Route file read produced a fresh raw observation for the waypoint exchange.
+    pub fn take_route_observation(&mut self) -> Option<Option<LiveRoute>> {
+        self.route_observation.take()
     }
 
     /// Persist the in-game route toggle so `gtavimap_route.asi` picks it up live.
@@ -2402,7 +2413,8 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert_eq!(t.mod_waypoint, Some(Some((99.0, 100.0))));
         assert_eq!(t.mod_done, HashSet::from([0x9164_BFEF]));
 
-        // Writes older than the game session are rejected as stale for camera/waypoint.
+        // Writes older than the game session are rejected as stale for camera, but
+        // the raw mod waypoint and its mtime are still reported for the exchange.
         t.cam_fwd_direct = false;
         t.session_started_at = Some(SystemTime::now() + Duration::from_secs(3600));
         std::thread::sleep(Duration::from_millis(20));
@@ -2410,6 +2422,8 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert!(t.poll());
         assert!(t.cam_fwd.is_none());
         assert_eq!(t.mod_done, HashSet::new());
+        assert_eq!(t.mod_waypoint, Some(None));
+        assert!(t.mod_waypoint_mtime.is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 
