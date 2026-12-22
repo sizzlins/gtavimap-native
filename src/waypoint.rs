@@ -105,8 +105,8 @@ impl WaypointExchange {
         writer: &dyn WaypointSink,
     ) -> Result<&'static str, String> {
         self.pending = None;
-        self.report_floor = self.last_report_mtime;
         writer.write(Some(pin))?;
+        self.report_floor = self.last_report_mtime;
         self.waypoint = Some(pin);
         self.pending = Some(PendingRequest {
             expected: Some(pin),

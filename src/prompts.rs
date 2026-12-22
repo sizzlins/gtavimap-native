@@ -639,6 +639,7 @@ mod tests {
             assert_eq!(hit_test(&cards, bx, by, true), PromptOutcome::PassThrough);
             let (ox, oy) = (card.rect.x + card.rect.w + 20, card.rect.y + card.rect.h + 20);
             assert_eq!(hit_test(&cards, ox, oy, false), PromptOutcome::PassThrough);
+            assert_eq!(hit_test(&cards, ox, oy, true), PromptOutcome::PassThrough);
         }
 
         let (yx, yy) = center(wishlist.buttons[0].rect);
@@ -651,6 +652,7 @@ mod tests {
         assert_eq!(hit_test(&cards, bx, by, true), PromptOutcome::PassThrough);
         let (ox, oy) = (wishlist.rect.x + wishlist.rect.w + 20, wishlist.rect.y);
         assert_eq!(hit_test(&cards, ox, oy, false), PromptOutcome::PassThrough);
+        assert_eq!(hit_test(&cards, ox, oy, true), PromptOutcome::PassThrough);
         assert_eq!(hit_test(&[], 10, 10, false), PromptOutcome::PassThrough);
 
         // Bulk confirm has top precedence and consumes every click.
