@@ -10,8 +10,8 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
-    STILL_ACTIVE,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, FILETIME, HANDLE,
+    INVALID_HANDLE_VALUE, STILL_ACTIVE,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -244,7 +244,12 @@ impl LiveTracker {
 
     /// Override the runner process name to watch (None keeps vodka.exe / larp.exe).
     pub fn set_watch_exe(&mut self, watch_exe: Option<String>) {
-        self.watch_exe = normalize_watch_exe(watch_exe.as_deref());
+        let next = normalize_watch_exe(watch_exe.as_deref());
+        if next != self.watch_exe {
+            self.watch_exe = next;
+            self.detach();
+            self.last_proc_scan = None;
+        }
     }
 
     /// Override the runner root (folder holding `data\7952987A`, or the runner
@@ -260,8 +265,7 @@ impl LiveTracker {
         } else {
             self.layout.as_ref().and_then(|l| l.data_root.clone())
         };
-        let kind = runner::detect_kind(&root);
-        self.layout = Some(RunnerLayout::new(data_root, root, kind));
+        self.layout = Some(RunnerLayout::new(data_root, root));
         self.candidate_layouts = runner::candidate_layouts(self.layout.as_ref());
     }
 
@@ -276,10 +280,7 @@ impl LiveTracker {
         let (data_root, runner_root) = runner::discover_roots();
         let layout = runner_root
             .or_else(|| data_root.clone())
-            .map(|install_root| {
-                let kind = runner::detect_kind(&install_root);
-                RunnerLayout::new(data_root, install_root, kind)
-            });
+            .map(|install_root| RunnerLayout::new(data_root, install_root));
         let candidate_layouts = runner::candidate_layouts(layout.as_ref());
         let (scan_tx, scan_rx) = std::sync::mpsc::channel();
         Self {
@@ -398,9 +399,8 @@ impl LiveTracker {
                 .runner_root
                 .or_else(|| prev.as_ref().map(|l| l.install_root.clone()))
                 .or_else(|| data_root.clone());
-            let kind = runner::kind_from_exe_name(&self.exe_name);
             if let Some(install_root) = install_root {
-                self.layout = Some(RunnerLayout::new(data_root, install_root, kind));
+                self.layout = Some(RunnerLayout::new(data_root, install_root));
                 self.candidate_layouts = runner::candidate_layouts(self.layout.as_ref());
             }
             self.game_running = true;
@@ -630,8 +630,8 @@ impl LiveTracker {
             if let Ok(mtime) = fs::metadata(&self.route_file).and_then(|m| m.modified()) {
                 if Some(mtime) != self.route_file_mtime {
                     if let Ok(text) = fs::read_to_string(&self.route_file) {
-                        self.route_file_mtime = Some(mtime);
                         if let Some(parsed) = parse_route_file(&text, self.pid) {
+                            self.route_file_mtime = Some(mtime);
                             self.route_observation = Some(parsed);
                         }
                     }
@@ -999,77 +999,82 @@ fn write_atomic(path: &Path, body: &str) -> std::io::Result<()> {
 /// worker thread (attaching walks the process list and, without a valid play.log,
 /// scans the game's address space for the 1.0.2.1 PE image).
 fn attach_game(watch_exe: Option<&str>, larp_root: Option<&Path>) -> AttachOutcome {
-    let Some((pid, exe_name)) = find_game_process(watch_exe) else {
+    let candidates = find_game_processes(watch_exe);
+    if candidates.is_empty() {
         return AttachOutcome {
             game: None,
             access_denied: false,
-        };
-    };
-    let handle = unsafe {
-        let h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, 0, pid);
-        if h.is_null() || h == INVALID_HANDLE_VALUE {
-            OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-        } else {
-            h
-        }
-    };
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        return AttachOutcome {
-            game: None,
-            access_denied: unsafe { GetLastError() } == ERROR_ACCESS_DENIED,
         };
     }
-    // Owns the handle from here on; early returns below close it.
-    let handle = Arc::new(ProcessHandle(handle));
-    let exe_path = query_process_path(handle.0);
-    let exe_data_root = exe_path.as_deref().and_then(runner::resolve_root_from_exe);
-    let runner_root = exe_path.as_deref().and_then(runner::resolve_runner_from_exe);
-    // Prefer the running runner's data tree when it has one; non-portable VODKA
-    // keeps saves elsewhere, so keep the detected data root for it.
-    let root = exe_data_root
-        .as_ref()
-        .filter(|r| runner::has_game_data(r))
-        .cloned()
-        .or_else(|| larp_root.map(Path::to_path_buf))
-        .or(exe_data_root);
+    let mut any_access_denied = false;
+    for (pid, exe_name) in candidates {
+        let handle = unsafe {
+            let h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, 0, pid);
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+            } else {
+                h
+            }
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+                any_access_denied = true;
+            }
+            continue;
+        }
+        // Owns the handle from here on; early continues below close it.
+        let handle = Arc::new(ProcessHandle(handle));
+        let exe_path = query_process_path(handle.0);
+        let exe_data_root = exe_path.as_deref().and_then(runner::resolve_root_from_exe);
+        let runner_root = exe_path.as_deref().and_then(runner::resolve_runner_from_exe);
+        // Prefer the running runner's data tree when it has one; non-portable VODKA
+        // keeps saves elsewhere, so keep the detected data root for it.
+        let root = exe_data_root
+            .as_ref()
+            .filter(|r| runner::has_game_data(r))
+            .cloned()
+            .or_else(|| larp_root.map(Path::to_path_buf))
+            .or(exe_data_root);
 
-    // 1. Try LarpCity's logs/play.log first, but verify the logged base against live memory
-    //    so a stale log from an earlier run never pins a dead address.
-    let from_log = [root.as_deref(), runner_root.as_deref()]
-        .into_iter()
-        .flatten()
-        .find_map(|r| {
-            let log_path = r.join("logs").join("play.log");
-            let log_txt = read_prefix_utf8(&log_path, 8192).ok()?;
-            let parsed = parse_play_log(&log_txt)?;
-            verify_game_base(handle.0, parsed.mapped_base).then_some(parsed)
-        });
+        // 1. Try LarpCity's logs/play.log first, but verify the logged base against live memory
+        //    so a stale log from an earlier run never pins a dead address.
+        let from_log = [root.as_deref(), runner_root.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|r| {
+                let log_path = r.join("logs").join("play.log");
+                let log_txt = read_prefix_utf8(&log_path, 8192).ok()?;
+                let parsed = parse_play_log(&log_txt)?;
+                verify_game_base(handle.0, parsed.mapped_base).then_some(parsed)
+            });
 
-    // 2. Fallback (required for VODKA and stale/missing logs):
-    //    scan the target process's virtual memory for the mapped GTA VI 1.0.2.1 PE image.
-    let (mapped_base, title_id) = if let Some(parsed) = from_log {
-        (parsed.mapped_base, parsed.title_id)
-    } else if let Some(base) = find_game_base_in_memory(handle.0, pid) {
-        (base, "7952987A".to_string())
-    } else {
+        // 2. Fallback (required for VODKA and stale/missing logs):
+        //    scan the target process's virtual memory for the mapped GTA VI 1.0.2.1 PE image.
+        let (mapped_base, title_id) = if let Some(parsed) = from_log {
+            (parsed.mapped_base, parsed.title_id)
+        } else if let Some(base) = find_game_base_in_memory(handle.0, pid) {
+            (base, "7952987A".to_string())
+        } else {
+            continue;
+        };
+        let session_started_at = process_start_time(handle.0).unwrap_or_else(SystemTime::now);
         return AttachOutcome {
-            game: None,
+            game: Some(AttachedGame {
+                pid,
+                exe_name,
+                game_base: mapped_base,
+                title_id,
+                root,
+                runner_root,
+                session_started_at,
+                handle,
+            }),
             access_denied: false,
         };
-    };
-    let session_started_at = process_start_time(handle.0).unwrap_or_else(SystemTime::now);
+    }
     AttachOutcome {
-        game: Some(AttachedGame {
-            pid,
-            exe_name,
-            game_base: mapped_base,
-            title_id,
-            root,
-            runner_root,
-            session_started_at,
-            handle,
-        }),
-        access_denied: false,
+        game: None,
+        access_denied: any_access_denied,
     }
 }
 
@@ -1563,27 +1568,21 @@ fn matched_process_exe(name: &str, custom_exe: Option<&str>) -> Option<(usize, S
         .map(|(prio, &exe)| (prio, exe.to_string()))
 }
 
-fn find_game_process(custom_exe: Option<&str>) -> Option<(u32, String)> {
+fn find_game_processes(custom_exe: Option<&str>) -> Vec<(u32, String)> {
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return None;
+            return Vec::new();
         }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut best: Option<(usize, u32, String)> = None;
+        let mut matches: Vec<(usize, u32, String)> = Vec::new();
         if Process32FirstW(snap, &mut entry) != 0 {
             loop {
                 let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
                 if let Some((prio, exe)) = matched_process_exe(&name, custom_exe) {
-                    if best.as_ref().map_or(true, |(bp, _, _)| prio < *bp) {
-                        let done = custom_exe.is_some() || prio == 0;
-                        best = Some((prio, entry.th32ProcessID, exe));
-                        if done {
-                            break;
-                        }
-                    }
+                    matches.push((prio, entry.th32ProcessID, exe));
                 }
                 if Process32NextW(snap, &mut entry) == 0 {
                     break;
@@ -1591,8 +1590,14 @@ fn find_game_process(custom_exe: Option<&str>) -> Option<(u32, String)> {
             }
         }
         CloseHandle(snap);
-        best.map(|(_, pid, exe)| (pid, exe))
+        matches.sort_by_key(|(prio, _, _)| *prio);
+        matches.into_iter().map(|(_, pid, exe)| (pid, exe)).collect()
     }
+}
+
+#[cfg(test)]
+fn find_game_process(custom_exe: Option<&str>) -> Option<(u32, String)> {
+    find_game_processes(custom_exe).into_iter().next()
 }
 
 fn is_gta_vi_1_0_2_1_pe_header(buf: &[u8]) -> bool {
@@ -1666,7 +1671,11 @@ fn find_game_base_in_memory(handle: HANDLE, pid: u32) -> Option<usize> {
             found.push(base);
         }
     }
-    let loaded = if found.len() > 1 { loaded_module_bases(pid) } else { Vec::new() };
+    let loaded = if found.len() > 1 {
+        loaded_module_bases(pid)?
+    } else {
+        Vec::new()
+    };
     pick_game_base(&found, &loaded)
 }
 
@@ -1676,12 +1685,24 @@ fn pick_game_base(found: &[usize], loaded: &[usize]) -> Option<usize> {
     found.iter().copied().find(|b| loaded.contains(b)).or_else(|| found.first().copied())
 }
 
-fn loaded_module_bases(pid: u32) -> Vec<usize> {
+fn loaded_module_bases(pid: u32) -> Option<Vec<usize>> {
     let mut bases = Vec::new();
     unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
+        let mut snap = INVALID_HANDLE_VALUE;
+        for attempt in 0..5 {
+            snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
+            if !snap.is_null() && snap != INVALID_HANDLE_VALUE {
+                break;
+            }
+            if GetLastError() != ERROR_BAD_LENGTH {
+                return Some(bases);
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return bases;
+            return None;
         }
         let mut entry: MODULEENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
@@ -1695,7 +1716,7 @@ fn loaded_module_bases(pid: u32) -> Vec<usize> {
         }
         CloseHandle(snap);
     }
-    bases
+    Some(bases)
 }
 
 fn query_process_path(handle: HANDLE) -> Option<PathBuf> {
@@ -1834,8 +1855,7 @@ impl LiveTracker {
             .or(larp_root);
         self.layout = install_root.map(|root| {
             let data_root = runner::has_game_data(&root).then(|| root.clone());
-            let kind = runner::detect_kind(&root);
-            RunnerLayout::new(data_root, root, kind)
+            RunnerLayout::new(data_root, root)
         });
         self.candidate_layouts = runner::candidate_layouts(self.layout.as_ref());
     }
@@ -1844,7 +1864,6 @@ impl LiveTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runner::RunnerKind;
 
     #[test]
     fn parse_mod_storage_reads_done_ids() {
@@ -2314,7 +2333,6 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         t.layout = Some(RunnerLayout::new(
             Some(root.clone()),
             root.clone(),
-            RunnerKind::Generic,
         ));
         t.mod_file = None;
         assert!(t.waypoint_script_path().is_none());
@@ -2629,7 +2647,7 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         fs::write(&mod_file, b"{}").unwrap();
 
         let mut t = LiveTracker::new();
-        t.layout = Some(RunnerLayout::new(Some(data), runner, RunnerKind::Vodka));
+        t.layout = Some(RunnerLayout::new(Some(data), runner));
         t.candidate_layouts = runner::candidate_layouts(t.layout.as_ref());
         t.mod_file = None;
         assert!(t.route_plugin_installed());

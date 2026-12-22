@@ -97,7 +97,7 @@
             roots_from_config_json(cfg_installed.to_string().as_bytes()),
             (Some(data.clone()), Some(install.clone()))
         );
-        let active = RunnerLayout::new(Some(data), install.clone(), RunnerKind::Vodka);
+        let active = RunnerLayout::new(Some(data), install.clone());
         assert_eq!(active.install_root, install);
         assert_eq!(active.script_dirs[0], active.install_root.join("scripts"));
         let _ = fs::remove_dir_all(&base);
@@ -248,7 +248,6 @@
             fs::write(scripts.join(".data").join("gtavimap_sync.json"), b"{}").unwrap();
         }
         let layout = RunnerLayout::for_root(&root);
-        assert_eq!(layout.kind, RunnerKind::LarpCity);
         assert_eq!(
             layout.script_dirs,
             vec![root.join("scripts"), root.join("bin").join("scripts")]
@@ -270,5 +269,44 @@
             layout.mod_storage_file(true),
             Some(root.join("bin").join("scripts").join(".data").join("gtavimap_sync.json"))
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_preserves_sync_on_empty_bytes_keeps_original_bak_and_avoids_duplicate_mod_dll() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_install_safe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let vodka = dir.join("Vodka");
+        fs::create_dir_all(vodka.join("scripts")).unwrap();
+        fs::create_dir_all(vodka.join("plugins")).unwrap();
+        fs::write(vodka.join("scripts").join("gtavimap_sync.luau"), b"USER_CUSTOM").unwrap();
+
+        let layouts = vec![RunnerLayout::for_root(&vodka)];
+        let report = target_report(&layouts, b"", b"ASI_V1");
+        assert!(report.need_asi() && !report.need_sync());
+        assert_eq!(report.install(b"", b"ASI_V1").unwrap(), (1, 1));
+        assert_eq!(
+            fs::read(vodka.join("scripts").join("gtavimap_sync.luau")).unwrap(),
+            b"USER_CUSTOM",
+            "empty sync_bytes must not wipe an existing sync script"
+        );
+
+        // Two updates preserve the original .bak created on the first update.
+        let r1 = target_report(&layouts, b"V1", b"ASI_V1");
+        assert_eq!(r1.install(b"V1", b"ASI_V1").unwrap(), (1, 0));
+        assert_eq!(fs::read(vodka.join("scripts").join("gtavimap_sync.luau.bak")).unwrap(), b"USER_CUSTOM");
+        let r2 = target_report(&layouts, b"V2", b"ASI_V1");
+        assert_eq!(r2.install(b"V2", b"ASI_V1").unwrap(), (1, 0));
+        assert_eq!(fs::read(vodka.join("scripts").join("gtavimap_sync.luau.bak")).unwrap(), b"USER_CUSTOM");
+
+        // Existing mods\gtavimap_route.dll suppresses duplicate plugins\gtavimap_route.asi install.
+        let with_mod_dll = dir.join("LarpMods");
+        fs::create_dir_all(with_mod_dll.join("scripts")).unwrap();
+        fs::create_dir_all(with_mod_dll.join("plugins")).unwrap();
+        fs::create_dir_all(with_mod_dll.join("mods")).unwrap();
+        fs::write(with_mod_dll.join("scripts").join("gtavimap_sync.luau"), b"V2").unwrap();
+        fs::write(with_mod_dll.join("mods").join("gtavimap_route.dll"), b"DLL").unwrap();
+        let mod_layouts = vec![RunnerLayout::for_root(&with_mod_dll)];
+        assert!(target_report(&mod_layouts, b"V2", b"ASI_V1").is_empty());
         let _ = fs::remove_dir_all(&dir);
     }

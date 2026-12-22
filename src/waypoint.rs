@@ -107,6 +107,9 @@ impl WaypointExchange {
         self.pending = None;
         writer.write(Some(pin))?;
         self.report_floor = self.last_report_mtime;
+        if !waypoint_report_matches(self.waypoint, Some(pin)) {
+            self.route = None;
+        }
         self.waypoint = Some(pin);
         self.pending = Some(PendingRequest {
             expected: Some(pin),
@@ -158,9 +161,7 @@ impl WaypointExchange {
         }
         if self.pending.is_none() && !waypoint_report_matches(self.waypoint, reported) {
             self.waypoint = reported;
-            if reported.is_none() {
-                self.route = None;
-            }
+            self.route = None;
             return true;
         }
         false
@@ -384,6 +385,20 @@ mod tests {
         assert!(ex.observe_route(Some(None)));
         assert!(ex.route().is_none());
         assert!(!ex.observe_route(None));
+
+        // Moving the waypoint clears any route drawn for the previous pin.
+        let writer = MemoryWriter::new();
+        ex.request((1.0, 1.0), now, &writer).unwrap();
+        assert!(ex.observe_route(Some(Some(route((1.0, 1.0))))));
+        ex.request((500.0, 500.0), now + Duration::from_secs(1), &writer).unwrap();
+        assert!(ex.route().is_none());
+        assert!(ex.observe_route(Some(Some(route((500.0, 500.0))))));
+        let newer = WaypointReport {
+            mtime: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(102)),
+            ..fresh(Some((900.0, 900.0)))
+        };
+        assert!(ex.observe_report(newer, now + Duration::from_secs(10)));
+        assert!(ex.route().is_none());
     }
 
     #[test]

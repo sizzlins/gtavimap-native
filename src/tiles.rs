@@ -255,7 +255,14 @@ fn collect_cache_files(
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
-            let _ = fs::remove_file(&path);
+            let own_pid = format!(".{}.", std::process::id());
+            let is_live = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains(&own_pid));
+            if !is_live {
+                let _ = fs::remove_file(&path);
+            }
             continue;
         }
         let Ok(meta) = f.metadata() else { continue };
@@ -916,11 +923,14 @@ mod tests {
         fs::create_dir_all(&night).unwrap();
         fs::write(day.join("15.jpg"), vec![1u8; 32]).unwrap();
         fs::write(day.join("leftover.tmp"), vec![2u8; 16]).unwrap();
+        let own_tmp = day.join(format!("15.jpg.{}.0.tmp", std::process::id()));
+        fs::write(&own_tmp, vec![4u8; 16]).unwrap();
         fs::write(night.join("15.jpg"), vec![3u8; 32]).unwrap();
         prune_cache_dir(&dir, TILE_DISK_BUDGET_BYTES);
         assert!(day.join("15.jpg").exists());
         assert!(night.join("15.jpg").exists());
         assert!(!day.join("leftover.tmp").exists());
+        assert!(own_tmp.exists(), "in-flight .tmp from current pid must not be deleted");
         let _ = fs::remove_dir_all(&dir);
     }
 

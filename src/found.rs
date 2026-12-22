@@ -150,18 +150,19 @@ impl FoundLedger {
             if !old_found && !old_save {
                 continue;
             }
+            if self.undo.as_ref().is_some_and(|u| u.key == *old) {
+                self.undo = None;
+            }
             let new_was_found = self.collected.contains(new);
-            if old_found || old_save {
-                self.collected.insert(new.clone());
-            }
-            if old_save {
-                self.save_synced.insert(new.clone());
-            }
-            if !new_was_found {
-                delta.added += 1;
-            }
             if old_found {
+                self.collected.insert(new.clone());
+                if !new_was_found {
+                    delta.added += 1;
+                }
                 delta.removed += 1;
+            }
+            if old_save && old_found && !new_was_found {
+                self.save_synced.insert(new.clone());
             }
             delta.changed = true;
         }
@@ -273,6 +274,27 @@ mod tests {
         assert_eq!(d.removed, 1);
         assert!(!ledger.contains("new"));
         assert!(ledger.contains("app-new"));
+    }
+
+    #[test]
+    fn alias_migration_keeps_manual_provenance_skips_orphan_save_and_clears_stale_undo() {
+        let mut ledger = ledger(&["old", "new"], &["old"]);
+        ledger.toggle_manual("old", true);
+        ledger.toggle_manual("old", true); // undo now points to "old"
+        ledger.save_synced.insert("old".into());
+        ledger.save_synced.insert("ghost-old".into()); // not in collected
+        let aliases = HashMap::from([
+            ("old".to_string(), "new".to_string()),
+            ("ghost-old".to_string(), "ghost-new".to_string()),
+        ]);
+        ledger.migrate_aliases(&aliases);
+        // "new" was already manually collected, so it must stay app-owned.
+        assert!(ledger.contains("new") && !ledger.is_save_owned("new"));
+        assert!(!ledger.contains("ghost-new") && !ledger.is_save_owned("ghost-new"));
+        assert!(ledger.undo().is_none(), "stale undo for migrated key must be cleared");
+        let d = ledger.apply_save_snapshot(&set(&[]));
+        assert_eq!(d.removed, 0);
+        assert!(ledger.contains("new"));
     }
 
     #[test]

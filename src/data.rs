@@ -1456,7 +1456,7 @@ fn snap_to_rpf_coords(
         for &(f, _) in files {
             let count = uses.entry(f).or_insert(0);
             if *count == 0
-                && (force_refresh || !cache_dir.join("data").join("gtavi").join(f).exists())
+                && (force_refresh || !cache_is_fresh(&cache_dir.join("data").join("gtavi").join(f)))
             {
                 to_warm.push(f);
             }

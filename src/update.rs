@@ -129,25 +129,32 @@ pub fn check_and_stage(
     }
     let (host, path) = split_https(&latest.url).ok_or("bad asset url")?;
     let bytes = http.get_https(&host, &path)?;
-    if bytes.len() as u64 != latest.size {
+    verify_and_stage_bytes(current_exe, &latest, &bytes)?;
+    Ok(Some(latest.tag))
+}
+
+fn verify_and_stage_bytes(
+    current_exe: &Path,
+    latest: &LatestRelease,
+    bytes: &[u8],
+) -> Result<(), String> {
+    if latest.size == 0 || latest.size > MAX_EXE_BYTES || bytes.len() as u64 != latest.size {
         return Err("download size mismatch".into());
     }
-    if format!("{:x}", Sha256::digest(&bytes)) != latest.sha256 {
+    if format!("{:x}", Sha256::digest(bytes)) != latest.sha256 {
         return Err("download sha256 mismatch".into());
     }
     let staged = staged_path(current_exe);
     let tmp = staged_tmp_path(current_exe);
-    if let Err(e) = std::fs::write(&tmp, &bytes) {
+    if let Err(e) = std::fs::write(&tmp, bytes) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.to_string());
     }
-    match std::fs::rename(&tmp, &staged) {
-        Ok(()) => Ok(Some(latest.tag)),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e.to_string())
-        }
+    if let Err(e) = std::fs::rename(&tmp, &staged) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
     }
+    Ok(())
 }
 
 /// If an update is staged, spawn a hidden helper that waits for this process
@@ -158,13 +165,9 @@ fn updates_disabled() -> bool {
     std::env::var_os("GTAVIMAP_NO_UPDATE").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
-fn strip_verbatim_prefix(p: &Path) -> PathBuf {
-    let s = p.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        p.to_path_buf()
-    }
+fn powershell_path() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
 }
 
 const SWAP_PS_SCRIPT: &str = "\
@@ -183,14 +186,14 @@ pub fn spawn_swap_on_exit(current_exe: &Path) {
     if updates_disabled() {
         return;
     }
-    let exe = strip_verbatim_prefix(current_exe);
+    let exe = crate::runner::strip_verbatim_prefix(current_exe);
     let staged = staged_path(&exe);
     if !staged.exists() {
         return;
     }
     let mut bak = exe.as_os_str().to_os_string();
     bak.push(".bak");
-    let _ = std::process::Command::new("powershell.exe")
+    let _ = std::process::Command::new(powershell_path())
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", SWAP_PS_SCRIPT])
         .env("GTAVIMAP_PID", std::process::id().to_string())
         .env("GTAVIMAP_EXE", &exe)
@@ -280,7 +283,7 @@ mod tests {
         let staged = dir.join("GTAVIMap.exe.new");
         let bak = dir.join("GTAVIMap.exe.bak");
         let run = |pid: &str| {
-            std::process::Command::new("powershell.exe")
+            std::process::Command::new(powershell_path())
                 .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", SWAP_PS_SCRIPT])
                 .env("GTAVIMAP_PID", pid)
                 .env("GTAVIMAP_EXE", &exe)
@@ -321,9 +324,46 @@ mod tests {
             PathBuf::from(r"C:\app\GTAVIMap.exe.new")
         );
         assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\C:\a&b\GTAVIMap.exe")),
+            crate::runner::strip_verbatim_prefix(Path::new(r"\\?\C:\a&b\GTAVIMap.exe")),
             PathBuf::from(r"C:\a&b\GTAVIMap.exe")
         );
+        assert_eq!(
+            crate::runner::strip_verbatim_prefix(Path::new(r"\\?\UNC\srv\share\GTAVIMap.exe")),
+            PathBuf::from(r"\\srv\share\GTAVIMap.exe")
+        );
+        assert!(powershell_path().is_absolute());
+    }
+
+    #[test]
+    fn verify_and_stage_bytes_checks_size_and_sha256() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_stage_verify_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("GTAVIMap.exe");
+        let payload = b"fake-exe-bytes";
+        let sha = format!("{:x}", Sha256::digest(payload));
+        let ok_rel = LatestRelease {
+            tag: "0.7.0".into(),
+            size: payload.len() as u64,
+            sha256: sha.clone(),
+            url: "https://github.com/sizzlins/gtavimap-native/releases/download/v0.7.0/GTAVIMap.exe".into(),
+        };
+        assert!(verify_and_stage_bytes(&exe, &ok_rel, payload).is_ok());
+        assert_eq!(std::fs::read(staged_path(&exe)).unwrap(), payload);
+        assert!(!staged_tmp_path(&exe).exists());
+
+        discard_staged(&exe);
+        let bad_size = LatestRelease { size: 99, ..ok_rel.clone() };
+        assert!(verify_and_stage_bytes(&exe, &bad_size, payload).is_err());
+        assert!(!staged_path(&exe).exists());
+
+        let too_big = LatestRelease { size: MAX_EXE_BYTES + 1, ..ok_rel.clone() };
+        assert!(verify_and_stage_bytes(&exe, &too_big, payload).is_err());
+
+        let bad_sha = LatestRelease { sha256: "0".repeat(64), ..ok_rel };
+        assert!(verify_and_stage_bytes(&exe, &bad_sha, payload).is_err());
+        assert!(!staged_path(&exe).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

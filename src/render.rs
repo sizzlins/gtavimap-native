@@ -1110,21 +1110,28 @@ impl ResamplePool {
 
     fn run(&self, job: &ResampleJob) {
         // Concurrent callers (unit tests) share the pool one job at a time.
-        let _serial = self.run_lock.lock().unwrap();
+        let _serial = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (lock, cv_job, cv_done) = &*self.shared;
         {
-            let mut st = lock.lock().unwrap();
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             st.job = job as *const ResampleJob as usize;
             st.workers_done = 0;
             st.generation = st.generation.wrapping_add(1);
             cv_job.notify_all();
         }
-        resample_chunk(job, 0);
-        let mut st = lock.lock().unwrap();
-        while st.workers_done < self.threads - 1 {
-            st = cv_done.wait(st).unwrap();
+        let main_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            resample_chunk(job, 0);
+        }));
+        {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while st.workers_done < self.threads - 1 {
+                st = cv_done.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            st.job = 0;
         }
-        st.job = 0;
+        if let Err(payload) = main_res {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
 
@@ -1133,17 +1140,19 @@ fn resample_worker(shared: Arc<(Mutex<ResampleShared>, Condvar, Condvar)>, id: u
     let mut seen = 0u64;
     loop {
         let job_addr = {
-            let mut st = lock.lock().unwrap();
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             while st.generation == seen {
-                st = cv_job.wait(st).unwrap();
+                st = cv_job.wait(st).unwrap_or_else(|e| e.into_inner());
             }
             seen = st.generation;
             st.job
         };
         // SAFETY: the caller blocks until every worker reports done, so the job
         // outlives this call, and its fields are immutable while the job runs.
-        resample_chunk(unsafe { &*(job_addr as *const ResampleJob) }, id);
-        let mut st = lock.lock().unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            resample_chunk(unsafe { &*(job_addr as *const ResampleJob) }, id);
+        }));
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.workers_done += 1;
         cv_done.notify_all();
     }

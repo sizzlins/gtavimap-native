@@ -9,25 +9,17 @@ use windows_sys::Win32::UI::Shell::{
     FOLDERID_PublicDesktop, FOLDERID_QuickLaunch, FOLDERID_Recent,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RunnerKind {
-    Vodka,
-    LarpCity,
-    Generic,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunnerLayout {
     pub data_root: Option<PathBuf>,
     pub install_root: PathBuf,
-    pub kind: RunnerKind,
     pub script_dirs: Vec<PathBuf>,
     pub plugin_dirs: Vec<PathBuf>,
     pub mod_dirs: Vec<PathBuf>,
 }
 
 impl RunnerLayout {
-    pub fn new(data_root: Option<PathBuf>, install_root: PathBuf, kind: RunnerKind) -> Self {
+    pub fn new(data_root: Option<PathBuf>, install_root: PathBuf) -> Self {
         let bin = install_root.join("bin");
         let bases = [install_root.clone(), bin];
         let script_dirs = bases.iter().map(|b| b.join("scripts")).collect();
@@ -36,7 +28,6 @@ impl RunnerLayout {
         Self {
             data_root,
             install_root,
-            kind,
             script_dirs,
             plugin_dirs,
             mod_dirs,
@@ -45,7 +36,7 @@ impl RunnerLayout {
 
     pub fn for_root(root: &Path) -> Self {
         let data_root = has_game_data(root).then(|| root.to_path_buf());
-        Self::new(data_root, root.to_path_buf(), detect_kind(root))
+        Self::new(data_root, root.to_path_buf())
     }
 
     pub fn route_plugin_installed(&self) -> bool {
@@ -76,26 +67,6 @@ impl RunnerLayout {
             .iter()
             .map(|d| d.join("gtavimap_waypoint.luau"))
             .find(|p| p.is_file())
-    }
-}
-
-pub fn kind_from_exe_name(name: &str) -> RunnerKind {
-    if name.eq_ignore_ascii_case("larp.exe") {
-        RunnerKind::LarpCity
-    } else if name.eq_ignore_ascii_case("vodka.exe") {
-        RunnerKind::Vodka
-    } else {
-        RunnerKind::Generic
-    }
-}
-
-pub fn detect_kind(root: &Path) -> RunnerKind {
-    if root.join("vodka.exe").is_file() {
-        RunnerKind::Vodka
-    } else if root.join("bin").join("larp.exe").is_file() || root.join("larp.exe").is_file() {
-        RunnerKind::LarpCity
-    } else {
-        RunnerKind::Generic
     }
 }
 
@@ -135,6 +106,7 @@ pub struct InstallTarget {
     pub asi_path: PathBuf,
     pub needs_sync: bool,
     pub needs_asi: bool,
+    pub mod_dll_present: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -177,7 +149,27 @@ impl TargetReport {
         let mut written = 0usize;
         let mut asi_written = 0usize;
         for target in &self.targets {
-            if !asi_bytes.is_empty() && target.plugin_dir.is_dir() {
+            if !sync_bytes.is_empty() {
+                let sync_dst = &target.sync_path;
+                let existing = fs::read(sync_dst).ok();
+                if existing.as_deref() != Some(sync_bytes) {
+                    if let Some(old) = existing.as_deref() {
+                        let bak = target.scripts_dir.join("gtavimap_sync.luau.bak");
+                        if !bak.exists() {
+                            let _ = fs::write(&bak, old);
+                        }
+                    }
+                    let tmp = target.scripts_dir.join("gtavimap_sync.luau.tmp");
+                    fs::write(&tmp, sync_bytes)
+                        .map_err(|e| format!("{}: {e}", sync_dst.display()))?;
+                    if let Err(e) = fs::rename(&tmp, sync_dst) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(format!("{}: {e}", sync_dst.display()));
+                    }
+                    written += 1;
+                }
+            }
+            if !target.mod_dll_present && !asi_bytes.is_empty() && target.plugin_dir.is_dir() {
                 let asi_dst = &target.asi_path;
                 let up_to_date = fs::read(asi_dst).ok().as_deref() == Some(asi_bytes);
                 if !up_to_date {
@@ -191,21 +183,6 @@ impl TargetReport {
                     written += 1;
                     asi_written += 1;
                 }
-            }
-            let sync_dst = &target.sync_path;
-            let existing = fs::read(sync_dst).ok();
-            if existing.as_deref() != Some(sync_bytes) {
-                if let Some(old) = existing.as_deref() {
-                    let _ = fs::write(target.scripts_dir.join("gtavimap_sync.luau.bak"), old);
-                }
-                let tmp = target.scripts_dir.join("gtavimap_sync.luau.tmp");
-                fs::write(&tmp, sync_bytes)
-                    .map_err(|e| format!("{}: {e}", sync_dst.display()))?;
-                if let Err(e) = fs::rename(&tmp, sync_dst) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(format!("{}: {e}", sync_dst.display()));
-                }
-                written += 1;
             }
         }
         Ok((written, asi_written))
@@ -244,8 +221,13 @@ pub fn target_report(
                 .cloned()
                 .unwrap_or_else(|| scripts.join("..").join("plugins"));
             let asi_path = plugin_dir.join("gtavimap_route.asi");
+            let mod_dll_present = layout
+                .mod_dirs
+                .iter()
+                .any(|d| d.join("gtavimap_route.dll").is_file());
             let needs_asi = !expected_asi.is_empty()
                 && plugin_dir.is_dir()
+                && !mod_dll_present
                 && fs::read(&asi_path).ok().as_deref() != Some(expected_asi);
             if needs_sync || needs_asi {
                 targets.push(InstallTarget {
@@ -255,6 +237,7 @@ pub fn target_report(
                     asi_path,
                     needs_sync,
                     needs_asi,
+                    mod_dll_present,
                 });
             }
         }
@@ -303,15 +286,15 @@ fn normalize_runner_dir(dir: &Path) -> PathBuf {
     dir.to_path_buf()
 }
 
-pub(crate) fn runner_dir_from_path(path: &Path) -> Option<PathBuf> {
+fn walk_up_4(path: &Path, mut pred: impl FnMut(&Path) -> bool) -> Option<PathBuf> {
     let mut dir = if path.is_dir() {
         path.to_path_buf()
     } else {
         path.parent()?.to_path_buf()
     };
     for _ in 0..4 {
-        if is_runner_root(&dir) || has_game_data(&dir) {
-            return Some(strip_verbatim_prefix(&normalize_runner_dir(&dir)));
+        if pred(&dir) {
+            return Some(dir);
         }
         let parent = dir.parent()?.to_path_buf();
         if parent == dir {
@@ -322,11 +305,16 @@ pub(crate) fn runner_dir_from_path(path: &Path) -> Option<PathBuf> {
     None
 }
 
+pub(crate) fn runner_dir_from_path(path: &Path) -> Option<PathBuf> {
+    walk_up_4(path, |d| is_runner_root(d) || has_game_data(d))
+        .map(|d| strip_verbatim_prefix(&normalize_runner_dir(&d)))
+}
+
 fn find_first_game_root(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
     candidates.into_iter().find(|p| has_game_data(p))
 }
 
-fn strip_verbatim_prefix(p: &Path) -> PathBuf {
+pub(crate) fn strip_verbatim_prefix(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{rest}"))
@@ -338,22 +326,7 @@ fn strip_verbatim_prefix(p: &Path) -> PathBuf {
 }
 
 fn runner_root_from_path(path: &Path) -> Option<PathBuf> {
-    let mut dir = if path.is_dir() {
-        path.to_path_buf()
-    } else {
-        path.parent()?.to_path_buf()
-    };
-    for _ in 0..4 {
-        if has_game_data(&dir) {
-            return Some(strip_verbatim_prefix(&dir));
-        }
-        let parent = dir.parent()?.to_path_buf();
-        if parent == dir {
-            break;
-        }
-        dir = parent;
-    }
-    None
+    walk_up_4(path, has_game_data).map(|d| strip_verbatim_prefix(&d))
 }
 
 fn roots_from_vodka_launcher_config() -> (Option<PathBuf>, Option<PathBuf>) {

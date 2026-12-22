@@ -609,68 +609,7 @@ impl<'de, 'a> Visitor<'de> for BlocksVisitor<'a> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         let out = self.out;
-        while seq.next_element_seed(BlockSeed { out: &mut *out })?.is_some() {}
-        Ok(())
-    }
-
-    fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
-    fn visit_none<E>(self) -> Result<(), E> { Ok(()) }
-    fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
-    fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
-    fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
-    fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
-    fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
-}
-
-struct BlockSeed<'a> {
-    out: &'a mut DecodedSaveCollectibles,
-}
-
-impl<'de, 'a> DeserializeSeed<'de> for BlockSeed<'a> {
-    type Value = ();
-
-    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_any(BlockVisitor { out: self.out })
-    }
-}
-
-struct BlockVisitor<'a> {
-    out: &'a mut DecodedSaveCollectibles,
-}
-
-impl<'de, 'a> Visitor<'de> for BlockVisitor<'a> {
-    type Value = ();
-
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("a save block")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let out = self.out;
-        while let Some(key) = map.next_key::<String>()? {
-            if key_eq(&key, SEC_STATS) {
-                map.next_value_seed(StatsSeed { out: &mut *out })?;
-            } else if key_eq(&key, SEC_COLLECTIBLES) {
-                let sec: Value = map.next_value()?;
-                extract_collectibles_section(&sec, out);
-            } else if key_eq(&key, SEC_DISCOVERY) {
-                let payload: Value = map.next_value()?;
-                extract_discovery_payload(&payload, &mut out.discovery_found);
-            } else if key_eq(&key, SEC_ENTERPRISES) {
-                let payload: Value = map.next_value()?;
-                extract_gang_cleared_payload(&payload, &mut out.gang_cleared);
-            } else if key_eq(&key, SEC_DISCOVERABLE) {
-                let payload: Value = map.next_value()?;
-                extract_discovered_vehicles_payload(&payload, &mut out.discovered_vehicles);
-            } else if key_eq(&key, SEC_SCRIPT_FENCE) {
-                let fence: Value = map.next_value()?;
-                extract_script_fence_payload(&fence, &mut out.wishlist);
-            } else if key_eq(&key, "7a47cb05") || key_eq(&key, "24d043f2") {
-                map.next_value_seed(WrapperSeed { out: &mut *out })?;
-            } else {
-                let _ = map.next_value::<IgnoredAny>()?;
-            }
-        }
+        while seq.next_element_seed(WrapperSeed { out: &mut *out })?.is_some() {}
         Ok(())
     }
 
@@ -708,6 +647,8 @@ impl<'de, 'a> Visitor<'de> for WrapperVisitor<'a> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         let out = self.out;
+        let mut block_name: Option<String> = None;
+        let mut block_data: Option<Value> = None;
         while let Some(key) = map.next_key::<String>()? {
             if key_eq(&key, SEC_STATS) {
                 map.next_value_seed(StatsSeed { out: &mut *out })?;
@@ -728,8 +669,21 @@ impl<'de, 'a> Visitor<'de> for WrapperVisitor<'a> {
                 extract_script_fence_payload(&fence, &mut out.wishlist);
             } else if key_eq(&key, "7a47cb05") || key_eq(&key, "24d043f2") {
                 map.next_value_seed(WrapperSeed { out: &mut *out })?;
+            } else if key.eq_ignore_ascii_case("Name") {
+                block_name = map.next_value::<Value>()?.as_str().map(str::to_string);
+            } else if key.eq_ignore_ascii_case("Data") {
+                block_data = Some(map.next_value::<Value>()?);
             } else {
                 let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        if let (Some(name), Some(payload)) = (block_name.as_deref(), block_data.as_ref()) {
+            if key_eq(name, SEC_DISCOVERY) {
+                extract_discovery_payload(payload, &mut out.discovery_found);
+            } else if key_eq(name, SEC_ENTERPRISES) {
+                extract_gang_cleared_payload(payload, &mut out.gang_cleared);
+            } else if key_eq(name, SEC_DISCOVERABLE) {
+                extract_discovered_vehicles_payload(payload, &mut out.discovered_vehicles);
             }
         }
         Ok(())
@@ -833,6 +787,10 @@ impl<'de, 'a> Visitor<'de> for StatsVisitor<'a> {
         Ok(())
     }
 
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(IgnoredAny) = seq.next_element()? {}
+        Ok(())
+    }
     fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
     fn visit_none<E>(self) -> Result<(), E> { Ok(()) }
     fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
@@ -879,6 +837,10 @@ impl<'de> Visitor<'de> for StatsTableVisitor {
         Ok(table)
     }
 
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<StatsTable, A::Error> {
+        while let Some(IgnoredAny) = seq.next_element()? {}
+        Ok(StatsTable::default())
+    }
     fn visit_unit<E>(self) -> Result<StatsTable, E> { Ok(StatsTable::default()) }
     fn visit_none<E>(self) -> Result<StatsTable, E> { Ok(StatsTable::default()) }
     fn visit_bool<E>(self, _: bool) -> Result<StatsTable, E> { Ok(StatsTable::default()) }
@@ -970,6 +932,10 @@ impl<'de> Visitor<'de> for HashValVisitor {
         }
         Ok(out)
     }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<u32, A::Error> {
+        while let Some(IgnoredAny) = seq.next_element()? {}
+        Ok(0)
+    }
     fn visit_unit<E>(self) -> Result<u32, E> { Ok(0) }
     fn visit_none<E>(self) -> Result<u32, E> { Ok(0) }
     fn visit_bool<E>(self, _: bool) -> Result<u32, E> { Ok(0) }
@@ -1057,6 +1023,10 @@ impl<'de> Visitor<'de> for IndexElemVisitor {
             }
         }
         Ok(out)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<u64, A::Error> {
+        while let Some(IgnoredAny) = seq.next_element()? {}
+        Ok(u64::MAX)
     }
     fn visit_unit<E>(self) -> Result<u64, E> { Ok(u64::MAX) }
     fn visit_none<E>(self) -> Result<u64, E> { Ok(u64::MAX) }
@@ -1146,12 +1116,34 @@ impl<'de> Visitor<'de> for NonzeroElemVisitor {
         }
         Ok(out)
     }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        while let Some(IgnoredAny) = seq.next_element()? {}
+        Ok(false)
+    }
     fn visit_unit<E>(self) -> Result<bool, E> { Ok(false) }
     fn visit_none<E>(self) -> Result<bool, E> { Ok(false) }
     fn visit_str<E>(self, _: &str) -> Result<bool, E> { Ok(false) }
 }
 #[cfg(test)]
 fn extract_save_sections(doc: &Value, completion_pct: f32) -> DecodedSaveCollectibles {
+    let mut out = DecodedSaveCollectibles {
+        completion_pct,
+        ..Default::default()
+    };
+    let bytes = serde_json::to_vec(doc).unwrap();
+    let mut de = serde_json::Deserializer::from_slice(&bytes);
+    SaveRootSeed { out: &mut out }
+        .deserialize(&mut de)
+        .expect("streaming SaveRootSeed must parse test save");
+    if out.wishlist.delivered_models.len() >= crate::data::RANDY_WISHLIST_MODELS.len() {
+        out.wishlist.completed = true;
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn extract_save_sections_value(doc: &Value, completion_pct: f32) -> DecodedSaveCollectibles {
     let mut out = DecodedSaveCollectibles {
         completion_pct,
         ..Default::default()
@@ -1654,11 +1646,10 @@ fn nearest_marker_key(
     gy: f64,
     max_dist: f64,
 ) -> Option<String> {
+    let cat = categories.iter().find(|c| c.key == want_kind)?;
     let mut best: Option<(f64, &str)> = None;
-    for m in markers {
-        if categories[m.cat_idx].key != want_kind {
-            continue;
-        }
+    for &idx in &cat.marker_indices {
+        let m = &markers[idx];
         let d = (m.game_x - gx).hypot(m.game_y - gy);
         if d <= max_dist && best.map_or(true, |(bd, _)| d < bd) {
             best = Some((d, m.key.as_str()));
@@ -2187,9 +2178,10 @@ fn markers_named(markers: &[Marker], categories: &[Category], kinds: &[&str], na
     if want.is_empty() {
         return Vec::new();
     }
-    markers
+    categories
         .iter()
-        .filter(|m| kinds.contains(&categories[m.cat_idx].key.as_str()))
+        .filter(|c| kinds.contains(&c.key.as_str()))
+        .flat_map(|c| c.marker_indices.iter().map(|&i| &markers[i]))
         .filter(|m| {
             name_key(&m.name) == want
                 || (allow_prefix && m.name.rsplit_once(": ").is_some_and(|(_, tail)| name_key(tail) == want))
@@ -2340,6 +2332,10 @@ fn card_key_candidate_hashes(cat_key: &str, marker_key: &str) -> Vec<u32> {
     let team = match cat_key {
         "native_cards_jack_of_hearts" => "joh",
         "native_cards_nine1nine" => "n1n",
+        "native_cards_ed_comics" => "eduni",
+        "native_cards_top_hooker" => "hooker",
+        "native_cards_backyard_wrestling" => "bywrestling",
+        "native_cards_club_futbol" => "clubfutbol",
         other => other.strip_prefix("native_cards_").unwrap_or(other),
     };
     let rest = marker_key
@@ -3193,6 +3189,7 @@ mod tests {
                     "$0x50983a95": [0x88b7a27fu32, 0x3cc7fbb1u32],
                     "$0x592f1d24": [0u32, 0x11111111u32],
                     "$0xe93457ea": [0xdcf9647du32, 0x5b5eeffeu32],
+                    "$0xdeadbeef": [1, 2, 3],
                     "$0x00000001": {
                         "$0x92f37a48": {"$content": "int_array", "$data": [0u32, 1u32]},
                         "$0x4d20ff5b": {"$content": "int_array", "$data": [0u32, 1u32]},

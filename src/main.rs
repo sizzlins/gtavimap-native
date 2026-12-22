@@ -857,7 +857,6 @@ struct AppState {
     live: LiveTracker,
     follow_player: bool,
     auto_followed_session: bool,
-    show_follow_tip: bool,
     install_targets: TargetReport,
     update_slot: Arc<Mutex<Option<String>>>,
     pending_update: Option<String>,
@@ -1223,18 +1222,64 @@ impl AppState {
         self.invalidate();
     }
 
+    fn on_map_overlay_with(&self, x: i32, y: i32, measurer: &dyn TextMeasurer) -> bool {
+        if self
+            .map_buttons()
+            .iter()
+            .any(|&b| !(self.progress.hide_star && b.id == BTN_GITHUB_STAR) && hit_rect(b, x, y))
+        {
+            return true;
+        }
+        if self
+            .tip_rect
+            .is_some_and(|(l, t, r, b)| x >= l && x <= r && y >= t && y <= b)
+        {
+            return true;
+        }
+        if self.pending_bulk_action.is_some() {
+            return true;
+        }
+        self.prompt_layout(measurer)
+            .iter()
+            .any(|c| c.rect.contains(x, y))
+    }
+
+    fn on_map_overlay(&self, x: i32, y: i32) -> bool {
+        let hdc = unsafe { GetDC(self.hwnd) };
+        let measurer = GdiMeasurer {
+            hdc,
+            font_bold: self.font_bold,
+            font_small: self.font_small,
+        };
+        let hit = self.on_map_overlay_with(x, y, &measurer);
+        if !hdc.is_null() {
+            unsafe {
+                ReleaseDC(self.hwnd, hdc);
+            }
+        }
+        hit
+    }
+
     /// Recompute the marker ahead of the player; returns true when it changed.
     fn update_aimed(&mut self) -> bool {
         let next = match (&self.live.player, self.progress.auto_open && self.follow_player) {
             (Some(p), true) => {
-                let pts = self.data.markers.iter().enumerate().filter_map(|(i, m)| {
-                    let cat = &self.data.categories[m.cat_idx];
-                    let hidden = self.progress.hide_collected
-                        && self.progress.found.contains(&m.key)
-                        && !is_permanent_category(cat);
-                    (self.enabled_cats.contains(&cat.key) && !hidden)
-                        .then_some((i, m.game_x, m.game_y))
-                });
+                let markers = &self.data.markers;
+                let found = &self.progress.found;
+                let hide = self.progress.hide_collected;
+                let pts = self
+                    .data
+                    .categories
+                    .iter()
+                    .filter(|cat| self.enabled_cats.contains(&cat.key))
+                    .flat_map(|cat| {
+                        let perm = is_permanent_category(cat);
+                        cat.marker_indices.iter().filter_map(move |&i| {
+                            let m = &markers[i];
+                            let hidden = hide && !perm && found.contains(&m.key);
+                            (!hidden).then_some((i, m.game_x, m.game_y))
+                        })
+                    });
                 let (fx, fy) = self.aim_dir(p);
                 aimed_point(pts, p.x, p.y, fx, fy, 500.0, 15.0)
             }
@@ -1271,7 +1316,7 @@ impl AppState {
 
     /// Double-click on the map: send waypoint coordinates via `gtavimap_route.asi`
     /// (preferred, no script hot-reload) or fall back to `gtavimap_waypoint.luau`.
-    fn set_waypoint(&mut self, gx: f64, gy: f64) {
+    fn set_waypoint(&mut self, gx: f64, gy: f64) -> bool {
         let plugin = self.live.route_plugin_installed();
         let script_path = if plugin {
             None
@@ -1290,17 +1335,22 @@ impl AppState {
             self.loading_msg =
                 "Waypoint needs gtavimap_route.asi in your runner's plugins folder".into();
             self.invalidate();
-            return;
+            return false;
         };
-        match res {
+        let ok = match res {
             Ok(via) => {
                 self.save_progress();
                 self.loading_msg =
                     format!("Waypoint requested at ({:.0}, {:.0}) via {via}", gx, gy);
+                true
             }
-            Err(e) => self.loading_msg = format!("Waypoint write failed: {e}"),
-        }
+            Err(e) => {
+                self.loading_msg = format!("Waypoint write failed: {e}");
+                false
+            }
+        };
         self.invalidate();
+        ok
     }
 
     /// Delete key: drop the app pin and clear the in-game waypoint.
@@ -1428,7 +1478,10 @@ impl AppState {
         self.progress.waypoint = self.waypoints.waypoint();
         // Parked keys (categories missing from the current upstream data) stay
         // in progress.json so a partial or renamed dataset never erases them.
-        self.progress.store_enabled_categories(&self.enabled_cats, &self.parked_cats);
+        // Before first data load populates defaults, leave enabled_categories as None.
+        if !self.enabled_cats_unset {
+            self.progress.store_enabled_categories(&self.enabled_cats, &self.parked_cats);
+        }
         self.progress.store_camera(self.cam.center_u, self.cam.center_v, self.cam.zoom);
         if let Err(e) = self.progress.save(&self.progress_path) {
             self.loading_msg = format!("Progress save failed: {e}");
@@ -1501,10 +1554,13 @@ impl AppState {
         let Some(ref w) = self.live.mod_wishlist else {
             return Vec::new();
         };
-        let delivered: HashSet<String> = self.wishlist_delivered_models().into_iter().collect();
         w.cars
             .iter()
-            .filter(|c| !self.wishlist_snoozed.contains(&c.model) && !delivered.contains(&c.model))
+            .filter(|c| {
+                !self.wishlist_snoozed.contains(&c.model)
+                    && !self.wishlist_save.delivered_models.contains(&c.model)
+                    && !w.delivered_models.contains(&c.model)
+            })
             .cloned()
             .collect()
     }
@@ -1688,7 +1744,7 @@ impl AppState {
     }
 
     fn apply_update_checked(&mut self) {
-        if let Some(tag) = self.update_slot.lock().unwrap().take() {
+        if let Some(tag) = self.update_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
             self.pending_update = Some(tag);
             self.invalidate();
         }
@@ -1717,14 +1773,12 @@ impl AppState {
     }
 
     fn dismiss_follow_tip(&mut self) {
-        if self.show_follow_tip || self.tip_step.is_some() {
-            let step = self.tip_step;
-            self.show_follow_tip = false;
+        if let Some(step) = self.tip_step {
             self.progress.seen_follow_tip = true;
-            if step.is_some_and(|s| s >= TIP_WAYPOINT) {
+            if step >= TIP_WAYPOINT {
                 self.progress.seen_tips_v2 = true;
             }
-            if step.is_some_and(|s| s == TIP_STAR_REMINDER || s == TIP_STAR_THANKS_2ND) {
+            if step == TIP_STAR_REMINDER || step == TIP_STAR_THANKS_2ND {
                 self.progress.seen_star_reminder = true;
             }
             self.tip_step = None;
@@ -1735,13 +1789,12 @@ impl AppState {
     }
 
     fn active_tip_step(&self) -> Option<u8> {
-        self.tip_step.or_else(|| self.show_follow_tip.then_some(TIP_FOLLOW))
+        self.tip_step
     }
 
     fn click_github_star(&mut self) -> ClickAction {
         let was_reminder = self.tip_step == Some(TIP_STAR_REMINDER);
         self.progress.github_starred = true;
-        self.show_follow_tip = false;
         self.progress.seen_follow_tip = true;
         self.progress.seen_tips_v2 = true;
         if was_reminder || self.progress.open_count >= 2 {
@@ -1769,7 +1822,6 @@ impl AppState {
         }
         match step {
             TIP_FOLLOW => {
-                self.show_follow_tip = false;
                 self.progress.seen_follow_tip = true;
                 self.tip_step = if self.progress.seen_tips_v2 { None } else { Some(TIP_WAYPOINT) };
                 self.tip_rect = None;
@@ -1938,7 +1990,7 @@ impl AppState {
     }
 
     fn apply_loaded_data(&mut self) {
-        let taken = self.pending_data.lock().unwrap().take();
+        let taken = self.pending_data.lock().unwrap_or_else(|e| e.into_inner()).take();
         let Some(res) = taken else { return };
         self.data_load_in_flight = false;
         self.data_loaded_at = Some(Instant::now());
@@ -1981,8 +2033,13 @@ impl AppState {
                 if self.enabled_cats_unset {
                     self.enable_collectibles_only();
                     self.enabled_cats_unset = false;
+                    progress_dirty = true;
                 }
                 self.rebuild_list_rows();
+                if self.data_force_refresh {
+                    self.last_synced_save = None;
+                    self.save_sync_failed = None;
+                }
                 self.start_save_bridge_init();
                 if progress_dirty {
                     self.save_progress();
@@ -2056,8 +2113,8 @@ impl AppState {
         {
             return;
         }
-        let bridge = self.save_bridge.lock().unwrap().clone();
-        let params = self.save_crypto.lock().unwrap().clone();
+        let bridge = self.save_bridge.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let params = self.save_crypto.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let (Some(bridge), Some(params)) = (bridge, params) else {
             return;
         };
@@ -2097,7 +2154,7 @@ impl AppState {
 
     fn apply_save_sync(&mut self) {
         self.save_sync_in_flight = false;
-        let Some(outcome) = self.pending_save_sync.lock().unwrap().take() else {
+        let Some(outcome) = self.pending_save_sync.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
         if !self.wishlist_save_ready {
@@ -2172,7 +2229,7 @@ impl AppState {
         if !self.live.mod_done_dirty {
             return;
         }
-        let Some(bridge) = self.save_bridge.lock().unwrap().clone() else { return };
+        let Some(bridge) = self.save_bridge.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
         self.live.mod_done_dirty = false;
         let added = self
             .progress.found
@@ -2191,7 +2248,7 @@ impl AppState {
         if !self.live.live_found_dirty && self.live.pending_pickups.is_empty() {
             return;
         }
-        let bridge = self.save_bridge.lock().unwrap().clone();
+        let bridge = self.save_bridge.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut added = 0usize;
         let mut last_name: Option<String> = None;
         let mut exact_added_hashes: HashSet<u32> = HashSet::new();
@@ -3833,8 +3890,10 @@ impl TextMeasurer for GdiMeasurer {
             return 0;
         }
         unsafe {
-            SelectObject(self.hdc, font);
-            measure_wrapped_height(self.hdc, text, max_w)
+            let old = SelectObject(self.hdc, font);
+            let h = measure_wrapped_height(self.hdc, text, max_w);
+            SelectObject(self.hdc, old);
+            h
         }
     }
 }
@@ -4434,8 +4493,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     return DefWindowProcW(hwnd, msg, wparam, lparam);
                 };
                 state.progress.found.clear_undo();
-                let on_btn = state.map_buttons().iter().any(|&b| hit_rect(b, x, y));
-                if x >= state.sidebar_w() && !on_btn && y < state.win_h - state.status_height() {
+                let on_overlay = state.on_map_overlay(x, y);
+                if x >= state.sidebar_w() && !on_overlay && y < state.win_h - state.status_height() {
                     state.dragging = true;
                     state.drag_moved = false;
                     state.drag_start_x = x;
@@ -4522,7 +4581,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             {
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     update_approved = state.update_install_approved;
-                    if state.show_follow_tip || state.tip_step.is_some() {
+                    if state.tip_step.is_some() {
                         state.progress.seen_follow_tip = true;
                         state.progress.seen_tips_v2 = true;
                         if matches!(state.tip_step, Some(TIP_STAR_REMINDER | TIP_STAR_THANKS_2ND)) {
@@ -4672,7 +4731,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         dirty = true;
                     }
                     if state.active_tip_step() == Some(TIP_FOLLOW) {
-                        state.show_follow_tip = false;
                         state.progress.seen_follow_tip = true;
                         state.tip_step = if state.progress.seen_tips_v2 { None } else { Some(TIP_WAYPOINT) };
                         state.tip_rect = None;
@@ -4763,8 +4821,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_LBUTTONDBLCLK => {
             let x = loword_i16(lparam);
             let y = hiword_i16(lparam);
-            let on_btn = state.map_buttons().iter().any(|&b| hit_rect(b, x, y));
-            if x >= state.sidebar_w() && y < state.win_h - state.status_height() && !on_btn {
+            let on_overlay = state.on_map_overlay(x, y);
+            if x >= state.sidebar_w() && y < state.win_h - state.status_height() && !on_overlay {
                 // The first click of a double-click toggled a marker; undo it.
                 if state.progress.found.undo().is_some() {
                     state.recompute_found_counts();
@@ -5051,9 +5109,10 @@ unsafe extern "system" fn wishlist_wnd_proc(
                     let idx = ((y - hdr_h) / row_h) as usize;
                     let cars = state.visible_wishlist_cars();
                     if let Some(car) = cars.get(idx) {
-                        state.set_waypoint(car.x, car.y);
-                        state.loading_msg = format!("Route set to {} ({}m {})", car.name, car.dist_m, car.dir);
-                        state.invalidate();
+                        if state.set_waypoint(car.x, car.y) {
+                            state.loading_msg = format!("Route set to {} ({}m {})", car.name, car.dist_m, car.dir);
+                            state.invalidate();
+                        }
                     }
                 }
             }
@@ -5415,7 +5474,6 @@ fn main() {
         live: LiveTracker::with_config(startup_watch_exe, startup_runner),
         follow_player: false,
         auto_followed_session: false,
-        show_follow_tip: false,
         install_targets: TargetReport::default(),
         update_slot: Arc::clone(&update_slot),
         pending_update: None,
@@ -5488,7 +5546,6 @@ fn main() {
         state.progress.seen_star_reminder,
         state.progress.hide_star,
     );
-    state.show_follow_tip = state.tip_step == Some(TIP_FOLLOW);
     state.was_game_running = state.live.game_running;
     state.refresh_install_prompt();
     state.push_wishlist_cfg();
@@ -6207,7 +6264,6 @@ mod state_tests {
             live: LiveTracker::new(),
             follow_player: false,
             auto_followed_session: false,
-            show_follow_tip: false,
             install_targets: TargetReport::default(),
             update_slot: Arc::new(Mutex::new(None)),
             pending_update: None,
@@ -7090,7 +7146,7 @@ mod state_tests {
         st.cam.center_v = 0.6;
         st.cam.zoom = 12.5;
         st.progress.seen_follow_tip = true;
-        st.show_follow_tip = true;
+        st.tip_step = Some(TIP_FOLLOW);
         st.progress.custom_pins = vec![CustomPin { u: 0.1, v: 0.2, label: "Pin 1".into() }];
         st.progress.auto_open = true;
         st.progress.aim_with_player = true;
@@ -7127,16 +7183,48 @@ mod state_tests {
         let (p, _) = UserProgress::load(&st.progress_path);
         assert!(p.found.contains("blocked"));
 
-        st.show_follow_tip = true;
+        st.tip_step = Some(TIP_FOLLOW);
         st.progress.seen_follow_tip = false;
         st.save_progress();
         st.dismiss_follow_tip();
-        assert!(!st.show_follow_tip && st.progress.seen_follow_tip);
+        assert!(st.tip_step.is_none() && st.progress.seen_follow_tip);
         let (p, _) = UserProgress::load(&st.progress_path);
         assert!(p.seen_follow_tip);
 
+        // Startup save_progress before data load must keep enabled_categories as None.
+        let unset_path = st.progress_path.with_file_name("unset_progress.json");
+        let _ = std::fs::remove_file(&unset_path);
+        let mut fresh = test_state("unset_progress");
+        fresh.progress_path = unset_path.clone();
+        fresh.enabled_cats.clear();
+        fresh.enabled_cats_unset = true;
+        fresh.progress.enabled_categories = None;
+        fresh.save_progress();
+        let (reloaded, _) = UserProgress::load(&unset_path);
+        assert!(
+            reloaded.enabled_categories.is_none(),
+            "startup save before data load must not persist empty enabled_categories"
+        );
+        let _ = std::fs::remove_file(&unset_path);
+
+        // Prompt cards, tip cards, and visible map buttons block map drags/double-clicks.
+        let mut ov = test_state("overlay_hit");
+        ov.pending_update = Some("0.9.0".into());
+        let stub = StubMeasurer;
+        let cards = ov.prompt_layout(&stub);
+        let r = cards[0].rect;
+        assert!(ov.on_map_overlay_with(r.x + 10, r.y + 10, &stub));
+        ov.pending_update = None;
+        ov.tip_rect = Some((350, 120, 500, 180));
+        assert!(ov.on_map_overlay_with(400, 150, &stub));
+        ov.tip_rect = None;
+        let star = ov.map_buttons().into_iter().find(|b| b.id == BTN_GITHUB_STAR).unwrap();
+        ov.progress.hide_star = false;
+        assert!(ov.on_map_overlay_with(star.x + 2, star.y + 2, &stub));
+        ov.progress.hide_star = true;
+        assert!(!ov.on_map_overlay_with(star.x + 2, star.y + 2, &stub));
+
         // Multi-step onboarding tour: Follow -> Waypoint -> Fastest GPS -> Star -> Thanks.
-        st.show_follow_tip = true;
         st.progress.seen_follow_tip = false;
         st.progress.seen_tips_v2 = false;
         st.progress.github_starred = false;
@@ -7848,7 +7936,7 @@ mod state_tests {
         st.hovered_marker = Some(0);
         st.aimed_marker = Some(1);
         st.selected_marker = Some(0);
-        st.show_follow_tip = true;
+        st.tip_step = Some(TIP_FOLLOW);
         st.progress.custom_pins = vec![
             CustomPin { u: 0.4, v: 0.4, label: "Pin 1".into() },
             CustomPin { u: 0.6, v: 0.6, label: "Pin 2".into() },
@@ -7874,6 +7962,7 @@ mod state_tests {
                 asi_path: PathBuf::from(r"C:\Runner\plugins\gtavimap_route.asi"),
                 needs_sync: true,
                 needs_asi: true,
+                mod_dll_present: false,
             }],
         };
         st.progress.wishlist_radar_prompted = false;

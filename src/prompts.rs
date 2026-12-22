@@ -85,8 +85,6 @@ pub struct PromptCard {
     pub gap: i32,
     pub title_h: i32,
     pub body_h: i32,
-    pub btn_h: i32,
-    pub btn_y: i32,
     pub buttons: Vec<PromptButton>,
 }
 
@@ -185,8 +183,6 @@ impl Draft {
             gap: self.gap,
             title_h: self.title_h,
             body_h: self.body_h,
-            btn_h: self.btn_h,
-            btn_y,
             buttons: vec![yes, no],
         }
     }
