@@ -25,10 +25,7 @@ use data::{
 };
 use http::HttpClient;
 use live::{ram_category_matches, LivePlayer, LiveTracker, LiveWishlistCar};
-use prompts::{
-    BulkChoice, InstallFacts, PromptAction, PromptCard, PromptInputs, PromptOutcome,
-    TextMeasurer,
-};
+use prompts::{BulkChoice, PromptAction, PromptCard, PromptOutcome};
 use render::{rgb_to_colorref, PixelCanvas};
 use runner::TargetReport;
 use save::{
@@ -861,7 +858,7 @@ struct AppState {
     update_slot: Arc<Mutex<Option<String>>>,
     pending_update: Option<String>,
     update_install_approved: bool,
-    pending_bulk_action: Option<u32>,
+    pending_bulk_action: Option<BulkChoice>,
     was_game_running: bool,
     tip_step: Option<u8>,
     tip_rect: Option<(i32, i32, i32, i32)>,
@@ -1222,7 +1219,7 @@ impl AppState {
         self.invalidate();
     }
 
-    fn on_map_overlay_with(&self, x: i32, y: i32, measurer: &dyn TextMeasurer) -> bool {
+    fn is_overlay_hit(&self, cards: &[PromptCard], x: i32, y: i32) -> bool {
         if self
             .map_buttons()
             .iter()
@@ -1232,32 +1229,33 @@ impl AppState {
         }
         if self
             .tip_rect
-            .is_some_and(|(l, t, r, b)| x >= l && x <= r && y >= t && y <= b)
+            .is_some_and(|(l, t, r, b)| x >= l && x < r && y >= t && y < b)
         {
             return true;
         }
-        if self.pending_bulk_action.is_some() {
-            return true;
-        }
-        self.prompt_layout(measurer)
-            .iter()
-            .any(|c| c.rect.contains(x, y))
+        self.pending_bulk_action.is_some() || cards.iter().any(|c| c.rect.contains(x, y))
     }
 
     fn on_map_overlay(&self, x: i32, y: i32) -> bool {
-        let hdc = unsafe { GetDC(self.hwnd) };
-        let measurer = GdiMeasurer {
-            hdc,
-            font_bold: self.font_bold,
-            font_small: self.font_small,
-        };
-        let hit = self.on_map_overlay_with(x, y, &measurer);
-        if !hdc.is_null() {
-            unsafe {
-                ReleaseDC(self.hwnd, hdc);
-            }
+        let cards = self.prompt_layout_gdi();
+        self.is_overlay_hit(&cards, x, y)
+    }
+
+    fn handle_lbutton_down(&mut self, x: i32, y: i32) -> (bool, ClickAction) {
+        self.progress.found.clear_undo();
+        let cards = self.prompt_layout_gdi();
+        let on_overlay = self.is_overlay_hit(&cards, x, y);
+        if x >= self.sidebar_w() && !on_overlay && y < self.win_h - self.status_height() {
+            self.dragging = true;
+            self.drag_moved = false;
+            self.drag_start_x = x;
+            self.drag_start_y = y;
+            self.drag_last_x = x;
+            self.drag_last_y = y;
+            (true, ClickAction::None)
+        } else {
+            (false, self.handle_click_with_cards(x, y, false, &cards))
         }
-        hit
     }
 
     /// Recompute the marker ahead of the player; returns true when it changed.
@@ -1517,31 +1515,35 @@ impl AppState {
             .unwrap_or(self.scaled(8))
     }
 
-    fn prompt_layout(&self, measurer: &dyn TextMeasurer) -> Vec<PromptCard> {
-        let install = (!self.install_targets.is_empty()).then(|| InstallFacts {
-            places: self.install_targets.places(),
-            need_sync: self.install_targets.need_sync(),
-            need_asi: self.install_targets.need_asi(),
-        });
-        let bulk_choice = self.pending_bulk_action.map(|act| match act {
-            BTN_COLLECTIBLES => BulkChoice::Collectibles,
-            BTN_ALL => BulkChoice::All,
-            _ => BulkChoice::None,
-        });
-        let (mx, my, mw, mh) = self.map_rect();
-        let inputs = PromptInputs {
-            install: install.as_ref(),
-            update_tag: self.pending_update.as_deref(),
-            wishlist_prompt: self.should_show_wishlist_prompt(),
-            bulk_choice,
-            map_x: mx,
-            map_y: my,
-            map_w: mw,
-            map_h: mh,
-            toolbar_bottom: self.prompt_toolbar_bottom(),
-            scale: self.progress.text_scale * self.dpi_scale,
-        };
-        prompts::layout(&inputs, measurer)
+    fn prompt_layout(&self, measure: impl FnMut(&str, i32, bool) -> i32) -> Vec<PromptCard> {
+        prompts::layout(
+            Some(&self.install_targets),
+            self.pending_update.as_deref(),
+            self.should_show_wishlist_prompt(),
+            self.pending_bulk_action,
+            self.map_rect(),
+            self.prompt_toolbar_bottom(),
+            self.progress.text_scale * self.dpi_scale,
+            measure,
+        )
+    }
+
+    fn prompt_layout_for_dc(&self, hdc: HDC) -> Vec<PromptCard> {
+        let (fb, fs) = (self.font_bold, self.font_small);
+        self.prompt_layout(|text, max_w, bold| unsafe {
+            measure_gdi_wrapped(hdc, fb, fs, text, max_w, bold)
+        })
+    }
+
+    fn prompt_layout_gdi(&self) -> Vec<PromptCard> {
+        let hdc = unsafe { GetDC(self.hwnd) };
+        let cards = self.prompt_layout_for_dc(hdc);
+        if !hdc.is_null() {
+            unsafe {
+                ReleaseDC(self.hwnd, hdc);
+            }
+        }
+        cards
     }
     fn should_show_wishlist_prompt(&self) -> bool {
         self.wishlist_save_ready && !self.progress.wishlist_radar_prompted && !self.wishlist_completed()
@@ -2595,65 +2597,39 @@ impl AppState {
         (self.collectible_found, self.collectible_total)
     }
 
-    fn clear_bulk_confirm(&mut self) {
+    fn apply_bulk_category_action(&mut self, choice: BulkChoice) {
         self.pending_bulk_action = None;
-    }
-
-    fn apply_bulk_category_action(&mut self, btn_id: u32) {
-        self.clear_bulk_confirm();
         self.parked_cats.clear();
-        match btn_id {
-            BTN_COLLECTIBLES => {
-                self.prev_enabled_cats = Some(self.enabled_cats.clone());
-                self.enable_collectibles_only();
-                self.enabled_cats_unset = false;
+        self.prev_enabled_cats = Some(self.enabled_cats.clone());
+        match choice {
+            BulkChoice::Collectibles => self.enable_collectibles_only(),
+            BulkChoice::All => {
+                self.enabled_cats = self.data.categories.iter().map(|c| c.key.clone()).collect();
             }
-            BTN_ALL => {
-                self.prev_enabled_cats = Some(self.enabled_cats.clone());
-                self.enabled_cats =
-                    self.data.categories.iter().map(|c| c.key.clone()).collect();
-                self.enabled_cats_unset = false;
-            }
-            BTN_NONE => {
-                self.prev_enabled_cats = Some(self.enabled_cats.clone());
-                self.enabled_cats.clear();
-                self.enabled_cats_unset = false;
-            }
-            _ => return,
+            BulkChoice::None => self.enabled_cats.clear(),
         }
+        self.enabled_cats_unset = false;
         self.save_progress();
         self.invalidate();
     }
 
     fn handle_click(&mut self, x: i32, y: i32, right_click: bool) -> ClickAction {
-        let hdc = unsafe { GetDC(self.hwnd) };
-        let measurer = GdiMeasurer {
-            hdc,
-            font_bold: self.font_bold,
-            font_small: self.font_small,
-        };
-        let action = self.handle_click_with(x, y, right_click, &measurer);
-        if !hdc.is_null() {
-            unsafe {
-                ReleaseDC(self.hwnd, hdc);
-            }
-        }
-        action
+        let cards = self.prompt_layout_gdi();
+        self.handle_click_with_cards(x, y, right_click, &cards)
     }
 
-    fn handle_click_with(
+    fn handle_click_with_cards(
         &mut self,
         x: i32,
         y: i32,
         right_click: bool,
-        measurer: &dyn TextMeasurer,
+        cards: &[PromptCard],
     ) -> ClickAction {
-        let cards = self.prompt_layout(measurer);
-        match prompts::hit_test(&cards, x, y, right_click) {
+        match prompts::hit_test(cards, x, y, right_click) {
             PromptOutcome::PassThrough => {}
             PromptOutcome::Swallow => return ClickAction::None,
             PromptOutcome::DismissBulk => {
-                self.clear_bulk_confirm();
+                self.pending_bulk_action = None;
                 self.invalidate();
                 return ClickAction::None;
             }
@@ -2665,15 +2641,12 @@ impl AppState {
                     PromptAction::DeclineUpdate => self.decline_update(),
                     PromptAction::EnableWishlist => self.set_wishlist_radar_enabled(true),
                     PromptAction::DisableWishlist => self.set_wishlist_radar_enabled(false),
-                    PromptAction::ConfirmBulk => {
-                        if let Some(act) = self.pending_bulk_action {
-                            self.apply_bulk_category_action(act);
-                        }
-                    }
+                    PromptAction::ConfirmBulk(choice) => self.apply_bulk_category_action(choice),
                 }
                 return ClickAction::None;
             }
-        }        if self.active_tip_step().is_some() {
+        }
+        if self.tip_step.is_some() {
             let inside = !right_click
                 && self
                     .tip_rect
@@ -2735,7 +2708,11 @@ impl AppState {
                     if hit_rect(b, x, y) {
                         match b.id {
                             BTN_COLLECTIBLES | BTN_ALL | BTN_NONE => {
-                                self.pending_bulk_action = Some(b.id);
+                                self.pending_bulk_action = Some(match b.id {
+                                    BTN_COLLECTIBLES => BulkChoice::Collectibles,
+                                    BTN_ALL => BulkChoice::All,
+                                    _ => BulkChoice::None,
+                                });
                                 self.invalidate();
                                 return ClickAction::None;
                             }
@@ -3106,12 +3083,7 @@ impl AppState {
             }
 
             // 2b. Consent cards (install, update, Wish List, bulk confirm) share one layout with clicks.
-            let prompt_measurer = GdiMeasurer {
-                hdc: mem_dc,
-                font_bold: self.font_bold,
-                font_small: self.font_small,
-            };
-            for card in self.prompt_layout(&prompt_measurer) {
+            for card in self.prompt_layout_for_dc(mem_dc) {
                 draw_prompt_card(mem_dc, self.font_bold, self.font_small, &card);
                 for button in &card.buttons {
                     let rect = BtnRect {
@@ -3874,28 +3846,25 @@ unsafe fn draw_text_wrapped(hdc: HDC, s: &str, l: i32, t: i32, r: i32, b: i32) {
     DrawTextW(hdc, w.as_ptr(), -1, &mut rc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
 }
 
-struct GdiMeasurer {
+unsafe fn measure_gdi_wrapped(
     hdc: HDC,
     font_bold: HFONT,
     font_small: HFONT,
-}
-
-impl TextMeasurer for GdiMeasurer {
-    fn wrapped_height(&self, text: &str, max_w: i32, bold: bool) -> i32 {
-        if self.hdc.is_null() {
-            return 0;
-        }
-        let font = if bold { self.font_bold } else { self.font_small };
-        if font.is_null() {
-            return 0;
-        }
-        unsafe {
-            let old = SelectObject(self.hdc, font);
-            let h = measure_wrapped_height(self.hdc, text, max_w);
-            SelectObject(self.hdc, old);
-            h
-        }
+    text: &str,
+    max_w: i32,
+    bold: bool,
+) -> i32 {
+    if hdc.is_null() {
+        return 0;
     }
+    let font = if bold { font_bold } else { font_small };
+    if font.is_null() {
+        return 0;
+    }
+    let old = SelectObject(hdc, font);
+    let h = measure_wrapped_height(hdc, text, max_w);
+    SelectObject(hdc, old);
+    h
 }
 
 unsafe fn draw_prompt_card(hdc: HDC, font_bold: HFONT, font_small: HFONT, card: &PromptCard) {
@@ -4492,19 +4461,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let Ok(mut state) = cell.try_borrow_mut() else {
                     return DefWindowProcW(hwnd, msg, wparam, lparam);
                 };
-                state.progress.found.clear_undo();
-                let on_overlay = state.on_map_overlay(x, y);
-                if x >= state.sidebar_w() && !on_overlay && y < state.win_h - state.status_height() {
-                    state.dragging = true;
-                    state.drag_moved = false;
-                    state.drag_start_x = x;
-                    state.drag_start_y = y;
-                    state.drag_last_x = x;
-                    state.drag_last_y = y;
-                    (true, ClickAction::None)
-                } else {
-                    (false, state.handle_click(x, y, false))
-                }
+                state.handle_lbutton_down(x, y)
             };
             if start_drag {
                 SetCapture(hwnd);
@@ -4933,7 +4890,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     state.invalidate();
                 }
                 x if x == VK_ESCAPE => {
-                    state.clear_bulk_confirm();
+                    state.pending_bulk_action = None;
                     state.dismiss_follow_tip();
                     state.selected_marker = None;
                     state.invalidate();
@@ -6142,16 +6099,8 @@ mod state_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use windows_sys::Win32::System::Threading::{GetGuiResources, GR_GDIOBJECTS};
 
-    struct StubMeasurer;
-
-    impl TextMeasurer for StubMeasurer {
-        fn wrapped_height(&self, _text: &str, _max_w: i32, _bold: bool) -> i32 {
-            0
-        }
-    }
-
     fn prompt_card(st: &AppState, kind: PromptKind) -> Option<PromptCard> {
-        st.prompt_layout(&StubMeasurer)
+        st.prompt_layout(|_, _, _| 0)
             .into_iter()
             .find(|c| c.kind == kind)
     }
@@ -6166,9 +6115,10 @@ mod state_tests {
         button: usize,
         right_click: bool,
     ) -> ClickAction {
-        let card = prompt_card(st, kind).expect("prompt card layout");
+        let cards = st.prompt_layout(|_, _, _| 0);
+        let card = cards.iter().find(|c| c.kind == kind).expect("prompt card layout");
         let (x, y) = prompt_center(card.buttons[button].rect);
-        st.handle_click_with(x, y, right_click, &StubMeasurer)
+        st.handle_click_with_cards(x, y, right_click, &cards)
     }
 
     fn set_found(st: &mut AppState, keys: &[&str]) {
@@ -6796,7 +6746,7 @@ mod state_tests {
         // Clicking None opens confirmation without changing categories; No cancels; Yes applies.
         let (x, y) = center_btn(side_btn(&st, BTN_NONE));
         st.handle_click(x, y, false);
-        assert_eq!(st.pending_bulk_action, Some(BTN_NONE));
+        assert_eq!(st.pending_bulk_action, Some(BulkChoice::None));
         assert_eq!(st.enabled_cats.len(), 2);
         confirm_bulk(&mut st, false);
         assert_eq!(st.pending_bulk_action, None);
@@ -6808,7 +6758,7 @@ mod state_tests {
 
         let (x, y) = center_btn(side_btn(&st, BTN_ALL));
         st.handle_click(x, y, false);
-        assert_eq!(st.pending_bulk_action, Some(BTN_ALL));
+        assert_eq!(st.pending_bulk_action, Some(BulkChoice::All));
         confirm_bulk(&mut st, true);
         assert_eq!(
             st.enabled_cats,
@@ -6817,7 +6767,7 @@ mod state_tests {
 
         let (x, y) = center_btn(side_btn(&st, BTN_COLLECTIBLES));
         st.handle_click(x, y, false);
-        assert_eq!(st.pending_bulk_action, Some(BTN_COLLECTIBLES));
+        assert_eq!(st.pending_bulk_action, Some(BulkChoice::Collectibles));
         confirm_bulk(&mut st, true);
         assert_eq!(st.enabled_cats, HashSet::from(["card".to_string()]));
 
@@ -7210,19 +7160,19 @@ mod state_tests {
         // Prompt cards, tip cards, and visible map buttons block map drags/double-clicks.
         let mut ov = test_state("overlay_hit");
         ov.pending_update = Some("0.9.0".into());
-        let stub = StubMeasurer;
-        let cards = ov.prompt_layout(&stub);
+        let cards = ov.prompt_layout(|_, _, _| 0);
         let r = cards[0].rect;
-        assert!(ov.on_map_overlay_with(r.x + 10, r.y + 10, &stub));
+        assert!(ov.is_overlay_hit(&cards, r.x + 10, r.y + 10));
         ov.pending_update = None;
         ov.tip_rect = Some((350, 120, 500, 180));
-        assert!(ov.on_map_overlay_with(400, 150, &stub));
+        assert!(ov.is_overlay_hit(&[], 400, 150));
+        assert!(!ov.is_overlay_hit(&[], 500, 180), "exclusive bottom-right boundary matches click");
         ov.tip_rect = None;
         let star = ov.map_buttons().into_iter().find(|b| b.id == BTN_GITHUB_STAR).unwrap();
         ov.progress.hide_star = false;
-        assert!(ov.on_map_overlay_with(star.x + 2, star.y + 2, &stub));
+        assert!(ov.is_overlay_hit(&[], star.x + 2, star.y + 2));
         ov.progress.hide_star = true;
-        assert!(!ov.on_map_overlay_with(star.x + 2, star.y + 2, &stub));
+        assert!(!ov.is_overlay_hit(&[], star.x + 2, star.y + 2));
 
         // Multi-step onboarding tour: Follow -> Waypoint -> Fastest GPS -> Star -> Thanks.
         st.progress.seen_follow_tip = false;
@@ -7967,7 +7917,7 @@ mod state_tests {
         };
         st.progress.wishlist_radar_prompted = false;
         st.pending_update = Some("0.6.13".into());
-        st.pending_bulk_action = Some(BTN_ALL);
+        st.pending_bulk_action = Some(BulkChoice::All);
 
         unsafe {
             let screen = GetDC(std::ptr::null_mut());
@@ -7976,12 +7926,7 @@ mod state_tests {
             let bmp = CreateCompatibleBitmap(screen, 1280, 800);
             let old = SelectObject(mem, bmp);
             st.paint(mem);
-            let measurer = GdiMeasurer {
-                hdc: mem,
-                font_bold: st.font_bold,
-                font_small: st.font_small,
-            };
-            let cards = st.prompt_layout(&measurer);
+            let cards = st.prompt_layout_for_dc(mem);
             assert_eq!(cards.len(), 4, "all four consent cards laid out");
             for card in &cards {
                 assert_eq!(
@@ -7992,10 +7937,11 @@ mod state_tests {
                 );
             }
             st.pending_bulk_action = None;
+            let cards = st.prompt_layout_for_dc(mem);
             let wishlist = cards.iter().find(|c| c.kind == PromptKind::Wishlist).unwrap();
             let no = prompt_center(wishlist.buttons[1].rect);
             assert!(matches!(
-                st.handle_click_with(no.0, no.1, false, &measurer),
+                st.handle_click_with_cards(no.0, no.1, false, &cards),
                 ClickAction::None
             ));
             assert!(st.progress.wishlist_radar_prompted && !st.progress.wishlist_radar_enabled);
@@ -8091,7 +8037,7 @@ mod state_tests {
 
         // An explicit user change (bulk action) clears parked keys.
         st.parked_cats = HashSet::from(["future-kind".to_string()]);
-        st.apply_bulk_category_action(BTN_ALL);
+        st.apply_bulk_category_action(BulkChoice::All);
         assert!(st.parked_cats.is_empty());
 
         st.tiles.shutdown();
@@ -8134,9 +8080,10 @@ mod state_tests {
         assert!(st.should_show_wishlist_prompt());
 
         // Clicking inside the prompt card body is swallowed instead of toggling the map.
-        let card = prompt_card(&st, PromptKind::Wishlist).expect("wishlist prompt card");
+        let cards = st.prompt_layout(|_, _, _| 0);
+        let card = cards.iter().find(|c| c.kind == PromptKind::Wishlist).expect("wishlist prompt card");
         assert!(matches!(
-            st.handle_click_with(card.rect.x + 4, card.rect.y + 4, false, &StubMeasurer),
+            st.handle_click_with_cards(card.rect.x + 4, card.rect.y + 4, false, &cards),
             ClickAction::None
         ));
         assert!(!st.progress.wishlist_radar_enabled && !st.progress.wishlist_radar_prompted);
