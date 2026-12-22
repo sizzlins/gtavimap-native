@@ -2,6 +2,7 @@
 
 mod coords;
 mod data;
+mod found;
 mod http;
 mod icons;
 mod live;
@@ -19,6 +20,7 @@ use data::{
     parked_enabled_categories, upsert_category_preset, CategoryPreset, CustomPin, LoadQa, MapData,
     UserProgress, CACHE_TTL, MAX_CUSTOM_PINS,
 };
+use found::{FoundLedger, FoundSnapshot};
 use http::HttpClient;
 use live::{ram_category_matches, LivePlayer, LiveTracker, LiveWishlistCar};
 use render::{rgb_to_colorref, PixelCanvas};
@@ -814,8 +816,7 @@ struct AppState {
     /// Runner root remembered in progress.json; filled in automatically when a
     /// custom install is discovered, so offline launches find its saves/scripts.
     runner_dir: Option<String>,
-    collected: HashSet<String>,
-    save_synced: HashSet<String>,
+    found: FoundLedger,
     enabled_cats: HashSet<String>,
     /// Saved category keys missing from the current upstream dataset (partial
     /// or renamed data). Kept out of the visible selection but still saved, and
@@ -899,7 +900,6 @@ struct AppState {
     load_warning: Option<String>,
     enabled_cats_unset: bool,
     categories_migrated: bool,
-    last_click_toggle: Option<String>,
 
     trail: PlayerTrail,
     show_trail: bool,
@@ -1050,7 +1050,7 @@ impl AppState {
         if !self.enabled_cats.contains(&cat.key) {
             return false;
         }
-        let found = self.collected.contains(&m.key);
+        let found = self.found.contains(&m.key);
         !(found
             && self.hide_collected
             && !crate::data::is_permanent_category(cat)
@@ -1273,7 +1273,7 @@ impl AppState {
                 let pts = self.data.markers.iter().enumerate().filter_map(|(i, m)| {
                     let cat = &self.data.categories[m.cat_idx];
                     let hidden = self.hide_collected
-                        && self.collected.contains(&m.key)
+                        && self.found.contains(&m.key)
                         && !is_permanent_category(cat);
                     (self.enabled_cats.contains(&cat.key) && !hidden)
                         .then_some((i, m.game_x, m.game_y))
@@ -1428,7 +1428,7 @@ impl AppState {
         };
         let pts = self.data.markers.iter().enumerate().filter_map(|(i, m)| {
             let cat = &self.data.categories[m.cat_idx];
-            if self.enabled_cats.contains(&cat.key) && !self.collected.contains(&m.key) {
+            if self.enabled_cats.contains(&cat.key) && !self.found.contains(&m.key) {
                 Some((i, m.game_x, m.game_y))
             } else {
                 None
@@ -1485,8 +1485,9 @@ impl AppState {
         if self.save_blocked {
             return;
         }
+        let snapshot = self.found.snapshot();
         let p = UserProgress {
-            collected: self.collected.clone(),
+            collected: snapshot.collected,
             // Parked keys (categories missing from the current upstream data) stay
             // in progress.json so a partial or renamed dataset never erases them.
             enabled_categories: Some(self.enabled_cats.union(&self.parked_cats).cloned().collect()),
@@ -1502,7 +1503,7 @@ impl AppState {
             seen_star_reminder: self.seen_star_reminder,
             declined_mod_install: self.declined_mod_install,
             declined_mod_version: self.declined_mod_version.clone(),
-            save_synced: self.save_synced.clone(),
+            save_synced: snapshot.save_synced,
             onboarding_rev: self.onboarding_rev,
             custom_pins: self.custom_pins.clone(),
             auto_open: self.auto_open,
@@ -2047,11 +2048,9 @@ impl AppState {
                 self.aimed_marker = None;
                 self.hovered_marker = None;
                 self.selected_marker = None;
-                for (old, new) in &self.data.key_aliases {
-                    if self.collected.remove(old) {
-                        self.collected.insert(new.clone());
-                        progress_dirty = true;
-                    }
+                let aliases = self.found.migrate_aliases(&self.data.key_aliases);
+                if !aliases.is_empty() {
+                    progress_dirty = true;
                 }
                 self.recompute_found_counts();
                 if self.enabled_cats_unset {
@@ -2213,21 +2212,9 @@ impl AppState {
         let mut added = 0usize;
         let mut removed = 0usize;
         if synced {
-            let mut auto = HashSet::new();
-            for key in &outcome.matched {
-                if self.save_synced.contains(key) || !self.collected.contains(key) {
-                    if self.collected.insert(key.clone()) {
-                        added += 1;
-                    }
-                    auto.insert(key.clone());
-                }
-            }
-            for key in self.save_synced.difference(&outcome.matched) {
-                if self.collected.remove(key) {
-                    removed += 1;
-                }
-            }
-            self.save_synced = auto;
+            let delta = self.found.apply_save_snapshot(&outcome.matched);
+            added = delta.added;
+            removed = delta.removed;
         }
         if added > 0 || removed > 0 {
             self.recompute_found_counts();
@@ -2262,12 +2249,10 @@ impl AppState {
         }
         let Some(bridge) = self.save_bridge.lock().unwrap().clone() else { return };
         self.live.mod_done_dirty = false;
-        let mut added = 0usize;
-        for key in bridge.match_hashes(self.live.mod_done.iter()) {
-            if self.collected.insert(key) {
-                added += 1;
-            }
-        }
+        let added = self
+            .found
+            .add_mod_done(bridge.match_hashes(self.live.mod_done.iter()))
+            .added;
         if added > 0 {
             self.recompute_found_counts();
             self.loading_msg = format!("Mod synced +{added} robbery/stunt/gang/weapon item(s)");
@@ -2295,9 +2280,7 @@ impl AppState {
                         exact_added_hashes.insert(h);
                     }
                     for key in keys {
-                        if self.collected.insert(key) {
-                            added += 1;
-                        }
+                        added += self.found.add_live_found(&key).added;
                     }
                 }
             }
@@ -2314,7 +2297,7 @@ impl AppState {
                 let mut best: Option<(usize, f64)> = None;
                 let mut candidates = 0usize;
                 for (i, m) in self.data.markers.iter().enumerate() {
-                    if self.collected.contains(&m.key) {
+                    if self.found.contains(&m.key) {
                         continue;
                     }
                     let cat = &self.data.categories[m.cat_idx];
@@ -2333,7 +2316,7 @@ impl AppState {
                 }
                 let Some((mi, _)) = best.filter(|_| candidates == 1) else { continue };
                 let m = &self.data.markers[mi];
-                if self.collected.insert(m.key.clone()) {
+                if self.found.add_live_found(&m.key).added > 0 {
                     added += 1;
                     last_name = Some(m.name.clone());
                 }
@@ -2482,15 +2465,7 @@ impl AppState {
     fn toggle_marker_found(&mut self, mi: usize, record_undo: bool) {
         if let Some(m) = self.data.markers.get(mi) {
             let key = m.key.clone();
-            self.save_synced.remove(&key);
-            if !self.collected.remove(&key) {
-                self.collected.insert(key.clone());
-            }
-            if record_undo {
-                self.last_click_toggle = Some(key);
-            } else {
-                self.last_click_toggle = None;
-            }
+            self.found.toggle_manual(&key, record_undo);
             self.recompute_found_counts();
             self.selected_marker = Some(mi);
             self.save_progress();
@@ -2542,7 +2517,7 @@ impl AppState {
         }
         let mut ordered = hits;
         // Unfound pins first, nearest first within each group.
-        ordered.sort_by_key(|&mi| self.collected.contains(&self.data.markers[mi].key));
+        ordered.sort_by_key(|&mi| self.found.contains(&self.data.markers[mi].key));
         let total = ordered.len();
         ordered.truncate(12);
         // Snapshot marker keys before TrackPopupMenu: WM_DATA_READY can replace
@@ -2552,7 +2527,7 @@ impl AppState {
             .map(|mi| {
                 let m = &self.data.markers[mi];
                 let cat = &self.data.categories[m.cat_idx];
-                let label = marker_menu_label(&m.name, &cat.name, self.collected.contains(&m.key));
+                let label = marker_menu_label(&m.name, &cat.name, self.found.contains(&m.key));
                 (m.key.clone(), label)
             })
             .collect();
@@ -2622,7 +2597,7 @@ impl AppState {
             let found = c
                 .marker_indices
                 .iter()
-                .filter(|&&mi| self.collected.contains(&self.data.markers[mi].key))
+                .filter(|&&mi| self.found.contains(&self.data.markers[mi].key))
                 .count();
             self.cat_found_counts.push(found);
             if c.collectible {
@@ -2916,7 +2891,7 @@ impl AppState {
                 &self.cam,
                 &self.data,
                 &self.enabled_cats,
-                &self.collected,
+                self.found.collected(),
                 self.hide_collected,
                 self.hovered_marker.or(self.aimed_marker),
                 self.selected_marker,
@@ -3574,7 +3549,7 @@ impl AppState {
                         ListRow::Marker(mi) => {
                             let m = &self.data.markers[mi];
                             let cat = &self.data.categories[m.cat_idx];
-                            let found = self.collected.contains(&m.key);
+                            let found = self.found.contains(&m.key);
                             let row_bg = if self.hovered_row == Some(idx) { COL_ROW_HOVER } else { COL_PANEL };
                             let icon_sz = self.scaled(16);
                             let ix = self.scaled(9);
@@ -3613,7 +3588,7 @@ impl AppState {
     unsafe fn draw_tooltip(&self, hdc: HDC, mi: usize, mx: i32, my: i32, mw: i32, mh: i32, bottom_right: bool) {
         let Some(m) = self.data.markers.get(mi) else { return };
         let cat = &self.data.categories[m.cat_idx];
-        let found = self.collected.contains(&m.key);
+        let found = self.found.contains(&m.key);
 
         let pad = 10;
         let card_w = self.scaled(370).min((mw - 16).max(240));
@@ -3854,7 +3829,7 @@ impl AppState {
         } else if let Some(mi) = self.selected_marker.filter(|&mi| self.marker_visible(mi)) {
             let m = &self.data.markers[mi];
             let c = &self.data.categories[m.cat_idx];
-            let st = if self.collected.contains(&m.key) { "FOUND" } else { "NOT FOUND" };
+            let st = if self.found.contains(&m.key) { "FOUND" } else { "NOT FOUND" };
             format!("[{st}] {} — {} ({:.0}, {:.0})", m.name, c.name, m.game_x, m.game_y)
         } else {
             self.loading_msg.clone()
@@ -4834,7 +4809,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let Ok(mut state) = cell.try_borrow_mut() else {
                     return DefWindowProcW(hwnd, msg, wparam, lparam);
                 };
-                state.last_click_toggle = None;
+                state.found.clear_undo();
                 let on_btn = state.map_buttons().iter().any(|&b| hit_rect(b, x, y));
                 if x >= state.sidebar_w() && !on_btn && y < state.win_h - state.status_height() {
                     state.dragging = true;
@@ -5149,10 +5124,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let on_btn = state.map_buttons().iter().any(|&b| hit_rect(b, x, y));
             if x >= state.sidebar_w() && y < state.win_h - state.status_height() && !on_btn {
                 // The first click of a double-click toggled a marker; undo it.
-                if let Some(key) = state.last_click_toggle.take() {
-                    if !state.collected.remove(&key) {
-                        state.collected.insert(key);
-                    }
+                if state.found.undo().is_some() {
                     state.recompute_found_counts();
                     state.save_progress();
                 }
@@ -5776,8 +5748,10 @@ fn main() {
         progress_path,
         watch_exe: progress.watch_exe.clone(),
         runner_dir: progress.runner_dir,
-        collected: progress.collected,
-        save_synced: progress.save_synced,
+        found: FoundLedger::from_snapshot(FoundSnapshot {
+            collected: progress.collected,
+            save_synced: progress.save_synced,
+        }),
         enabled_cats_unset: progress.enabled_categories.is_none(),
         enabled_cats: progress.enabled_categories.unwrap_or_default(),
         parked_cats: HashSet::new(),
@@ -5852,7 +5826,6 @@ fn main() {
         save_blocked: load_warning.is_some(),
         load_warning,
         categories_migrated: progress.categories_migrated,
-        last_click_toggle: None,
         trail: PlayerTrail::default(),
         show_trail: true,
         custom_pins: progress.custom_pins.clone(),
@@ -6518,6 +6491,25 @@ mod state_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use windows_sys::Win32::System::Threading::{GetGuiResources, GR_GDIOBJECTS};
 
+    fn set_found(st: &mut AppState, keys: &[&str]) {
+        st.found = FoundLedger::from_snapshot(FoundSnapshot {
+            collected: keys.iter().map(|k| k.to_string()).collect(),
+            save_synced: HashSet::new(),
+        });
+    }
+
+    fn clear_found(st: &mut AppState) {
+        st.found = FoundLedger::from_snapshot(FoundSnapshot::default());
+    }
+
+    fn mark_found(st: &mut AppState, key: &str) {
+        st.found.add_live_found(key);
+    }
+
+    fn found_keys(st: &AppState) -> HashSet<String> {
+        st.found.collected().clone()
+    }
+
     fn test_state(id: &str) -> AppState {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -6556,8 +6548,7 @@ mod state_tests {
             progress_path: dir.join("progress.json"),
             watch_exe: None,
             runner_dir: None,
-            collected: HashSet::new(),
-            save_synced: HashSet::new(),
+            found: FoundLedger::from_snapshot(FoundSnapshot::default()),
             enabled_cats: HashSet::new(),
             parked_cats: HashSet::new(),
             prev_enabled_cats: None,
@@ -6629,7 +6620,6 @@ mod state_tests {
             load_warning: None,
             enabled_cats_unset: false,
             categories_migrated: false,
-            last_click_toggle: None,
             trail: PlayerTrail::default(),
             show_trail: true,
             custom_pins: Vec::new(),
@@ -6794,7 +6784,7 @@ mod state_tests {
             ..MapData::default()
         };
         st.enabled_cats = ["card", "shop"].into_iter().map(String::from).collect();
-        st.collected = ["m0", "m2"].into_iter().map(String::from).collect();
+        set_found(&mut st, &["m0", "m2"]);
 
         // Hide Found hides collected collectibles, keeps permanent places, and
         // leaves the selected pin visible. Category filter gates everything.
@@ -6960,11 +6950,11 @@ mod state_tests {
 
         // Hiding the found aimed pin clears it; un-hiding restores it.
         st.hide_collected = true;
-        st.collected.insert("ahead".into());
+        mark_found(&mut st, "ahead");
         assert!(st.update_aimed());
         assert_eq!(st.aimed_marker, None);
         st.hide_collected = false;
-        st.collected.clear();
+        clear_found(&mut st);
         assert!(st.update_aimed());
         assert_eq!(st.aimed_marker, Some(0));
 
@@ -7302,9 +7292,8 @@ mod state_tests {
         let (hx, hy) = (mx + sx.round() as i32, my + sy.round() as i32);
         st.hide_collected = false;
         st.handle_click(hx, hy, false);
-        assert!(st.collected.contains("m0"));
+        assert!(st.found.contains("m0"));
         assert_eq!(st.selected_marker, Some(0));
-        assert_eq!(st.last_click_toggle.as_deref(), Some("m0"));
 
         match st.handle_click(hx, hy, true) {
             ClickAction::StackMenu { items, total, .. } => {
@@ -7327,7 +7316,7 @@ mod state_tests {
 
         // Clicking the pin again un-marks it; clicking empty map clears selection.
         st.handle_click(hx, hy, false);
-        assert!(!st.collected.contains("m0"));
+        assert!(!st.found.contains("m0"));
         assert_eq!(st.selected_marker, Some(0));
         st.handle_click(mx + 5, my + 5, false);
         assert_eq!(st.selected_marker, None);
@@ -7360,7 +7349,7 @@ mod state_tests {
         let (mx, _, mw, mh) = st.map_rect();
         let (sx, sy) = st.cam.uv_to_viewport(0.5, 0.5, mw as f64, mh as f64);
         let (hx, hy) = (mx + sx.round() as i32, sy.round() as i32);
-        st.collected.insert("k2".into());
+        mark_found(&mut st, "k2");
         match st.prepare_marker_stack_menu(hx, hy) {
             ClickAction::StackMenu { items, total, .. } => {
                 assert_eq!(total, 15);
@@ -7511,7 +7500,7 @@ mod state_tests {
         assert_eq!(fastest_gps_label(true), "Fastest GPS");
 
         // Full progress round-trip through save_progress.
-        st.collected = ["a", "b"].into_iter().map(String::from).collect();
+        set_found(&mut st, &["a", "b"]);
         st.enabled_cats = HashSet::from(["card".to_string()]);
         st.hide_collected = true;
         st.night_mode = true;
@@ -7535,7 +7524,7 @@ mod state_tests {
         st.save_progress();
         let (p, warn) = UserProgress::load(&st.progress_path);
         assert!(warn.is_none());
-        assert_eq!(p.collected, st.collected);
+        assert_eq!(p.collected, found_keys(&st));
         assert_eq!(p.enabled_categories, Some(st.enabled_cats.clone()));
         assert!(p.hide_collected && p.night_mode && p.seen_follow_tip && p.auto_open);
         assert!(p.aim_with_player && p.compass_rotate && p.new_icons && p.categories_migrated);
@@ -7547,7 +7536,7 @@ mod state_tests {
 
         // save_blocked suppresses writes until cleared.
         st.save_blocked = true;
-        st.collected.insert("blocked".into());
+        mark_found(&mut st, "blocked");
         st.save_progress();
         let (p, _) = UserProgress::load(&st.progress_path);
         assert!(!p.collected.contains("blocked"));
@@ -7894,7 +7883,7 @@ mod state_tests {
             LivePickup { hash: 0, meta_30: 0, meta_38: 0x68DF_C7F8, x: 500.0, y: 500.0 },
         ];
         st.sync_live_collectibles();
-        assert_eq!(st.collected, HashSet::from(["near".to_string()]));
+        assert_eq!(found_keys(&st), HashSet::from(["near".to_string()]));
         assert_eq!(st.loading_msg, "Live pickup synced: Near Pin");
         assert!(st.live.pending_pickups.is_empty());
         let (prog, _) = UserProgress::load(&st.progress_path);
@@ -7907,12 +7896,12 @@ mod state_tests {
             LivePickup { hash: 0, meta_30: 1, meta_38: 0x4CB8_F167, x: 400.0, y: 400.0 },
         ];
         st.sync_live_collectibles();
-        assert_eq!(st.collected.len(), 3);
-        assert!(!st.collected.contains("fourth"));
+        assert_eq!(found_keys(&st).len(), 3);
+        assert!(!st.found.contains("fourth"));
         assert_eq!(st.loading_msg, "Live synced +2 found item(s) from game RAM");
 
         // Mod done hashes mark mapped pins once per dirty flag; unknown hashes add nothing.
-        st.collected.clear();
+        clear_found(&mut st);
         let bridge =
             Arc::new(SaveBridge::test_with_mapping(&[(0x1234, "near"), (0x5678, "second")]));
         st.save_bridge = Arc::new(Mutex::new(Some(Arc::clone(&bridge))));
@@ -7920,14 +7909,14 @@ mod state_tests {
         st.live.mod_done_dirty = true;
         st.sync_mod_done();
         assert_eq!(
-            st.collected,
+            found_keys(&st),
             HashSet::from(["near".to_string(), "second".to_string()])
         );
         assert!(!st.live.mod_done_dirty);
         assert_eq!(st.loading_msg, "Mod synced +2 robbery/stunt/gang/weapon item(s)");
-        st.collected.clear();
+        clear_found(&mut st);
         st.sync_mod_done();
-        assert!(st.collected.is_empty());
+        assert!(st.found.collected().is_empty());
         st.loading_msg = "unchanged".into();
         st.live.mod_done = HashSet::from([0x9999]);
         st.live.mod_done_dirty = true;
@@ -7936,20 +7925,20 @@ mod state_tests {
         assert_eq!(st.loading_msg, "unchanged");
 
         // RAM found hashes use the bridge; a pending pickup with the same exact hash is skipped.
-        st.collected.clear();
+        clear_found(&mut st);
         st.live.live_found_counts = HashMap::from([(0x1234, 2)]);
         st.live.live_found_dirty = true;
         st.live.pending_pickups = vec![
             LivePickup { hash: 0x1234, meta_30: 1, meta_38: 2, x: 300.0, y: 300.0 },
         ];
         st.sync_live_collectibles();
-        assert_eq!(st.collected, HashSet::from(["near".to_string()]));
+        assert_eq!(found_keys(&st), HashSet::from(["near".to_string()]));
         assert!(!st.live.live_found_dirty);
         assert!(st.live.pending_pickups.is_empty());
         assert_eq!(st.loading_msg, "Live synced +1 found item(s) from game RAM");
 
         // apply_save_sync adds matched pins, stores summary/stamp, and persists progress.
-        st.collected.clear();
+        clear_found(&mut st);
         let save_path = st.exe_dir.join("ASAVE");
         let stamp1 = (save_path.clone(), SystemTime::UNIX_EPOCH + Duration::from_secs(100));
         let summary = SaveSummary {
@@ -7970,7 +7959,7 @@ mod state_tests {
         st.apply_save_sync();
         assert!(!st.save_sync_in_flight);
         assert_eq!(
-            st.collected,
+            found_keys(&st),
             HashSet::from(["near".to_string(), "second".to_string()])
         );
         let got = st.save_summary.expect("summary stored");
@@ -8026,12 +8015,12 @@ mod state_tests {
             synced: Some(stamp2.clone()),
             failed: None,
         });
-        st.collected.insert("manual".to_string());
+        mark_found(&mut st, "manual");
         st.apply_save_sync();
         assert_eq!(st.last_synced_save, Some(stamp2));
         assert!(st.save_sync_failed.is_none());
         assert_eq!(
-            st.collected,
+            found_keys(&st),
             HashSet::from(["near".to_string(), "manual".to_string()]),
             "stale save-synced keys are removed, manual pins stay"
         );
@@ -8133,12 +8122,12 @@ mod state_tests {
 
         // Hiding a found collectible exposes the next visible marker under the cursor.
         st.hide_collected = true;
-        st.collected.insert("m0".into());
+        mark_found(&mut st, "m0");
         st.update_hover(hx, hy);
         assert_eq!(st.hovered_marker, Some(2));
         assert_eq!(st.hovered_stack, 1);
         st.hide_collected = false;
-        st.collected.clear();
+        clear_found(&mut st);
 
         // Nearest uncollected jump messages for no-player, success, and none-left.
         st.live.player = None;
@@ -8155,7 +8144,7 @@ mod state_tests {
             v: 0.5,
         });
         st.enabled_cats = HashSet::from(["card".to_string()]);
-        st.collected.insert("m0".into());
+        mark_found(&mut st, "m0");
         st.jump_to_nearest_uncollected();
         assert_eq!(st.selected_marker, Some(1));
         let expected = format!(
@@ -8165,7 +8154,7 @@ mod state_tests {
         assert_eq!(st.loading_msg, expected);
         assert_eq!((st.cam.center_u, st.cam.center_v), (0.42, 0.58));
         assert!(st.cam.zoom >= 14.0);
-        st.collected.insert("m1".into());
+        mark_found(&mut st, "m1");
         st.loading_msg = "x".into();
         st.jump_to_nearest_uncollected();
         assert_eq!(st.loading_msg, "Nearest: no uncollected marker in enabled categories");
@@ -8174,7 +8163,7 @@ mod state_tests {
         st.cam.center_u = 0.5;
         st.cam.center_v = 0.5;
         st.cam.zoom = 10.0;
-        st.collected.clear();
+        clear_found(&mut st);
         let nb = *st
             .map_buttons()
             .iter()
@@ -8221,11 +8210,11 @@ mod state_tests {
         st.selected_marker = None;
         st.jump_to_marker(999);
         assert_eq!(st.selected_marker, None);
-        st.collected.insert("m0".into());
-        st.last_click_toggle = Some("m0".into());
+        clear_found(&mut st);
+        st.found.toggle_manual("m0", true);
         st.toggle_marker_found(0, false);
-        assert!(!st.collected.contains("m0"));
-        assert_eq!(st.last_click_toggle, None);
+        assert!(!st.found.contains("m0"));
+        assert!(st.found.undo().is_none());
         st.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&st.exe_dir);
     }
@@ -8298,7 +8287,7 @@ mod state_tests {
             ..MapData::default()
         };
         st.enabled_cats = ["card", "shop"].into_iter().map(String::from).collect();
-        st.collected.insert("m2".into());
+        mark_found(&mut st, "m2");
         st.cam.center_u = 0.5;
         st.cam.center_v = 0.5;
         st.cam.zoom = 10.0;
