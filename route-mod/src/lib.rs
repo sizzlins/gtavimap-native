@@ -23,7 +23,9 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering}
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{CloseHandle, HMODULE, TRUE};
 use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
-use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    FlushInstructionCache, RtlCaptureStackBackTrace,
+};
 use windows_sys::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE,
@@ -102,12 +104,27 @@ struct TickNative {
     hash: u64,
 }
 
-const K_TICK_NATIVES: [TickNative; 4] = [
-    TickNative { name: "PLAYER::PLAYER_PED_ID", rva: 0x0450_4480, stolen: 7, hash: 0xe38b_89e4_3fe7_0f62 },
+const K_TICK_NATIVES: [TickNative; 3] = [
+    // PLAYER::PLAYER_PED_ID is deliberately absent: other mods (PandaMart, Leonida
+    // Exchange's VISE adapter) detour it too, and two detours on it recurse or block.
     TickNative { name: "MISC::GET_GAME_TIMER", rva: 0x03E8_5810, stolen: 5, hash: 0xfd28_db75_7896_511c },
     TickNative { name: "MISC::GET_FRAME_TIME", rva: 0x03E8_5740, stolen: 5, hash: 0xfd28_db75_7896_511c },
     TickNative { name: "MOBILE::_CAN_PED_ENTER_MOBILE_PHONE_STATE", rva: 0x04C1_2590, stolen: 6, hash: 0x8f00_ff00_e3b4_d353 },
 ];
+
+// The script VM's one call site for every native handler (vzeroupper; call r15).
+// Mods such as PandaMart v7 detour it, so script calls then reach handlers from
+// the mod's stub (outside the title image) instead of straight from the VM.
+const K_DISPATCH_RVA: usize = 0x03DE_750B;
+const K_DISPATCH_BYTES: [u8; 6] = [0xC5, 0xF8, 0x77, 0x41, 0xFF, 0xD7];
+
+// Title function that runs on the main thread every frame, paused or not
+// (x3Vice's pause_safe_tick); drives the waypoint-command poll while paused
+// or while no script tick is accepted, without hooking more natives.
+const K_FRAME_RVA: usize = 0x00B0_C990;
+const K_FRAME_STOLEN: usize = 6;
+const K_FRAME_HASH: u64 = 0x8f01_0f00_e3b4_ee83;
+const K_PAUSED_TICK_MS: u64 = 500;
 
 type StartRouteFn = unsafe extern "C" fn(*mut c_void, *mut u8);
 type HandlerFn = unsafe extern "C" fn(*mut Frame);
@@ -168,20 +185,25 @@ static mut SHARED: SharedState = SharedState::new();
 
 static GAME_BASE: AtomicUsize = AtomicUsize::new(0);
 static START_ROUTE_ORIG: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-static TICK_ORIG: [AtomicPtr<c_void>; 4] = [
-    AtomicPtr::new(ptr::null_mut()),
+static TICK_ORIG: [AtomicPtr<c_void>; 3] = [
     AtomicPtr::new(ptr::null_mut()),
     AtomicPtr::new(ptr::null_mut()),
     AtomicPtr::new(ptr::null_mut()),
 ];
-static TICK_SEEN: [AtomicBool; 4] = [
-    AtomicBool::new(false),
+static TICK_SEEN: [AtomicBool; 3] = [
     AtomicBool::new(false),
     AtomicBool::new(false),
     AtomicBool::new(false),
 ];
+static FRAME_ORIG: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static FRAME_TICK_SEEN: AtomicBool = AtomicBool::new(false);
 static TICKING: AtomicBool = AtomicBool::new(false);
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+/// Last tick driven by the game's scripts; a gap of K_PAUSED_TICK_MS means paused
+/// or that another mod's hooks keep script ticks from reaching us.
+static LAST_SCRIPT_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static SELF_BASE: AtomicUsize = AtomicUsize::new(0);
+static SELF_SIZE: AtomicUsize = AtomicUsize::new(0);
 static GAME_FASTEST: AtomicBool = AtomicBool::new(true);
 static TRIAL_SLOT_PREEMPTED: AtomicBool = AtomicBool::new(false);
 
@@ -1042,11 +1064,118 @@ impl TickAdapter {
 // Single-owner tick state protected by the `TICKING` atomic gate above.
 static mut GLOBAL_TICK: Option<TickAdapter> = None;
 
+unsafe fn in_title(base: usize, at: usize) -> bool {
+    base != 0 && at.wrapping_sub(base) < K_IMAGE_SIZE as usize
+}
+
+fn in_self(at: usize) -> bool {
+    let base = SELF_BASE.load(Ordering::Relaxed);
+    let size = SELF_SIZE.load(Ordering::Relaxed);
+    base != 0 && at.wrapping_sub(base) < size
+}
+
+/// True when the script VM's one native call site no longer holds the title's own
+/// instructions (another mod detours it there, as PandaMart v7 does).
+unsafe fn dispatch_hooked(base: usize) -> bool {
+    if base == 0 {
+        return false;
+    }
+    let mut bytes = [0u8; K_DISPATCH_BYTES.len()];
+    ptr::copy_nonoverlapping(
+        (base + K_DISPATCH_RVA) as *const u8,
+        bytes.as_mut_ptr(),
+        bytes.len(),
+    );
+    bytes != K_DISPATCH_BYTES
+}
+
+/// True when a native call that did not return straight into the title came
+/// through another mod's hook on the same native: a title frame sits a few
+/// frames up the stack, past at most three frames of other modules.
+unsafe fn through_a_hook(base: usize) -> bool {
+    const FRAMES: usize = 12;
+    const MAX_OTHER: usize = 3;
+    let mut frames = [ptr::null_mut::<c_void>(); FRAMES];
+    let got =
+        RtlCaptureStackBackTrace(0, FRAMES as u32, frames.as_mut_ptr(), ptr::null_mut()) as usize;
+    let mut others = 0usize;
+    for &f in &frames[..got.min(FRAMES)] {
+        let at = f as usize;
+        if at == 0 || in_self(at) {
+            continue;
+        }
+        if in_title(base, at) {
+            return true;
+        }
+        others += 1;
+        if others == MAX_OTHER {
+            return false;
+        }
+    }
+    false
+}
+
+/// A call of a tick native from the title's own code is a script tick. A call
+/// from outside still is one when the script VM's dispatch site or a tick native
+/// is detoured by another mod; a mod's own calls from its scripts or thread are not.
+fn caller_starts_tick(
+    from_title: bool,
+    from_self: bool,
+    dispatched_by_mod: bool,
+    chained_hook: bool,
+) -> bool {
+    from_title || from_self || dispatched_by_mod || chained_hook
+}
+
 unsafe fn tick_from(caller: usize, which: usize) {
     let base = GAME_BASE.load(Ordering::Acquire);
-    if caller.wrapping_sub(base) >= K_IMAGE_SIZE as usize {
+    if in_title(base, caller) || in_self(caller) {
+        run_tick(Some(which));
         return;
     }
+    // Calls arriving from another mod's code keep the dispatch check and stack
+    // walk off the hot path: at most one check per tick interval.
+    let now = GetTickCount64();
+    if now.saturating_sub(LAST_TICK_MS.load(Ordering::Relaxed)) < 16 {
+        return;
+    }
+    let by_dispatch = dispatch_hooked(base);
+    let chained = !by_dispatch && through_a_hook(base);
+    if !caller_starts_tick(false, false, by_dispatch, chained) {
+        return;
+    }
+    run_tick(Some(which));
+}
+
+unsafe fn run_tick(source: Option<usize>) {
+    if IN_TICK.with(|c| c.get()) {
+        return;
+    }
+    let now = GetTickCount64();
+    if now.saturating_sub(LAST_TICK_MS.load(Ordering::Relaxed)) < 16 {
+        return;
+    }
+    if TICKING.swap(true, Ordering::Acquire) {
+        return;
+    }
+    LAST_TICK_MS.store(now, Ordering::Relaxed);
+    LAST_SCRIPT_TICK_MS.store(now, Ordering::Relaxed);
+    IN_TICK.with(|c| c.set(true));
+    if let Some(which) = source {
+        if !TICK_SEEN[which].swap(true, Ordering::Relaxed) {
+            log_line(&format!("ticks active via {}", K_TICK_NATIVES[which].name));
+        }
+    }
+    let state = (*ptr::addr_of_mut!(GLOBAL_TICK)).get_or_insert_with(TickAdapter::new);
+    state.tick();
+    IN_TICK.with(|c| c.set(false));
+    TICKING.store(false, Ordering::Release);
+}
+
+/// Waypoint commands must still reach the game on the pause map and when no
+/// script tick is accepted. This runs only the command poll (no route trial
+/// work), from the title function that runs every frame, paused or not.
+unsafe fn paused_cmd_tick() {
     if IN_TICK.with(|c| c.get()) {
         return;
     }
@@ -1059,13 +1188,69 @@ unsafe fn tick_from(caller: usize, which: usize) {
     }
     LAST_TICK_MS.store(now, Ordering::Relaxed);
     IN_TICK.with(|c| c.set(true));
-    if !TICK_SEEN[which].swap(true, Ordering::Relaxed) {
-        log_line(&format!("ticks active via {}", K_TICK_NATIVES[which].name));
-    }
     let state = (*ptr::addr_of_mut!(GLOBAL_TICK)).get_or_insert_with(TickAdapter::new);
-    state.tick();
+    state.poll_waypoint_cmd(now);
     IN_TICK.with(|c| c.set(false));
     TICKING.store(false, Ordering::Release);
+}
+
+type FrameTickFn = unsafe extern "C" fn();
+
+unsafe extern "C" fn frame_hook() {
+    let now = GetTickCount64();
+    let last_script = LAST_SCRIPT_TICK_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last_script) >= K_PAUSED_TICK_MS {
+        paused_cmd_tick();
+        if last_script != 0 && !FRAME_TICK_SEEN.swap(true, Ordering::Relaxed) {
+            log_line("ticks active via paused frame (waypoint commands only)");
+        }
+    }
+    let orig = loop {
+        let p = FRAME_ORIG.load(Ordering::Acquire);
+        if !p.is_null() {
+            break p;
+        }
+        std::hint::spin_loop();
+    };
+    let f: FrameTickFn = std::mem::transmute(orig);
+    f();
+}
+
+/// Range of our own module, so the stack walk can skip our frames while looking
+/// for the title frame behind another mod's hook.
+unsafe fn self_image_range() -> Option<(usize, usize)> {
+    let mut modules = [ptr::null_mut(); 1024];
+    let mut bytes = 0u32;
+    let proc_handle = GetCurrentProcess();
+    if EnumProcessModules(
+        proc_handle,
+        modules.as_mut_ptr(),
+        std::mem::size_of_val(&modules) as u32,
+        &mut bytes,
+    ) == 0
+    {
+        return None;
+    }
+    let count = ((bytes as usize) / std::mem::size_of::<HMODULE>()).min(modules.len());
+    let me = self_image_range as *const () as usize;
+    for &m in &modules[..count] {
+        let mut info: MODULEINFO = std::mem::zeroed();
+        if GetModuleInformation(
+            proc_handle,
+            m,
+            &mut info,
+            std::mem::size_of::<MODULEINFO>() as u32,
+        ) != 0
+            && !info.lpBaseOfDll.is_null()
+        {
+            let start = info.lpBaseOfDll as usize;
+            let size = info.SizeOfImage as usize;
+            if me.wrapping_sub(start) < size {
+                return Some((start, size));
+            }
+        }
+    }
+    None
 }
 
 #[no_mangle]
@@ -1081,7 +1266,6 @@ unsafe extern "C" fn gtavimap_tick_dispatch(frame: *mut Frame, caller: usize, wh
     let f: HandlerFn = std::mem::transmute(orig);
     f(frame);
 }
-
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".global gtavimap_tick_hook_0",
@@ -1099,11 +1283,6 @@ core::arch::global_asm!(
     "mov rdx, [rsp]",
     "mov r8d, 2",
     "jmp {dispatch}",
-    ".global gtavimap_tick_hook_3",
-    "gtavimap_tick_hook_3:",
-    "mov rdx, [rsp]",
-    "mov r8d, 3",
-    "jmp {dispatch}",
     dispatch = sym gtavimap_tick_dispatch,
 );
 
@@ -1111,7 +1290,6 @@ extern "C" {
     fn gtavimap_tick_hook_0(frame: *mut Frame);
     fn gtavimap_tick_hook_1(frame: *mut Frame);
     fn gtavimap_tick_hook_2(frame: *mut Frame);
-    fn gtavimap_tick_hook_3(frame: *mut Frame);
 }
 
 unsafe extern "system" fn init_thread(_param: *mut c_void) -> u32 {
@@ -1133,6 +1311,10 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> u32 {
         return 0;
     }
     GAME_BASE.store(base, Ordering::Release);
+    if let Some((self_base, self_size)) = self_image_range() {
+        SELF_BASE.store(self_base, Ordering::Relaxed);
+        SELF_SIZE.store(self_size, Ordering::Relaxed);
+    }
 
     let mut orig = ptr::null_mut();
     for _ in 0..1200 {
@@ -1153,11 +1335,10 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> u32 {
     }
     START_ROUTE_ORIG.store(orig, Ordering::Release);
 
-    let hooks: [usize; 4] = [
+    let hooks: [usize; 3] = [
         gtavimap_tick_hook_0 as *const () as usize,
         gtavimap_tick_hook_1 as *const () as usize,
         gtavimap_tick_hook_2 as *const () as usize,
-        gtavimap_tick_hook_3 as *const () as usize,
     ];
     let mut hooked_ticks = 0usize;
     for (i, n) in K_TICK_NATIVES.iter().enumerate() {
@@ -1168,6 +1349,18 @@ unsafe extern "system" fn init_thread(_param: *mut c_void) -> u32 {
         } else {
             log_line(&format!("{} bytes did not match; skipped", n.name));
         }
+    }
+    let frame_orig = detour(
+        base + K_FRAME_RVA,
+        K_FRAME_STOLEN,
+        K_FRAME_HASH,
+        frame_hook as *const () as usize,
+    );
+    if !frame_orig.is_null() {
+        FRAME_ORIG.store(frame_orig, Ordering::Release);
+        hooked_ticks += 1;
+    } else {
+        log_line("paused frame hook bytes did not match; skipped");
     }
     log_line(&format!(
         "gtavimap_route ready (base=0x{base:x}, tick hooks={hooked_ticks})"
@@ -1217,6 +1410,31 @@ mod tests {
         // push rsi (56); sub rsp, 20h (48 83 EC 20); mov rsi, rdx (48 89 D6)
         let bytes = [0x56u8, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xD6];
         assert_eq!(fnv1a_64(&bytes), K_START_ROUTE_HASH);
+    }
+
+    #[test]
+    fn frame_prologue_matches_pause_safe_tick_hash() {
+        // push rsi; push rdi; sub rsp, 28h (measured at 0x00B0C990 on 1.0.2.1)
+        assert_eq!(fnv1a_64(&[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28]), K_FRAME_HASH);
+        assert_eq!(K_FRAME_STOLEN, 6);
+    }
+
+    #[test]
+    fn tick_natives_never_detour_player_ped_id() {
+        // Other mods (PandaMart, VISE adapters) detour PLAYER_PED_ID too; a second
+        // detour on it recursed or blocked them (x3GPS 0.3.0, issue #5).
+        assert!(K_TICK_NATIVES.iter().all(|n| n.rva != 0x0450_4480));
+        assert_eq!(K_TICK_NATIVES.len(), 3);
+    }
+
+    #[test]
+    fn tick_caller_accepts_title_self_and_chained_mod_calls() {
+        assert!(caller_starts_tick(true, false, false, false));
+        assert!(caller_starts_tick(false, true, false, false));
+        assert!(caller_starts_tick(false, false, true, false));
+        assert!(caller_starts_tick(false, false, false, true));
+        // A mod calling a tick native from its own script or thread is not a script tick.
+        assert!(!caller_starts_tick(false, false, false, false));
     }
 
     #[test]
