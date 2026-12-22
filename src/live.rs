@@ -443,6 +443,8 @@ impl LiveTracker {
             self.game_running = true;
             self.access_denied = false;
             self.session_started_at = Some(game.session_started_at);
+            self.mod_file_mtime = None;
+            self.last_save_scan = None;
             changed = true;
         }
         changed
@@ -670,6 +672,8 @@ impl LiveTracker {
                         if let Some(parsed) = parse_route_file(&text, self.pid) {
                             self.route_file_mtime = Some(mtime);
                             self.route_observation = Some(parsed);
+                        } else if is_other_pid_route_header(&text, self.pid) {
+                            self.route_file_mtime = Some(mtime);
                         }
                     }
                 }
@@ -734,7 +738,9 @@ impl LiveTracker {
         if let Some(layout) = self.layout.as_ref() {
             return layout.route_plugin_installed();
         }
-        runner::route_plugin_installed_in_candidates(&self.candidate_layouts())
+        self.candidate_layouts()
+            .iter()
+            .any(RunnerLayout::route_plugin_installed)
     }
 
     pub fn waypoint_target(&self) -> Option<WaypointTarget> {
@@ -1230,6 +1236,16 @@ pub(crate) fn format_wishlist_cfg_luau(
         snooze_seq,
         del_lua,
     )
+}
+
+fn is_other_pid_route_header(text: &str, expected_pid: u32) -> bool {
+    let mut parts = text.lines().next().unwrap_or("").split_whitespace();
+    parts.next() == Some("v1")
+        && parts
+            .next()
+            .and_then(|p| p.parse::<u32>().ok())
+            .is_some_and(|pid| pid != expected_pid)
+        && parts.next().is_some()
 }
 
 /// Parse the route file written by `gtavimap_route.asi`.
@@ -2601,6 +2617,9 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert!((got.length_m - 1321.5).abs() < 1e-6);
         assert_eq!(got.points_uv.len(), 3);
         assert!(parse_route_file(valid, 9999).is_none());
+        assert!(is_other_pid_route_header(valid, 9999));
+        assert!(!is_other_pid_route_header(valid, 1234));
+        assert!(!is_other_pid_route_header("v1 1234", 9999));
         assert_eq!(parse_route_file("v1 1234 none\n", 1234), Some(RouteUpdate::Cleared));
         assert!(parse_route_file("garbage", 1234).is_none());
     }

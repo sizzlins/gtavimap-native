@@ -838,6 +838,7 @@ struct AppState {
 
     dragging: bool,
     drag_moved: bool,
+    last_down_on_map: bool,
     drag_start_x: i32,
     drag_start_y: i32,
     drag_last_x: i32,
@@ -1236,11 +1237,6 @@ impl AppState {
         self.pending_bulk_action.is_some() || cards.iter().any(|c| c.rect.contains(x, y))
     }
 
-    fn on_map_overlay(&self, x: i32, y: i32) -> bool {
-        let cards = self.prompt_layout_gdi();
-        self.is_overlay_hit(&cards, x, y)
-    }
-
     fn handle_lbutton_down(&mut self, x: i32, y: i32) -> (bool, ClickAction) {
         self.progress.found.clear_undo();
         let cards = self.prompt_layout_gdi();
@@ -1248,12 +1244,14 @@ impl AppState {
         if x >= self.sidebar_w() && !on_overlay && y < self.win_h - self.status_height() {
             self.dragging = true;
             self.drag_moved = false;
+            self.last_down_on_map = true;
             self.drag_start_x = x;
             self.drag_start_y = y;
             self.drag_last_x = x;
             self.drag_last_y = y;
             (true, ClickAction::None)
         } else {
+            self.last_down_on_map = false;
             (false, self.handle_click_with_cards(x, y, false, &cards))
         }
     }
@@ -1515,6 +1513,13 @@ impl AppState {
     }
 
     fn prompt_layout_gdi(&self) -> Vec<PromptCard> {
+        if self.install_targets.is_empty()
+            && self.pending_update.is_none()
+            && !self.should_show_wishlist_prompt()
+            && self.pending_bulk_action.is_none()
+        {
+            return Vec::new();
+        }
         let hdc = unsafe { GetDC(self.hwnd) };
         let cards = self.prompt_layout_for_dc(hdc);
         if !hdc.is_null() {
@@ -2215,23 +2220,20 @@ impl AppState {
 
     fn sync_live_collectibles(&mut self) {
         self.sync_mod_done();
-        if !self.live.live_found_dirty && self.live.pending_pickups.is_empty() {
+        if self.bridge_init_in_flight
+            || (!self.live.live_found_dirty && self.live.pending_pickups.is_empty())
+        {
             return;
         }
         let bridge = self.save_bridge.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut added = 0usize;
         let mut last_name: Option<String> = None;
-        let mut exact_added_hashes: HashSet<u32> = HashSet::new();
 
         if self.live.live_found_dirty {
             if let Some(ref b) = bridge {
                 self.live.live_found_dirty = false;
                 for &h in self.live.live_found_counts.keys() {
-                    let keys = b.match_hashes(std::iter::once(&h));
-                    if !keys.is_empty() {
-                        exact_added_hashes.insert(h);
-                    }
-                    for key in keys {
+                    for key in b.match_hashes(std::iter::once(&h)) {
                         if self.progress.found.mark_found(&key) {
                             added += 1;
                         }
@@ -2242,11 +2244,13 @@ impl AppState {
 
         // Category-filtered live proximity fallback for real-time pickups whose JOAAT hash isn't
         // in SaveBridge (e.g. Readable Magazines, Luxury Watches, Basketball Hoops, RNG yellow-box cards).
-        // Wait for an in-flight SaveBridge build so exact JOAAT matching wins first.
-        if !self.bridge_init_in_flight && !self.data.markers.is_empty() && !self.live.pending_pickups.is_empty() {
+        if !self.data.markers.is_empty() && !self.live.pending_pickups.is_empty() {
             let pickups = std::mem::take(&mut self.live.pending_pickups);
             for p in pickups {
-                if exact_added_hashes.contains(&p.hash) {
+                if bridge
+                    .as_ref()
+                    .is_some_and(|b| !b.match_hashes(std::iter::once(&p.hash)).is_empty())
+                {
                     continue;
                 }
                 let mut best: Option<(usize, f64)> = None;
@@ -2500,7 +2504,6 @@ impl AppState {
             self.follow_player = false;
             let cat_key = self.data.categories[m.cat_idx].key.clone();
             self.enabled_cats.insert(cat_key);
-            self.parked_cats.clear();
             self.enabled_cats_unset = false;
             self.cam.center_u = m.u;
             self.cam.center_v = m.v;
@@ -4743,8 +4746,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_LBUTTONDBLCLK => {
             let x = loword_i16(lparam);
             let y = hiword_i16(lparam);
-            let on_overlay = state.on_map_overlay(x, y);
-            if x >= state.sidebar_w() && y < state.win_h - state.status_height() && !on_overlay {
+            let cards = state.prompt_layout_gdi();
+            let on_overlay = state.is_overlay_hit(&cards, x, y);
+            if x >= state.sidebar_w()
+                && y < state.win_h - state.status_height()
+                && !on_overlay
+                && state.last_down_on_map
+            {
                 // The first click of a double-click toggled a marker; undo it.
                 if state.progress.found.undo() {
                     state.recompute_found_counts();
@@ -4774,8 +4782,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         state.set_waypoint(gx, gy);
                     }
                 }
-            } else if y < state.win_h - state.status_height() {
-                let action = state.handle_click(x, y, false);
+            } else if y < state.win_h - state.status_height()
+                && (x < state.sidebar_w() || on_overlay)
+            {
+                let action = state.handle_click_with_cards(x, y, false, &cards);
                 drop(state);
                 run_click_action(hwnd, cell, action);
             }
@@ -5383,6 +5393,7 @@ fn main() {
         list_rows: Vec::new(),
         dragging: false,
         drag_moved: false,
+        last_down_on_map: false,
         drag_start_x: 0,
         drag_start_y: 0,
         drag_last_x: 0,
@@ -6164,6 +6175,7 @@ mod state_tests {
             list_rows: Vec::new(),
             dragging: false,
             drag_moved: false,
+            last_down_on_map: false,
             drag_start_x: 0,
             drag_start_y: 0,
             drag_last_x: 0,
@@ -8233,6 +8245,82 @@ mod state_tests {
         );
         assert_eq!(reloaded.waypoint, Some((30.0, 40.0)));
         assert_eq!(reloaded.open_count, 5);
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn jump_to_marker_preserves_parked_cats_and_refresh_resets_save_sync() {
+        let mut st = test_state("jump_refresh");
+        st.data = MapData {
+            categories: vec![category("card", "Collectibles", true, vec![0])],
+            markers: vec![marker("m1", 0, 0.5, 0.5)],
+            ..MapData::default()
+        };
+        st.parked_cats = HashSet::from(["parked-cat".to_string()]);
+        st.jump_to_marker(0);
+        assert!(st.parked_cats.contains("parked-cat"));
+        let (reloaded, _) = UserProgress::load(&st.progress_path);
+        assert!(reloaded
+            .enabled_categories
+            .as_ref()
+            .is_some_and(|c| c.contains("card") && c.contains("parked-cat")));
+
+        let stamp = (PathBuf::from("save0"), SystemTime::UNIX_EPOCH);
+        st.last_synced_save = Some(stamp.clone());
+        st.save_sync_failed = Some(stamp.clone());
+        st.data_force_refresh = false;
+        *st.pending_data.lock().unwrap() = Some(Ok(MapData::default()));
+        st.apply_loaded_data();
+        assert_eq!(st.last_synced_save, Some(stamp.clone()));
+        assert_eq!(st.save_sync_failed, Some(stamp.clone()));
+
+        st.data_force_refresh = true;
+        *st.pending_data.lock().unwrap() = Some(Ok(MapData::default()));
+        st.apply_loaded_data();
+        assert!(st.last_synced_save.is_none());
+        assert!(st.save_sync_failed.is_none());
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn pickup_during_bridge_refresh_does_not_mark_nearby_unfound_pin() {
+        let mut st = test_state("bridge_refresh_pickup");
+        let make_marker = |key: &str, gx: f64, gy: f64| {
+            let mut m = marker(key, 0, 0.5, 0.5);
+            m.game_x = gx;
+            m.game_y = gy;
+            m
+        };
+        st.data = MapData {
+            categories: vec![category("card", "Collectibles", true, vec![0, 1])],
+            markers: vec![make_marker("m1", 100.0, 100.0), make_marker("m2", 110.0, 100.0)],
+            ..MapData::default()
+        };
+        let bridge = Arc::new(SaveBridge::test_with_mapping(&[(0xABCD, "m1")]));
+        st.save_bridge = Arc::new(Mutex::new(Some(bridge)));
+        st.bridge_init_in_flight = true;
+        st.live.live_found_counts.insert(0xABCD, 1);
+        st.live.live_found_dirty = true;
+        st.live.pending_pickups = vec![LivePickup {
+            hash: 0xABCD,
+            meta_30: 0,
+            meta_38: 0x68DF_C7F8,
+            x: 105.0,
+            y: 100.0,
+        }];
+
+        st.sync_live_collectibles();
+        assert!(st.progress.found.collected().is_empty());
+        assert!(st.live.live_found_dirty);
+        assert_eq!(st.live.pending_pickups.len(), 1);
+
+        st.bridge_init_in_flight = false;
+        st.sync_live_collectibles();
+        assert_eq!(found_keys(&st), HashSet::from(["m1".to_string()]));
+        assert!(!st.progress.found.contains("m2"));
+        assert!(st.live.pending_pickups.is_empty());
         st.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&st.exe_dir);
     }

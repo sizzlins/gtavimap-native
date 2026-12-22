@@ -112,6 +112,9 @@ impl FoundLedger {
     pub fn migrate_aliases(&mut self, aliases: &HashMap<String, String>) -> bool {
         let mut changed = false;
         for (old, new) in aliases {
+            if old == new {
+                continue;
+            }
             let old_found = self.collected.remove(old);
             let old_save = self.save_synced.remove(old);
             if !old_found && !old_save {
@@ -123,9 +126,11 @@ impl FoundLedger {
             let new_was_found = self.collected.contains(new);
             if old_found {
                 self.collected.insert(new.clone());
-            }
-            if old_save && old_found && !new_was_found {
-                self.save_synced.insert(new.clone());
+                if !old_save {
+                    self.save_synced.remove(new);
+                } else if !new_was_found {
+                    self.save_synced.insert(new.clone());
+                }
             }
             changed = true;
         }
@@ -248,6 +253,32 @@ mod tests {
         assert!(!ledger.undo(), "stale undo for migrated key must be cleared");
         assert_eq!(ledger.apply_save_snapshot(&set(&[])), (0, 0));
         assert!(ledger.contains("new"));
+    }
+
+    #[test]
+    fn alias_migration_preserves_manual_ownership_on_merge_and_ignores_self_alias() {
+        // Manual old merging into save-owned new keeps manual ownership.
+        let mut merged = ledger(&["old", "new"], &["new"]);
+        let aliases = HashMap::from([("old".to_string(), "new".to_string())]);
+        assert!(merged.migrate_aliases(&aliases));
+        assert!(merged.contains("new") && !merged.is_save_owned("new"));
+        assert_eq!(merged.apply_save_snapshot(&set(&[])), (0, 0));
+        assert!(merged.contains("new"));
+
+        // Many-to-one merge with one manual and one save-owned alias keeps manual ownership.
+        let mut multi = ledger(&["m_old", "s_old"], &["s_old"]);
+        let multi_aliases = HashMap::from([
+            ("m_old".to_string(), "merged".to_string()),
+            ("s_old".to_string(), "merged".to_string()),
+        ]);
+        assert!(multi.migrate_aliases(&multi_aliases));
+        assert!(multi.contains("merged") && !multi.is_save_owned("merged"));
+        assert_eq!(multi.apply_save_snapshot(&set(&[])), (0, 0));
+        assert!(multi.contains("merged"));
+
+        // Self-alias is a no-op.
+        let self_alias = HashMap::from([("merged".to_string(), "merged".to_string())]);
+        assert!(!multi.migrate_aliases(&self_alias));
     }
 
     #[test]

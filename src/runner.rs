@@ -33,12 +33,19 @@ impl RunnerLayout {
         self.bases().map(|b| b.join("scripts"))
     }
 
-    pub fn route_plugin_installed(&self) -> bool {
+    pub fn has_mods_route_plugin(&self) -> bool {
         self.bases().iter().any(|b| {
-            b.join("plugins").join("gtavimap_route.asi").is_file()
-                || b.join("mods").join("gtavimap_route.dll").is_file()
+            b.join("mods").join("gtavimap_route.dll").is_file()
                 || b.join("mods").join("gtavimap_route.asi").is_file()
         })
+    }
+
+    pub fn route_plugin_installed(&self) -> bool {
+        self.has_mods_route_plugin()
+            || self
+                .bases()
+                .iter()
+                .any(|b| b.join("plugins").join("gtavimap_route.asi").is_file())
     }
 
     pub fn mod_storage_file(&self, larp_exe: bool) -> Option<PathBuf> {
@@ -75,9 +82,6 @@ pub fn candidate_layouts(active: Option<&RunnerLayout>) -> Vec<RunnerLayout> {
     out
 }
 
-pub fn route_plugin_installed_in_candidates(layouts: &[RunnerLayout]) -> bool {
-    layouts.iter().any(RunnerLayout::route_plugin_installed)
-}
 
 fn canonical_dir_key(dir: &Path) -> String {
     dir.canonicalize()
@@ -204,10 +208,7 @@ pub fn target_report(
     let mut seen: HashSet<String> = HashSet::new();
     let mut targets = Vec::new();
     for layout in layouts {
-        let mod_dll_present = layout
-            .bases()
-            .iter()
-            .any(|b| b.join("mods").join("gtavimap_route.dll").is_file());
+        let mod_dll_present = layout.has_mods_route_plugin();
         for base in layout.bases() {
             let scripts = base.join("scripts");
             if !scripts.is_dir() || !seen.insert(canonical_dir_key(&scripts)) {

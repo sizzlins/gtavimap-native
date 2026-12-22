@@ -231,6 +231,19 @@
         fs::write(no_plugins.join("scripts").join("gtavimap_sync.luau"), b"--v2").unwrap();
         let layouts = vec![RunnerLayout::for_root(&no_plugins)];
         assert!(target_report(&layouts, b"--v2", b"ASI_V2").is_empty());
+
+        // An existing mods\gtavimap_route.asi suppresses installing a duplicate in plugins\.
+        let mods_asi = dir.join("ModsAsi");
+        fs::create_dir_all(mods_asi.join("scripts")).unwrap();
+        fs::create_dir_all(mods_asi.join("plugins")).unwrap();
+        fs::create_dir_all(mods_asi.join("mods")).unwrap();
+        fs::write(mods_asi.join("mods").join("gtavimap_route.asi"), b"EXISTING").unwrap();
+        let mods_layout = RunnerLayout::for_root(&mods_asi);
+        assert!(mods_layout.route_plugin_installed());
+        let report = target_report(&[mods_layout], b"--v2", b"ASI_V2");
+        assert!(report.need_sync() && !report.need_asi());
+        assert_eq!(report.install(b"--v2", b"ASI_V2").unwrap(), (1, 0));
+        assert!(!mods_asi.join("plugins").join("gtavimap_route.asi").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

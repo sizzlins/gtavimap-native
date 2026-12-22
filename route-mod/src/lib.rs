@@ -317,9 +317,7 @@ impl RouteHost for GameHost {
     }
 
     fn clear_preempted(&mut self) {
-        if !self.trial_busy() {
-            TRIAL_SLOT_PREEMPTED.store(false, Ordering::Release);
-        }
+        TRIAL_SLOT_PREEMPTED.store(false, Ordering::Release);
     }
 
     fn ask(&mut self, slot: Slot, use_helper: bool, fastest: bool) {

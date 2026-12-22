@@ -40,8 +40,6 @@ struct FakeHost {
     exports: Vec<(f32, bool)>,
     clears: usize,
     logs: Vec<String>,
-    point_reads: Vec<Slot>,
-    pin_reads: usize,
 }
 
 impl FakeHost {
@@ -65,8 +63,6 @@ impl FakeHost {
             exports: Vec::new(),
             clears: 0,
             logs: Vec::new(),
-            point_reads: Vec::new(),
-            pin_reads: 0,
         }
     }
 
@@ -76,8 +72,6 @@ impl FakeHost {
         self.exports.clear();
         self.clears = 0;
         self.logs.clear();
-        self.point_reads.clear();
-        self.pin_reads = 0;
     }
 
     fn start_fastest_on(&mut self, p: &mut Planner, baseline_len: f32) {
@@ -431,13 +425,44 @@ fn pin_moved_over_ten_metres_refreshes_slot0() {
     p.step(&mut h);
     assert!(h.answered);
 
-    h.now_ms = 1700;
+    // Step at 60 FPS past the 350 ms export cadence so a shared timer would starve.
     h.pin = Some(pt(15.0, 0.0));
     h.reset_events();
-    p.step(&mut h);
+    let mut now = 1116;
+    while now <= 1700 {
+        h.now_ms = now;
+        p.step(&mut h);
+        if !h.asks.is_empty() {
+            break;
+        }
+        now += 16;
+    }
     assert!(!h.answered);
     assert_eq!(h.clears, 1);
     assert_eq!(h.asks, vec![(Slot::Waypoint, false, true)]);
+}
+
+#[test]
+fn clear_gain_does_not_abort_below_min_gain_on_short_route() {
+    let mut p = Planner::new();
+    let mut h = FakeHost::new();
+    h.start_fastest_on(&mut p, 200.0);
+
+    // Trial 0 saves 55 m (> 25% of 200 m, but < 60 m K_MIN_GAIN) — must keep searching.
+    h.reset_events();
+    h.now_ms = 1200;
+    h.trial = Some(route(145.0, pt(0.0, 0.0)));
+    p.step(&mut h);
+    assert!(!h.answered, "must not abort early below K_MIN_GAIN");
+    assert_eq!(h.asks, vec![(Slot::Trial, true, true)]);
+
+    // Trial 1 saves 80 m (>= K_MIN_GAIN and > 25%) — early stop and adopt it.
+    h.reset_events();
+    h.now_ms = 1300;
+    h.trial = Some(route(120.0, pt(0.0, 0.0)));
+    p.step(&mut h);
+    assert!(h.answered);
+    assert_eq!(h.exports, vec![(120.0, true)]);
 }
 
 #[test]

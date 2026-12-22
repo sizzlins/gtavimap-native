@@ -92,6 +92,7 @@ pub(crate) struct Planner {
     phase: Phase,
     pin: Point,
     last_export_ms: u64,
+    last_pin_check_ms: u64,
     last_slot0_sig: (i32, i32),
     game_fastest: Option<bool>,
     trial_slot: TrialSlot,
@@ -106,6 +107,7 @@ impl Planner {
             phase: Phase::Idle,
             pin: Point::default(),
             last_export_ms: 0,
+            last_pin_check_ms: 0,
             last_slot0_sig: (0, 0),
             game_fastest: None,
             trial_slot: TrialSlot::Foreign,
@@ -164,7 +166,8 @@ impl Planner {
             return;
         }
 
-        if matches!(self.phase, Phase::Idle) && now.saturating_sub(self.last_export_ms) >= 500 {
+        if matches!(self.phase, Phase::Idle) && now.saturating_sub(self.last_pin_check_ms) >= 500 {
+            self.last_pin_check_ms = now;
             if let Some(cur_pin) = host.job_pin() {
                 if (cur_pin.x - self.pin.x).hypot(cur_pin.y - self.pin.y) > 10.0 {
                     self.reset_active_search(host);
@@ -194,6 +197,7 @@ impl Planner {
                     return;
                 };
                 self.pin = pin;
+                self.last_pin_check_ms = now;
                 self.last_slot0_sig = (s0_count, s0_len.round() as i32);
                 if game_fastest {
                     self.export_slot(host, Slot::Waypoint, s0_len, true, now);
@@ -253,7 +257,7 @@ impl Planner {
                                 gain: trial_gain,
                                 points,
                             });
-                            clear_gain = trial_gain > cur_base * K_CLEAR_GAIN;
+                            clear_gain = trial_gain >= K_MIN_GAIN && trial_gain > cur_base * K_CLEAR_GAIN;
                         }
                     }
                 }

@@ -2961,4 +2961,19 @@ mod tests {
         assert!(!streamed.wishlist.completed);
         assert_eq!(streamed.wishlist.delivered_models, HashSet::from(["zorrusso".to_string(), "dubsta".to_string()]));
     }
+
+    #[test]
+    fn card_key_candidate_hashes_maps_team_prefixes_and_colors() {
+        let ed = card_key_candidate_hashes("native_cards_ed_comics", "card_ed_comics_prof_bob_deep_red");
+        assert!(ed.contains(&joaat("collectiblecardseduniprofbobdeepred")));
+
+        let th = card_key_candidate_hashes("native_cards_top_hooker", "card_top_hooker_marlin_standard");
+        assert!(th.contains(&joaat("collectiblecardshookermarlin")));
+
+        let bw = card_key_candidate_hashes("native_cards_backyard_wrestling", "card_backyard_wrestling_el_fuego_gold");
+        assert!(bw.contains(&joaat("collectiblecardsbywrestlingelfuegogold")));
+
+        let cf = card_key_candidate_hashes("native_cards_club_futbol", "card_club_futbol_diego_silva_silver");
+        assert!(cf.contains(&joaat("collectiblecardsclubfutboldiegosilvasilver")));
+    }
 }

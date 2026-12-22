@@ -131,7 +131,9 @@ impl WaypointExchange {
         }
         if self.pending.is_none() && !waypoint_report_matches(self.waypoint, reported) {
             self.waypoint = reported;
-            self.route = None;
+            if self.active_route().is_none() {
+                self.route = None;
+            }
             return true;
         }
         false
@@ -374,5 +376,21 @@ mod tests {
             session_started_at: None,
         };
         assert!(!ex.observe_report(missing_session, now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn in_game_report_keeps_already_received_matching_route() {
+        let now = Instant::now();
+        let mut ex = WaypointExchange::new(None);
+        assert!(ex.observe_route(RouteUpdate::Active(route((900.0, 900.0)))));
+        assert!(ex.observe_report(fresh(Some((900.0, 900.0))), now));
+        assert!(ex.active_route().is_some());
+
+        let moved = WaypointReport {
+            mtime: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(102)),
+            ..fresh(Some((100.0, 100.0)))
+        };
+        assert!(ex.observe_report(moved, now + Duration::from_secs(1)));
+        assert!(ex.route().is_none());
     }
 }
