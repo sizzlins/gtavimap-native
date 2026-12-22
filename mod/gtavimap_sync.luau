@@ -161,16 +161,21 @@ local function owns_kit(ped: string, kit: number): boolean
     return ok and has == true
 end
 
-local function read_done(w: { number }): boolean?
-    buffer.writeu32(sid, 0, w[1])
-    buffer.writeu32(sid, 4, w[2])
-    buffer.writeu32(sid, 8, w[3])
+local function read_stat_int(base: number, item: number, scope: number): number?
+    buffer.writeu32(sid, 0, base)
+    buffer.writeu32(sid, 4, item)
+    buffer.writeu32(sid, 8, scope)
     buffer.writeu32(out, 0, 0)
     local ok, got = pcall(vise.native.call, "STATS::STAT_ID_GET_INT", "buf,buf->b", sid, out)
     if not ok or got ~= true then
         return nil
     end
-    return buffer.readi32(out, 0) ~= 0
+    return buffer.readi32(out, 0)
+end
+
+local function read_done(w: { number }): boolean?
+    local v = read_stat_int(w[1], w[2], w[3])
+    return if v == nil then nil else v ~= 0
 end
 
 local function finish_sweep()
@@ -345,29 +350,18 @@ local function valid_handle(h: any): boolean
     if vise.native ~= nil and type(vise.native.handle_valid) == "function" then
         return type(h) == "string" and vise.native.handle_valid(h) == true
     end
-    if type(h) ~= "string" or #h == 0 or h == "0" then
-        return false
-    end
     -- VISE entity handles are fixed-width raw byte strings; reject zero/space padding only.
-    for i = 1, #h do
-        local b = string.byte(h, i) or 0
-        if b ~= 0 and b ~= 32 and b ~= 9 and b ~= 10 and b ~= 13 then
-            return true
-        end
-    end
-    return false
+    return type(h) == "string" and h ~= "0" and string.find(h, "[^%z%s]") ~= nil
 end
 
-local function read_stat_int(base: number, item: number, scope: number): number?
-    buffer.writeu32(sid, 0, base)
-    buffer.writeu32(sid, 4, item)
-    buffer.writeu32(sid, 8, scope)
-    buffer.writeu32(out, 0, 0)
-    local ok, got = pcall(vise.native.call, "STATS::STAT_ID_GET_INT", "buf,buf->b", sid, out)
-    if not ok or got ~= true then
-        return nil
+local function count_remaining_wishlist(): number
+    local remaining = 0
+    for _, car in WISHLIST_CARS do
+        if not is_delivered(car.model) then
+            remaining += 1
+        end
     end
-    return buffer.readi32(out, 0)
+    return remaining
 end
 
 local function compass_dir(dx: number, dy: number): string
@@ -406,6 +400,7 @@ local function clear_all_wl_visuals()
     end
     wl_tracked = {}
     wl_acknowledged = {}
+    wl_snoozed = {}
 end
 
 local function flush_pending_blips()
@@ -633,12 +628,7 @@ local function update_wishlist(dt: number, ped: string)
         if randy_fenced ~= nil then
             wl_last_randy_fenced = randy_fenced
         end
-        local remaining = 0
-        for _, car in WISHLIST_CARS do
-            if not is_delivered(car.model) then
-                remaining += 1
-            end
-        end
+        local remaining = count_remaining_wishlist()
         if next(wl_tracked) ~= nil then
             clear_all_wl_visuals()
         end
@@ -678,12 +668,7 @@ local function update_wishlist(dt: number, ped: string)
         end
         wl_last_randy_fenced = randy_fenced
     end
-    local remaining = 0
-    for _, car in WISHLIST_CARS do
-        if not is_delivered(car.model) then
-            remaining += 1
-        end
-    end
+    local remaining = count_remaining_wishlist()
     local completed = cfg_completed or remaining == 0
     if completed then
         clear_all_wl_visuals()
@@ -748,9 +733,9 @@ local function update_wishlist(dt: number, ped: string)
 
     for model, hit in best_by_model do
         local dir = compass_dir(hit.x - px, hit.y - py)
-        local prev = wl_tracked[model]
-        if prev == nil then
-            local entry: TrackedCar = {
+        local entry = wl_tracked[model]
+        if entry == nil then
+            entry = {
                 model = model,
                 name = hit.car.name,
                 handle = hit.handle,
@@ -763,31 +748,22 @@ local function update_wishlist(dt: number, ped: string)
                 highlighted = false,
             }
             wl_tracked[model] = entry
-            if not wl_snoozed[model] and not wl_acknowledged[hit.handle] then
-                pcall(vise.native.call, "GRAPHICS::_SET_HIGHLIGHT_FOR_ENTITY", "h,b,v3->", hit.handle, true, 1.0, 0.78, 0.15)
-                entry.highlighted = true
+        else
+            if entry.handle ~= hit.handle then
+                clear_car_visuals(entry)
+                entry.handle = hit.handle
+            end
+            entry.x, entry.y, entry.z, entry.dist, entry.dir = hit.x, hit.y, hit.z, hit.dist, dir
+        end
+        if not wl_snoozed[model] and not wl_acknowledged[hit.handle] then
+            -- Re-apply highlight each scan so moving/streaming vehicles keep glowing until interacted with.
+            pcall(vise.native.call, "GRAPHICS::_SET_HIGHLIGHT_FOR_ENTITY", "h,b,v3->", hit.handle, true, 1.0, 0.78, 0.15)
+            entry.highlighted = true
+            if entry.blip == nil then
                 local ok_b, bid = pcall(vise.native.call, "MAP::BLIP_ADD_FOR_ENTITY", "u32,h,u32,i32,v3,b->i32", BLIP_STYLE_WAYPOINT, hit.handle, 0, 0, 0.0, 0.0, 0.0, false)
                 if ok_b and type(bid) == "number" and bid ~= 0 then
                     entry.blip = bid
                     pcall(vise.native.call, "MAP::_BLIP_OVERRIDE_COLOUR", "i32,b,u32->b", bid, true, BLIP_COLOR_YELLOW)
-                end
-            end
-        else
-            if prev.handle ~= hit.handle then
-                clear_car_visuals(prev)
-                prev.handle = hit.handle
-            end
-            prev.x, prev.y, prev.z, prev.dist, prev.dir = hit.x, hit.y, hit.z, hit.dist, dir
-            if not wl_snoozed[model] and not wl_acknowledged[hit.handle] then
-                -- Re-apply highlight each scan so moving/streaming vehicles keep glowing until interacted with.
-                pcall(vise.native.call, "GRAPHICS::_SET_HIGHLIGHT_FOR_ENTITY", "h,b,v3->", hit.handle, true, 1.0, 0.78, 0.15)
-                prev.highlighted = true
-                if prev.blip == nil then
-                    local ok_b, bid = pcall(vise.native.call, "MAP::BLIP_ADD_FOR_ENTITY", "u32,h,u32,i32,v3,b->i32", BLIP_STYLE_WAYPOINT, hit.handle, 0, 0, 0.0, 0.0, 0.0, false)
-                    if ok_b and type(bid) == "number" and bid ~= 0 then
-                        prev.blip = bid
-                        pcall(vise.native.call, "MAP::_BLIP_OVERRIDE_COLOUR", "i32,b,u32->b", bid, true, BLIP_COLOR_YELLOW)
-                    end
                 end
             end
         end
@@ -823,7 +799,7 @@ vise.on_tick(function(dt)
         return
     end
     local ok, ped = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->h")
-    if not ok or type(ped) ~= "string" or ped == "" or ped == "0" then
+    if not ok or not valid_handle(ped) then
         cursor, sweep, sweep_ok = 1, {}, true -- not in play (menu / loading): restart the sweep once back
         if next(wl_tracked) ~= nil then
             clear_all_wl_visuals()

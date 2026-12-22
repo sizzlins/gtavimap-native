@@ -1,8 +1,6 @@
-use super::Point;
-use std::rc::Rc;
+//! Fastest GPS better-side ring search and slot-3 orchestration.
 
-pub(crate) type JobId = u64;
-pub(crate) type HelperId = u64;
+use crate::Point;
 
 const K_RINGS: [f32; 2] = [14.0, 28.0];
 const K_DIRECTIONS: usize = 8;
@@ -14,520 +12,324 @@ const K_TOO_SHORT: f32 = 150.0;
 const K_CLEAR_GAIN: f32 = 0.25;
 const K_TRIAL_MS: u64 = 2500;
 
+#[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Slot {
-    Waypoint,
-    Trial,
+    Waypoint = 0,
+    Trial = 3,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum BlipRef {
-    Job,
-    Helper(HelperId),
-}
-
-#[derive(Debug)]
-pub(crate) enum Action {
-    Log(String),
-    Ask {
-        job: JobId,
-        slot: Slot,
-        target: BlipRef,
-        fastest: bool,
-    },
-    StopRoute {
-        slot: Slot,
-    },
-    ClearPreempted,
-    SetAnswered {
-        job: JobId,
-    },
-    CreateHelper {
-        id: HelperId,
-        at: Point,
-    },
-    DropHelper,
-    MoveHelper {
-        id: HelperId,
-        to: Point,
-    },
-    ExportRoute {
-        pin: Point,
-        length_m: f32,
-        game_fastest: bool,
-        points: Rc<Vec<(f32, f32)>>,
-    },
-    ClearExport,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct FreshJob {
-    pub id: JobId,
-    pub log_tag: String,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RouteObservation {
-    pub ready: bool,
-    pub length: f32,
-    pub count: i32,
-    pub end: Option<Point>,
-    pub points: Option<Rc<Vec<(f32, f32)>>>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct RouteNeeds {
-    pub slot0: bool,
-    pub slot0_points: bool,
-    pub trial: bool,
-    pub trial_points: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Observation {
-    pub now_ms: u64,
-    pub cfg: Option<bool>,
-    pub fresh_job: Option<FreshJob>,
-    pub job_pin: Option<Point>,
-    pub waypoint_active: bool,
-    pub slot0: RouteObservation,
-    pub trial: RouteObservation,
-    pub trial_busy: bool,
-    pub trial_preempted: bool,
-    pub helper_present: bool,
+pub(crate) trait RouteHost {
+    fn now_ms(&self) -> u64;
+    fn poll_cfg(&mut self) -> Option<bool>;
+    fn take_fresh_job(&mut self) -> Option<String>;
+    fn clear_job(&mut self);
+    fn job_pin(&self) -> Option<Point>;
+    fn waypoint_active(&self) -> bool;
+    /// Ready route metadata `(point_count, length_m)` for `slot`, or `None` if not ready.
+    fn route_meta(&self, slot: Slot) -> Option<(i32, f32)>;
+    fn route_end(&self, slot: Slot) -> Option<Point>;
+    fn read_route_points(&self, slot: Slot, out: &mut Vec<(f32, f32)>);
+    fn trial_busy(&self) -> bool;
+    fn trial_preempted(&self) -> bool;
+    fn clear_preempted(&mut self);
+    fn ask(&mut self, slot: Slot, use_helper: bool, fastest: bool);
+    fn stop_trial(&mut self);
+    fn set_answered(&mut self);
+    fn clear_answered(&mut self);
+    fn create_helper(&mut self, at: Point) -> bool;
+    fn move_helper(&mut self, to: Point);
+    fn drop_helper(&mut self);
+    fn export_route(&mut self, pin: Point, length_m: f32, game_fastest: bool, points: &[(f32, f32)]);
+    fn clear_export(&mut self);
+    fn log(&mut self, msg: &str);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Idle,
-    WaitBaseline,
-    AppBaseline,
-    Trial,
-    AppRefresh,
+enum TrialSlot {
+    Foreign,
+    OwnedIdle,
+    OwnedActive,
 }
 
-#[derive(Clone, Copy)]
-enum HelperState {
-    None,
-    Creating(HelperId),
-    Active(HelperId),
+struct BestTrial {
+    point: Point,
+    len: f32,
+    gain: f32,
+    points: Vec<(f32, f32)>,
 }
 
-pub(crate) struct Planner {
-    phase: Phase,
-    job: Option<JobId>,
-    pin: Point,
-    best: Point,
+struct TrialSearch {
     baseline_len: f32,
     baseline_end_dist: f32,
-    slot0_at_trials_start: f32,
-    best_gain: f32,
-    best_len: f32,
-    best_points: Rc<Vec<(f32, f32)>>,
+    slot0_start: f32,
+    best: Option<BestTrial>,
     trial: usize,
     trial_began: u64,
     trials_began: u64,
-    clear: bool,
+}
+
+impl TrialSearch {
+    fn effective_baseline(&self, game_fastest: bool, host: &dyn RouteHost) -> f32 {
+        let cur_slot0 = host
+            .route_meta(Slot::Waypoint)
+            .map_or(self.slot0_start, |(_, len)| len);
+        effective_trial_baseline(game_fastest, self.baseline_len, self.slot0_start, cur_slot0)
+    }
+}
+
+enum Phase {
+    Idle,
+    WaitBaseline,
+    AppBaseline { began: u64 },
+    Trial(TrialSearch),
+    AppRefresh { began: u64 },
+}
+
+pub(crate) struct Planner {
+    has_job: bool,
+    has_helper: bool,
+    phase: Phase,
+    pin: Point,
     last_export_ms: u64,
     last_slot0_sig: (i32, i32),
-    game_fastest: bool,
-    cfg_initialized: bool,
-    trial_owned: bool,
-    trial_slot_ours: bool,
-    preempted: bool,
-    helper: HelperState,
-    begin_pending: bool,
-    next_helper_id: u64,
+    game_fastest: Option<bool>,
+    trial_slot: TrialSlot,
+    scratch_pts: Vec<(f32, f32)>,
 }
 
 impl Planner {
     pub(crate) fn new() -> Self {
         Self {
+            has_job: false,
+            has_helper: false,
             phase: Phase::Idle,
-            job: None,
             pin: Point::default(),
-            best: Point::default(),
-            baseline_len: 0.0,
-            baseline_end_dist: 0.0,
-            slot0_at_trials_start: 0.0,
-            best_gain: 0.0,
-            best_len: 0.0,
-            best_points: Rc::default(),
-            trial: 0,
-            trial_began: 0,
-            trials_began: 0,
-            clear: false,
             last_export_ms: 0,
             last_slot0_sig: (0, 0),
-            game_fastest: true,
-            cfg_initialized: false,
-            trial_owned: false,
-            trial_slot_ours: false,
-            preempted: false,
-            helper: HelperState::None,
-            begin_pending: false,
-            next_helper_id: 1,
+            game_fastest: None,
+            trial_slot: TrialSlot::Foreign,
+            scratch_pts: Vec::new(),
         }
     }
 
-    pub(crate) fn step(&mut self, obs: Observation) -> Vec<Action> {
-        let mut actions = Vec::new();
-        let now = obs.now_ms;
+    pub(crate) fn step(&mut self, host: &mut dyn RouteHost) {
+        let now = host.now_ms();
 
         let mut cfg_changed = false;
-        if let Some(want) = obs.cfg {
-            cfg_changed = self.cfg_initialized && want != self.game_fastest;
-            self.game_fastest = want;
-            self.cfg_initialized = true;
+        if let Some(want) = host.poll_cfg() {
+            cfg_changed = self.game_fastest.is_some_and(|prev| prev != want);
+            self.game_fastest = Some(want);
             if cfg_changed {
-                actions.push(Action::Log(format!(
+                host.log(&format!(
                     "in-game route cfg -> {} (legal)",
                     if want { "on" } else { "off" }
-                )));
+                ));
             }
         }
+        let game_fastest = self.game_fastest.unwrap_or(true);
 
-        if let HelperState::Creating(id) = self.helper {
-            if obs.helper_present {
-                self.helper = HelperState::Active(id);
-                self.begin_pending = true;
-            } else {
-                self.helper = HelperState::None;
+        if host.trial_preempted() {
+            self.trial_slot = TrialSlot::Foreign;
+            if matches!(self.phase, Phase::Trial(_)) {
+                self.drop_helper(host);
             }
-        }
-
-        self.preempted = obs.trial_preempted;
-        if self.preempted {
-            self.trial_owned = false;
-            self.trial_slot_ours = false;
-            if matches!(self.phase, Phase::AppBaseline | Phase::Trial | Phase::AppRefresh) {
+            if matches!(self.phase, Phase::AppBaseline { .. } | Phase::Trial(_) | Phase::AppRefresh { .. }) {
                 self.phase = Phase::Idle;
-                self.begin_pending = false;
             }
-            if !obs.trial_busy {
-                actions.push(Action::ClearPreempted);
-                self.preempted = false;
+            if !host.trial_busy() {
+                host.clear_preempted();
             }
         }
 
-        if let Some(fresh) = obs.fresh_job {
-            self.stop_our_trial(&mut actions);
-            self.drop_helper(&mut actions);
+        if let Some(tag) = host.take_fresh_job() {
+            self.reset_active_search(host);
+            self.has_job = true;
             self.phase = Phase::WaitBaseline;
-            self.job = Some(fresh.id);
-            self.best_points = Rc::default();
-            self.last_slot0_sig = (0, 0);
-            actions.push(Action::ClearExport);
-            actions.push(Action::Log(format!(
-                "new waypoint {} (game_fastest={})",
-                fresh.log_tag, self.game_fastest
-            )));
-            return actions;
+            host.clear_export();
+            host.log(&format!("new waypoint {tag} (game_fastest={game_fastest})"));
+            return;
         }
 
-        let Some(job) = self.job else {
-            return actions;
-        };
+        if !self.has_job {
+            return;
+        }
 
-        if !obs.waypoint_active {
-            self.stop_our_trial(&mut actions);
-            self.drop_helper(&mut actions);
+        if !host.waypoint_active() {
+            self.reset_active_search(host);
             self.phase = Phase::Idle;
-            self.job = None;
-            self.best_points = Rc::default();
-            actions.push(Action::ClearExport);
-            return actions;
+            self.has_job = false;
+            host.clear_job();
+            host.clear_export();
+            return;
         }
 
-        if self.phase == Phase::Idle && now.saturating_sub(self.last_export_ms) >= 500 {
-            if let Some(cur_pin) = obs.job_pin {
+        if matches!(self.phase, Phase::Idle) && now.saturating_sub(self.last_export_ms) >= 500 {
+            if let Some(cur_pin) = host.job_pin() {
                 if (cur_pin.x - self.pin.x).hypot(cur_pin.y - self.pin.y) > 10.0 {
-                    self.stop_our_trial(&mut actions);
-                    self.drop_helper(&mut actions);
-                    self.best_points = Rc::default();
-                    self.last_slot0_sig = (0, 0);
-                    actions.push(Action::ClearExport);
-                    actions.push(Action::Ask {
-                        job,
-                        slot: Slot::Waypoint,
-                        target: BlipRef::Job,
-                        fastest: self.game_fastest,
-                    });
+                    self.reset_active_search(host);
+                    host.clear_export();
+                    host.ask(Slot::Waypoint, false, game_fastest);
                     self.phase = Phase::WaitBaseline;
-                    return actions;
+                    return;
                 }
             }
         }
 
         if cfg_changed {
-            self.stop_our_trial(&mut actions);
-            self.drop_helper(&mut actions);
-            self.best_points = Rc::default();
-            self.last_slot0_sig = (0, 0);
-            actions.push(Action::Ask {
-                job,
-                slot: Slot::Waypoint,
-                target: BlipRef::Job,
-                fastest: self.game_fastest,
-            });
+            self.reset_active_search(host);
+            host.ask(Slot::Waypoint, false, game_fastest);
             self.phase = Phase::WaitBaseline;
-            return actions;
+            return;
         }
 
-        match self.phase {
+        match std::mem::replace(&mut self.phase, Phase::Idle) {
             Phase::WaitBaseline => {
-                if !obs.slot0.ready {
-                    return actions;
-                }
-                let Some(pin) = obs.job_pin else {
-                    return actions;
+                let Some((s0_count, s0_len)) = host.route_meta(Slot::Waypoint) else {
+                    self.phase = Phase::WaitBaseline;
+                    return;
+                };
+                let Some(pin) = host.job_pin() else {
+                    self.phase = Phase::WaitBaseline;
+                    return;
                 };
                 self.pin = pin;
-                let s0_count = obs.slot0.count;
-                let s0_len = obs.slot0.length;
                 self.last_slot0_sig = (s0_count, s0_len.round() as i32);
-                if self.game_fastest {
-                    let pts = obs.slot0.points.clone().filter(|p| p.len() >= 2);
-                    if let Some(points) = pts {
-                        actions.push(Action::ExportRoute {
-                            pin: self.pin,
-                            length_m: s0_len,
-                            game_fastest: true,
-                            points,
-                        });
-                        self.last_export_ms = now;
-                    }
-                    if let Some(end) = obs.slot0.end {
-                        self.start_trials(s0_len, end, now, &obs, &mut actions);
+                if game_fastest {
+                    self.export_slot(host, Slot::Waypoint, s0_len, true, now);
+                    if let Some(end) = host.route_end(Slot::Waypoint) {
+                        self.start_trials(host, s0_len, end, now, true);
                     } else {
-                        actions.push(Action::SetAnswered { job });
-                        self.phase = Phase::Idle;
+                        host.set_answered();
                     }
-                } else if self.try_ask_trial(BlipRef::Job, obs.trial_busy, &mut actions) {
-                    self.trial_began = now;
-                    self.phase = Phase::AppBaseline;
+                } else if self.try_ask_trial(host, false) {
+                    self.phase = Phase::AppBaseline { began: now };
                 } else {
-                    let pts = obs.slot0.points.clone().filter(|p| p.len() >= 2);
-                    if let Some(points) = pts {
-                        actions.push(Action::ExportRoute {
-                            pin: self.pin,
-                            length_m: s0_len,
-                            game_fastest: false,
-                            points,
-                        });
-                        self.last_export_ms = now;
-                    }
-                    self.phase = Phase::Idle;
+                    self.export_slot(host, Slot::Waypoint, s0_len, false, now);
                 }
             }
-            Phase::AppBaseline => {
-                let ready = obs.trial.ready;
-                if !ready && now.saturating_sub(self.trial_began) < K_TRIAL_MS {
-                    return actions;
-                }
-                if !ready {
-                    self.stop_our_trial(&mut actions);
-                    self.phase = Phase::Idle;
-                    return actions;
-                }
-                let len = obs.trial.length;
-                if let Some(points) = obs.trial.points.clone().filter(|p| p.len() >= 2) {
-                    actions.push(Action::ExportRoute {
-                        pin: self.pin,
-                        length_m: len,
-                        game_fastest: false,
-                        points,
-                    });
-                    self.last_export_ms = now;
-                }
-                if let Some(end) = obs.trial.end {
-                    self.start_trials(len, end, now, &obs, &mut actions);
+            Phase::AppBaseline { began } => {
+                let Some((_, len)) = host.route_meta(Slot::Trial) else {
+                    if now.saturating_sub(began) < K_TRIAL_MS {
+                        self.phase = Phase::AppBaseline { began };
+                    } else {
+                        self.stop_our_trial(host);
+                    }
+                    return;
+                };
+                self.export_slot(host, Slot::Trial, len, false, now);
+                if let Some(end) = host.route_end(Slot::Trial) {
+                    self.start_trials(host, len, end, now, false);
                 } else {
-                    self.stop_our_trial(&mut actions);
-                    actions.push(Action::SetAnswered { job });
-                    self.phase = Phase::Idle;
+                    self.stop_our_trial(host);
+                    host.set_answered();
                 }
             }
-            Phase::Trial => {
-                if self.begin_pending {
-                    self.begin_pending = false;
-                    if let HelperState::Active(helper) = self.helper {
-                        self.begin_trial(helper, now, &obs, &mut actions);
-                    } else {
-                        actions.push(Action::SetAnswered { job });
-                        self.phase = Phase::Idle;
-                    }
-                    return actions;
+            Phase::Trial(mut s) => {
+                if game_fastest {
+                    self.maybe_export_slot0(host, now, 500);
                 }
-                let HelperState::Active(helper) = self.helper else {
-                    self.helper = HelperState::None;
-                    actions.push(Action::SetAnswered { job });
-                    self.phase = Phase::Idle;
-                    return actions;
-                };
-
-                if self.game_fastest
-                    && now.saturating_sub(self.last_export_ms) >= 500
-                    && obs.slot0.ready
-                {
-                    let count = obs.slot0.count;
-                    let len = obs.slot0.length;
-                    let sig = (count, len.round() as i32);
-                    if sig != self.last_slot0_sig
-                        && count >= 2
-                        && obs.slot0.points.as_ref().is_some_and(|p| p.len() >= 2)
-                    {
-                        let points = obs.slot0.points.clone().unwrap();
-                        actions.push(Action::ExportRoute {
-                            pin: self.pin,
-                            length_m: len,
-                            game_fastest: true,
-                            points,
-                        });
-                        self.last_slot0_sig = sig;
-                    }
-                    self.last_export_ms = now;
+                let trial_meta = host.route_meta(Slot::Trial);
+                if trial_meta.is_none() && now.saturating_sub(s.trial_began) < K_TRIAL_MS {
+                    self.phase = Phase::Trial(s);
+                    return;
                 }
-
-                let ready = obs.trial.ready;
-                if !ready && now.saturating_sub(self.trial_began) < K_TRIAL_MS {
-                    return actions;
-                }
-                let cur_slot0 = if obs.slot0.ready {
-                    obs.slot0.length
-                } else {
-                    self.slot0_at_trials_start
-                };
-                let cur_base = effective_trial_baseline(
-                    self.game_fastest,
-                    self.baseline_len,
-                    self.slot0_at_trials_start,
-                    cur_slot0,
-                );
-                if ready {
-                    if let Some(end) = obs.trial.end {
+                let cur_base = s.effective_baseline(game_fastest, host);
+                let mut clear_gain = false;
+                if let Some((_, len)) = trial_meta {
+                    if let Some(end) = host.route_end(Slot::Trial) {
                         let end_dist = (end.x - self.pin.x).hypot(end.y - self.pin.y);
-                        if end_dist <= self.baseline_end_dist + K_END_SLACK {
-                            let len = obs.trial.length;
-                            let trial_gain = cur_base - len;
-                            if len > 0.0 && trial_gain > self.best_gain {
-                                self.best_gain = trial_gain;
-                                self.best_len = len;
-                                self.best = self.trial_point(self.trial);
-                                self.best_points = obs.trial.points.clone().unwrap_or_default();
-                                self.clear = trial_gain > cur_base * K_CLEAR_GAIN;
-                            }
-                        }
-                    }
-                }
-                let gain = is_meaningful_gain(cur_base, self.best_gain);
-                self.trial += 1;
-                if self.trial < K_TRIALS && !self.clear && !(gain && self.trial % K_DIRECTIONS == 0) {
-                    self.begin_trial(helper, now, &obs, &mut actions);
-                } else {
-                    self.finish_trials(now, &obs, &mut actions);
-                }
-            }
-            Phase::AppRefresh => {
-                let ready = obs.trial.ready;
-                if !ready && now.saturating_sub(self.trial_began) < K_TRIAL_MS {
-                    return actions;
-                }
-                if ready {
-                    if let Some(points) = obs.trial.points.clone().filter(|p| p.len() >= 2) {
-                        actions.push(Action::ExportRoute {
-                            pin: self.pin,
-                            length_m: obs.trial.length,
-                            game_fastest: false,
-                            points,
-                        });
-                    }
-                }
-                self.stop_our_trial(&mut actions);
-                self.last_export_ms = now;
-                self.phase = Phase::Idle;
-            }
-            Phase::Idle => {
-                if self.game_fastest {
-                    if now.saturating_sub(self.last_export_ms) >= 350 && obs.slot0.ready {
-                        let count = obs.slot0.count;
-                        let len = obs.slot0.length;
-                        let sig = (count, len.round() as i32);
-                        if sig != self.last_slot0_sig
-                            && count >= 2
-                            && obs.slot0.points.as_ref().is_some_and(|p| p.len() >= 2)
+                        let prev_gain = s.best.as_ref().map_or(0.0, |b| b.gain);
+                        let trial_gain = cur_base - len;
+                        if end_dist <= s.baseline_end_dist + K_END_SLACK
+                            && len > 0.0
+                            && trial_gain > prev_gain
                         {
-                            let points = obs.slot0.points.clone().unwrap();
-                            actions.push(Action::ExportRoute {
-                                pin: self.pin,
-                                length_m: len,
-                                game_fastest: true,
+                            let mut points = Vec::new();
+                            host.read_route_points(Slot::Trial, &mut points);
+                            s.best = Some(BestTrial {
+                                point: self.trial_point(s.trial),
+                                len,
+                                gain: trial_gain,
                                 points,
                             });
-                            self.last_slot0_sig = sig;
+                            clear_gain = trial_gain > cur_base * K_CLEAR_GAIN;
+                        }
+                    }
+                }
+                let gain = is_meaningful_gain(cur_base, s.best.as_ref().map_or(0.0, |b| b.gain));
+                s.trial += 1;
+                if s.trial < K_TRIALS && !clear_gain && !(gain && s.trial % K_DIRECTIONS == 0) {
+                    self.begin_trial(host, s, now, game_fastest);
+                } else {
+                    self.finish_trials(host, s, now, game_fastest);
+                }
+            }
+            Phase::AppRefresh { began } => {
+                let Some((_, len)) = host.route_meta(Slot::Trial) else {
+                    if now.saturating_sub(began) < K_TRIAL_MS {
+                        self.phase = Phase::AppRefresh { began };
+                        return;
+                    }
+                    self.stop_our_trial(host);
+                    self.last_export_ms = now;
+                    return;
+                };
+                self.export_slot(host, Slot::Trial, len, false, now);
+                self.stop_our_trial(host);
+                self.last_export_ms = now;
+            }
+            Phase::Idle => {
+                if game_fastest {
+                    self.maybe_export_slot0(host, now, 350);
+                } else if now.saturating_sub(self.last_export_ms) >= 600 {
+                    if let Some((count, len)) = host.route_meta(Slot::Waypoint) {
+                        let sig = (count, len.round() as i32);
+                        if sig != self.last_slot0_sig && count >= 2 {
+                            if self.try_ask_trial(host, self.has_helper) {
+                                self.last_slot0_sig = sig;
+                                self.phase = Phase::AppRefresh { began: now };
+                                return;
+                            }
                         }
                         self.last_export_ms = now;
                     }
-                } else if now.saturating_sub(self.last_export_ms) >= 600 && obs.slot0.ready {
-                    let count = obs.slot0.count;
-                    let len = obs.slot0.length;
-                    let sig = (count, len.round() as i32);
-                    if sig != self.last_slot0_sig && count >= 2 {
-                        let target = match self.helper {
-                            HelperState::Active(id) => BlipRef::Helper(id),
-                            _ => BlipRef::Job,
-                        };
-                        if self.try_ask_trial(target, obs.trial_busy, &mut actions) {
-                            self.last_slot0_sig = sig;
-                            self.trial_began = now;
-                            self.phase = Phase::AppRefresh;
-                            return actions;
-                        }
-                    }
-                    self.last_export_ms = now;
                 }
             }
         }
-        actions
     }
 
-    pub(crate) fn route_needs(&self, now_ms: u64) -> RouteNeeds {
-        if self.job.is_none() {
-            return RouteNeeds::default();
+    fn reset_active_search(&mut self, host: &mut dyn RouteHost) {
+        self.stop_our_trial(host);
+        self.drop_helper(host);
+        host.clear_answered();
+        self.last_slot0_sig = (0, 0);
+    }
+
+    fn export_slot(&mut self, host: &mut dyn RouteHost, slot: Slot, len: f32, game_fastest: bool, now: u64) {
+        host.read_route_points(slot, &mut self.scratch_pts);
+        if self.scratch_pts.len() >= 2 {
+            host.export_route(self.pin, len, game_fastest, &self.scratch_pts);
+            self.last_export_ms = now;
         }
-        match self.phase {
-            Phase::Idle if self.game_fastest => {
-                let due = now_ms.saturating_sub(self.last_export_ms) >= 350;
-                RouteNeeds { slot0: due, slot0_points: due, ..RouteNeeds::default() }
-            }
-            Phase::Idle => {
-                let due = now_ms.saturating_sub(self.last_export_ms) >= 600;
-                RouteNeeds { slot0: due, ..RouteNeeds::default() }
-            }
-            Phase::WaitBaseline => RouteNeeds {
-                slot0: true,
-                slot0_points: true,
-                ..RouteNeeds::default()
-            },
-            Phase::AppBaseline => RouteNeeds {
-                slot0: true,
-                trial: true,
-                trial_points: true,
-                ..RouteNeeds::default()
-            },
-            Phase::AppRefresh => RouteNeeds {
-                trial: true,
-                trial_points: true,
-                ..RouteNeeds::default()
-            },
-            Phase::Trial => RouteNeeds {
-                slot0: true,
-                slot0_points: self.game_fastest
-                    && now_ms.saturating_sub(self.last_export_ms) >= 500,
-                trial: true,
-                trial_points: true,
-            },
+    }
+
+    fn maybe_export_slot0(&mut self, host: &mut dyn RouteHost, now: u64, interval_ms: u64) {
+        if now.saturating_sub(self.last_export_ms) < interval_ms {
+            return;
         }
+        let Some((count, len)) = host.route_meta(Slot::Waypoint) else {
+            return;
+        };
+        let sig = (count, len.round() as i32);
+        if sig != self.last_slot0_sig && count >= 2 {
+            host.read_route_points(Slot::Waypoint, &mut self.scratch_pts);
+            if self.scratch_pts.len() >= 2 {
+                host.export_route(self.pin, len, true, &self.scratch_pts);
+                self.last_slot0_sig = sig;
+            }
+        }
+        self.last_export_ms = now;
     }
 
     fn trial_point(&self, trial: usize) -> Point {
@@ -539,152 +341,123 @@ impl Planner {
         }
     }
 
-    fn stop_our_trial(&mut self, actions: &mut Vec<Action>) {
-        if should_stop_trial_slot(self.trial_owned, self.preempted) {
-            actions.push(Action::StopRoute { slot: Slot::Trial });
-        }
-        self.trial_owned = false;
-    }
-
-    fn drop_helper(&mut self, actions: &mut Vec<Action>) {
-        actions.push(Action::DropHelper);
-        self.helper = HelperState::None;
-        self.begin_pending = false;
-    }
-
-    fn begin_trial(&mut self, helper: HelperId, now: u64, obs: &Observation, actions: &mut Vec<Action>) {
-        actions.push(Action::MoveHelper {
-            id: helper,
-            to: self.trial_point(self.trial),
-        });
-        if self.try_ask_trial(BlipRef::Helper(helper), obs.trial_busy, actions) {
-            self.trial_began = now;
-        } else {
-            self.finish_trials(now, obs, actions);
+    fn stop_our_trial(&mut self, host: &mut dyn RouteHost) {
+        if self.trial_slot == TrialSlot::OwnedActive && !host.trial_preempted() {
+            host.stop_trial();
+            self.trial_slot = TrialSlot::OwnedIdle;
         }
     }
 
-    fn try_ask_trial(&mut self, target: BlipRef, busy: bool, actions: &mut Vec<Action>) -> bool {
-        if !can_claim_trial_state(self.trial_owned, self.trial_slot_ours, self.preempted, busy) {
+    fn drop_helper(&mut self, host: &mut dyn RouteHost) {
+        if self.has_helper {
+            host.drop_helper();
+            self.has_helper = false;
+        }
+    }
+
+    fn try_ask_trial(&mut self, host: &mut dyn RouteHost, use_helper: bool) -> bool {
+        if host.trial_preempted() {
             return false;
         }
-        if self.trial_owned || busy {
-            actions.push(Action::StopRoute { slot: Slot::Trial });
-        }
-        let Some(job) = self.job else {
+        let busy = host.trial_busy();
+        if busy && self.trial_slot == TrialSlot::Foreign {
             return false;
-        };
-        actions.push(Action::Ask {
-            job,
-            slot: Slot::Trial,
-            target,
-            fastest: true,
-        });
-        self.trial_owned = true;
-        self.trial_slot_ours = true;
+        }
+        if self.trial_slot == TrialSlot::OwnedActive || busy {
+            host.stop_trial();
+        }
+        host.ask(Slot::Trial, use_helper, true);
+        self.trial_slot = TrialSlot::OwnedActive;
         true
     }
 
     fn start_trials(
         &mut self,
+        host: &mut dyn RouteHost,
         baseline_len: f32,
         end: Point,
         now: u64,
-        obs: &Observation,
-        actions: &mut Vec<Action>,
+        game_fastest: bool,
     ) {
-        self.baseline_len = baseline_len;
-        self.baseline_end_dist = (end.x - self.pin.x).hypot(end.y - self.pin.y);
         if baseline_len < K_TOO_SHORT {
-            if let Some(job) = self.job {
-                actions.push(Action::SetAnswered { job });
-            }
-            self.phase = Phase::Idle;
+            self.stop_our_trial(host);
+            host.set_answered();
             return;
         }
-        let id = self.next_helper_id;
-        self.next_helper_id += 1;
-        actions.push(Action::CreateHelper { id, at: self.pin });
-        self.helper = HelperState::Creating(id);
-        self.begin_pending = false;
-        self.slot0_at_trials_start = if obs.slot0.ready {
-            obs.slot0.length
-        } else {
-            baseline_len
+        if !host.create_helper(self.pin) {
+            self.stop_our_trial(host);
+            host.set_answered();
+            return;
+        }
+        self.has_helper = true;
+        let slot0_start = host
+            .route_meta(Slot::Waypoint)
+            .map_or(baseline_len, |(_, len)| len);
+        let search = TrialSearch {
+            baseline_len,
+            baseline_end_dist: (end.x - self.pin.x).hypot(end.y - self.pin.y),
+            slot0_start,
+            best: None,
+            trial: 0,
+            trial_began: now,
+            trials_began: now,
         };
-        self.best_gain = 0.0;
-        self.best_len = 0.0;
-        self.best_points = Rc::default();
-        self.trial = 0;
-        self.clear = false;
-        self.trials_began = now;
-        self.phase = Phase::Trial;
+        self.begin_trial(host, search, now, game_fastest);
     }
 
-    fn finish_trials(&mut self, now: u64, obs: &Observation, actions: &mut Vec<Action>) {
-        self.stop_our_trial(actions);
-        self.phase = Phase::Idle;
-        let elapsed = now.saturating_sub(self.trials_began) as f32 / 1000.0;
-        let cur_slot0 = if obs.slot0.ready {
-            obs.slot0.length
+    fn begin_trial(
+        &mut self,
+        host: &mut dyn RouteHost,
+        mut s: TrialSearch,
+        now: u64,
+        game_fastest: bool,
+    ) {
+        host.move_helper(self.trial_point(s.trial));
+        if self.try_ask_trial(host, true) {
+            s.trial_began = now;
+            self.phase = Phase::Trial(s);
         } else {
-            self.slot0_at_trials_start
-        };
-        let cur_base = effective_trial_baseline(
-            self.game_fastest,
-            self.baseline_len,
-            self.slot0_at_trials_start,
-            cur_slot0,
-        );
-        if self.best_len <= 0.0 || !is_meaningful_gain(cur_base, self.best_gain) {
-            actions.push(Action::Log(format!(
-                "kept fastest baseline {:.0} m (best gain {:.0} m, {:.1} s)",
-                cur_base, self.best_gain, elapsed
-            )));
-            self.drop_helper(actions);
-            if let Some(job) = self.job {
-                actions.push(Action::SetAnswered { job });
-            }
-            return;
+            self.finish_trials(host, s, now, game_fastest);
         }
+    }
 
-        let helper = match self.helper {
-            HelperState::Active(id) => Some(id),
-            _ => None,
+    fn finish_trials(
+        &mut self,
+        host: &mut dyn RouteHost,
+        s: TrialSearch,
+        now: u64,
+        game_fastest: bool,
+    ) {
+        self.stop_our_trial(host);
+        let elapsed = now.saturating_sub(s.trials_began) as f32 / 1000.0;
+        let cur_base = s.effective_baseline(game_fastest, host);
+        let Some(best) = s.best.as_ref().filter(|b| b.len > 0.0 && is_meaningful_gain(cur_base, b.gain)) else {
+            let best_gain = s.best.as_ref().map_or(0.0, |b| b.gain);
+            host.log(&format!(
+                "kept fastest baseline {:.0} m (best gain {:.0} m, {:.1} s)",
+                cur_base, best_gain, elapsed
+            ));
+            self.drop_helper(host);
+            host.set_answered();
+            return;
         };
-        if let Some(job) = self.job {
-            actions.push(Action::SetAnswered { job });
-        }
-        if let Some(id) = helper {
-            actions.push(Action::MoveHelper {
-                id,
-                to: self.best,
-            });
-            if self.game_fastest {
-                if let Some(job) = self.job {
-                    actions.push(Action::Ask {
-                        job,
-                        slot: Slot::Waypoint,
-                        target: BlipRef::Helper(id),
-                        fastest: true,
-                    });
-                }
+
+        host.set_answered();
+        if self.has_helper {
+            host.move_helper(best.point);
+            if game_fastest {
+                host.ask(Slot::Waypoint, true, true);
             }
         }
-        if self.best_points.len() >= 2 {
-            actions.push(Action::ExportRoute {
-                pin: self.pin,
-                length_m: self.best_len,
-                game_fastest: self.game_fastest,
-                points: self.best_points.clone(),
-            });
+        if best.points.len() >= 2 {
+            host.export_route(self.pin, best.len, game_fastest, &best.points);
             self.last_export_ms = now;
         }
-        let dist = (self.best.x - self.pin.x).hypot(self.best.y - self.pin.y);
-        actions.push(Action::Log(format!(
+        let dist = (best.point.x - self.pin.x).hypot(best.point.y - self.pin.y);
+        host.log(&format!(
             "improved route {:.0} m -> {:.0} m (aimed {:.0} m from pin, game_fastest={}, {:.1} s)",
-            self.baseline_len, self.best_len, dist, self.game_fastest, elapsed
-        )));
+            s.baseline_len, best.len, dist, game_fastest, elapsed
+        ));
     }
 }
 
@@ -711,24 +484,6 @@ fn effective_trial_baseline(
 fn is_meaningful_gain(baseline_len: f32, gain: f32) -> bool {
     baseline_len > 0.0 && gain >= K_MIN_GAIN && gain >= baseline_len * K_MIN_GAIN_SHARE
 }
-
-fn can_claim_trial_slot(trial_owned: bool, preempted: bool, slot_busy: bool) -> bool {
-    !preempted && (trial_owned || !slot_busy)
-}
-
-fn can_claim_trial_state(
-    trial_owned: bool,
-    trial_slot_ours: bool,
-    preempted: bool,
-    slot_busy: bool,
-) -> bool {
-    can_claim_trial_slot(trial_owned || trial_slot_ours, preempted, slot_busy)
-}
-
-fn should_stop_trial_slot(trial_owned: bool, preempted: bool) -> bool {
-    trial_owned && !preempted
-}
-
 
 #[cfg(test)]
 #[path = "planner_tests.rs"]

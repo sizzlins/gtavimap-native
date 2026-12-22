@@ -13,6 +13,13 @@ local CLEAR_WAYPOINT = false
 local WAYPOINT_X = 0.0
 local WAYPOINT_Y = 0.0
 
+local function valid_handle(h: any): boolean
+    if vise.native ~= nil and type(vise.native.handle_valid) == "function" then
+        return type(h) == "string" and vise.native.handle_valid(h) == true
+    end
+    return type(h) == "string" and h ~= "0" and string.find(h, "[^%z%s]") ~= nil
+end
+
 if ENABLED then
     local done = (REQ_ID ~= "" and vise.storage.get("last_req_id") == REQ_ID)
     local logged_fail = false
@@ -22,7 +29,7 @@ if ENABLED then
             return
         end
         local ok_ped, ped = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->h")
-        if not ok_ped or type(ped) ~= "string" or ped == "" or ped == "0" then
+        if not ok_ped or not valid_handle(ped) then
             return
         end
         attempts += 1
