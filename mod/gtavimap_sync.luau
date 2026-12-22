@@ -354,16 +354,6 @@ local function valid_handle(h: any): boolean
     return type(h) == "string" and h ~= "0" and string.find(h, "[^%z%s]") ~= nil
 end
 
-local function count_remaining_wishlist(): number
-    local remaining = 0
-    for _, car in WISHLIST_CARS do
-        if not is_delivered(car.model) then
-            remaining += 1
-        end
-    end
-    return remaining
-end
-
 local function compass_dir(dx: number, dy: number): string
     local deg = (math.deg(math.atan2(dx, dy)) + 360.0) % 360.0
     local dirs = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" }
@@ -416,6 +406,16 @@ end
 
 local function is_delivered(model: string): boolean
     return wl_delivered[model] == true or wl_live_delivered[model] == true
+end
+
+local function count_remaining_wishlist(): number
+    local remaining = 0
+    for _, car in WISHLIST_CARS do
+        if not is_delivered(car.model) then
+            remaining += 1
+        end
+    end
+    return remaining
 end
 
 local function apply_wl_cfg(payload: any)
