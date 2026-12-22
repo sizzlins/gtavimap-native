@@ -482,11 +482,13 @@ impl PixelCanvas {
         }
         let mut unfound = std::mem::take(&mut self.unfound_buf);
         unfound.clear();
+        let found_style = icons::found_icon_style();
         for cat in &data.categories {
             if !enabled_cats.contains(&cat.key) {
                 continue;
             }
             let permanent = is_permanent_category(cat);
+            let use_checkmark = found_style.uses_checkmark(cat);
             let row = icon_row(&cat.key);
             for &idx in &cat.marker_indices {
                 if Some(idx) == hovered || Some(idx) == selected {
@@ -507,7 +509,7 @@ impl PixelCanvas {
                 if collected.contains(&m.key) {
                     // Permanent infrastructure stays visible under Hide Found.
                     if !hide_collected || permanent {
-                        if icons::classic_found_icon() {
+                        if use_checkmark {
                             self.draw_found_marker(cx, cy, pin_r);
                         } else {
                             icons::blit_outlined(
@@ -547,7 +549,7 @@ impl PixelCanvas {
                 if sx >= -16.0 && sy >= -16.0 && sx <= w + 16.0 && sy <= h + 16.0 {
                     let cx = sx.round() as i32;
                     let cy = sy.round() as i32;
-                    if is_found && icons::classic_found_icon() {
+                    if is_found && found_style.uses_checkmark(cat) {
                         self.draw_circle_outline(cx, cy, 10, 0x00FF_FFFF);
                         self.draw_found_marker(cx, cy, 8);
                     } else {
@@ -1891,14 +1893,22 @@ mod tests {
         hovered.draw_markers(&cam, &data, &enabled, &collected, true, Some(0), None);
         assert_eq!(hovered.pixels[32 * 64 + 32], DAY_BG);
 
-        // Selected found collectible stays visible with its radius-14 selection ring + outlined icon.
+        // Selected found collectible in default "mixed" mode renders the checkmark circle + radius-10 ring.
         let mut selected = PixelCanvas::new();
         selected.resize(64, 64);
         selected.draw_markers(&cam, &data, &enabled, &collected, true, None, Some(0));
         assert_ne!(selected.pixels[32 * 64 + 32], DAY_BG);
-        assert!(selected.pixels.contains(&FOUND_OUTLINE_COLOR));
-        if selected.pixels[32 * 64 + 46] != 0x00FF_FFFF {
-            assert_eq!(selected.pixels[(32 - 10) * 64 + (32 + 10)], 0x00FF_FFFF);
+        assert_eq!(selected.pixels[32 * 64 + 42], 0x00FF_FFFF);
+
+        // Selected found permanent place in default "mixed" mode keeps the outlined icon + radius-14 ring.
+        let place_data = one_marker_data("safehouse", "Places");
+        let place_enabled = HashSet::from(["safehouse".into()]);
+        let mut place_sel = PixelCanvas::new();
+        place_sel.resize(64, 64);
+        place_sel.draw_markers(&cam, &place_data, &place_enabled, &collected, true, None, Some(0));
+        assert!(place_sel.pixels.contains(&FOUND_OUTLINE_COLOR));
+        if place_sel.pixels[32 * 64 + 46] != 0x00FF_FFFF {
+            assert_eq!(place_sel.pixels[(32 - 10) * 64 + (32 + 10)], 0x00FF_FFFF);
         }
 
         // Classic found marker renders the green circle with a white checkmark.

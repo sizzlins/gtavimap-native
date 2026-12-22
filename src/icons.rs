@@ -2,8 +2,10 @@
 //! pre-rasterized from its inline SVGs into `assets/icons.webp`: row = icon, columns = 16/20/24 px
 //! in 24 px cells.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::OnceLock;
+
+use crate::data::FoundIconStyle;
 
 const CELL: usize = 24;
 pub const SIZES: [usize; 3] = [16, 20, 24];
@@ -11,18 +13,18 @@ pub const SIZES: [usize; 3] = [16, 20, 24];
 /// Hidden `new_icons` setting from progress.json: false keeps the older atlas,
 /// true draws the current LootGoblinTracker atlas. Set once at startup.
 static NEW_ICONS: AtomicBool = AtomicBool::new(false);
-static CLASSIC_FOUND_ICON: AtomicBool = AtomicBool::new(false);
+static FOUND_ICON_STYLE: AtomicU8 = AtomicU8::new(FoundIconStyle::Mixed as u8);
 
 pub fn set_new_icons(on: bool) {
     NEW_ICONS.store(on, Ordering::Relaxed);
 }
 
-pub fn set_classic_found_icon(on: bool) {
-    CLASSIC_FOUND_ICON.store(on, Ordering::Relaxed);
+pub fn set_found_icon_style(style: FoundIconStyle) {
+    FOUND_ICON_STYLE.store(style as u8, Ordering::Relaxed);
 }
 
-pub fn classic_found_icon() -> bool {
-    CLASSIC_FOUND_ICON.load(Ordering::Relaxed)
+pub fn found_icon_style() -> FoundIconStyle {
+    FoundIconStyle::from_u8(FOUND_ICON_STYLE.load(Ordering::Relaxed))
 }
 
 /// Atlas row for an Open GTA 6 Map category key (row order matches `assets/icons.webp`).

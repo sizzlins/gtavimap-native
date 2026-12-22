@@ -238,11 +238,11 @@ pub struct UserProgress {
     /// LootGoblinTracker one. Edit in progress.json; no UI control.
     #[serde(default)]
     pub new_icons: bool,
-    /// Hidden found-marker style: false (default) draws the category icon with a
-    /// green outline; true reverts to the older green checkmark circle. Edit in
-    /// progress.json; no UI control.
+    /// Hidden found-marker style in progress.json: `"mixed"` (default),
+    /// `"outlined"` (all green-outlined icons), or `"checkmark"` (all classic
+    /// green checkmark circles). No UI control.
     #[serde(default)]
-    pub classic_found_icon: bool,
+    pub found_icon_style: FoundIconStyle,
     /// UI text scale from the font size slider; missing in older files.
     #[serde(default = "default_text_scale")]
     pub text_scale: f32,
@@ -365,7 +365,7 @@ impl Default for UserProgress {
             aim_with_player: false,
             compass_rotate: false,
             new_icons: false,
-            classic_found_icon: false,
+            found_icon_style: FoundIconStyle::Mixed,
             text_scale: 1.0,
             waypoint: None,
             categories_migrated: false,
@@ -1694,6 +1694,63 @@ pub fn is_permanent_category(cat: &Category) -> bool {
         )
 }
 
+/// Hidden `progress.json` setting for how found markers render on the map.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoundIconStyle {
+    /// Green-outlined category icon for every found pin.
+    Outlined = 0,
+    /// Classic green checkmark circle for every found pin.
+    Checkmark = 1,
+    /// Checkmark for one-time pickups/completions; green-outlined category
+    /// icon for permanent, refreshing, photo/scan, and replayable pins.
+    #[default]
+    Mixed = 2,
+}
+
+impl FoundIconStyle {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Outlined,
+            1 => Self::Checkmark,
+            _ => Self::Mixed,
+        }
+    }
+
+    pub fn uses_checkmark(self, cat: &Category) -> bool {
+        match self {
+            Self::Outlined => false,
+            Self::Checkmark => true,
+            Self::Mixed => !keeps_outlined_found_icon(cat),
+        }
+    }
+}
+
+/// Categories that keep the green-outlined category icon under `"mixed"` mode:
+/// permanent places/services, refreshing events/loot/safes, photo/scan/art spots,
+/// and replayable activities.
+pub fn keeps_outlined_found_icon(cat: &Category) -> bool {
+    is_permanent_category(cat)
+        || matches!(
+            cat.key.as_str(),
+            "event"
+                | "fishing"
+                | "hunting"
+                | "race"
+                | "drone"
+                | "arcade"
+                | "range"
+                | "meditation"
+                | "mural"
+                | "streetart"
+                | "waink"
+                | "other-waink-noflusher"
+                | "loot"
+                | "safe"
+        )
+}
+
 fn build_map_data(kinds: Vec<RawKind>, locations: Vec<RawLocation>) -> MapData {
     let mut data = MapData::default();
     let mut cat_map: HashMap<String, usize> = HashMap::new();
@@ -2171,6 +2228,56 @@ mod tests {
         assert!(!is_permanent_category(&cat("flamingo", "Collectibles")));
         assert!(!is_permanent_category(&cat("other-wyman-car", "Other")));
         assert!(!is_permanent_category(&cat("bank", "Crime"))); // robbery vaults, not service banks
+    }
+
+    #[test]
+    fn found_icon_style_mixed_outlined_and_checkmark_rules() {
+        let cat = |key: &str, group: &str| Category {
+            key: key.into(),
+            name: key.into(),
+            group: group.into(),
+            collectible: group == "Collectibles",
+            pays_money: false,
+            reward: "",
+            unlock_note: "",
+            color_rgb: 0,
+            marker_indices: Vec::new(),
+        };
+        for (key, group) in [
+            ("flamingo", "Collectibles"),
+            ("scoop", "Collectibles"),
+            ("package", "Collectibles"),
+            ("doubloon", "Collectibles"),
+            ("card", "Collectibles"),
+            ("watch", "Collectibles"),
+            ("bank", "Crime"),
+            ("stunt", "Activities"),
+        ] {
+            let c = cat(key, group);
+            assert!(FoundIconStyle::Mixed.uses_checkmark(&c), "{key} mixed");
+            assert!(!FoundIconStyle::Outlined.uses_checkmark(&c), "{key} outlined");
+            assert!(FoundIconStyle::Checkmark.uses_checkmark(&c), "{key} checkmark");
+        }
+        for (key, group) in [
+            ("building", "Places"),
+            ("safehouse", "Places"),
+            ("fence", "Crime"),
+            ("event", "Activities"),
+            ("race", "Activities"),
+            ("safe", "Crime"),
+            ("loot", "Collectibles"),
+            ("mural", "Collectibles"),
+            ("streetart", "Collectibles"),
+            ("waink", "Collectibles"),
+        ] {
+            let c = cat(key, group);
+            assert!(!FoundIconStyle::Mixed.uses_checkmark(&c), "{key} mixed");
+            assert!(!FoundIconStyle::Outlined.uses_checkmark(&c), "{key} outlined");
+            assert!(FoundIconStyle::Checkmark.uses_checkmark(&c), "{key} checkmark");
+        }
+        assert_eq!(serde_json::to_string(&FoundIconStyle::Mixed).unwrap(), "\"mixed\"");
+        assert_eq!(serde_json::to_string(&FoundIconStyle::Outlined).unwrap(), "\"outlined\"");
+        assert_eq!(serde_json::to_string(&FoundIconStyle::Checkmark).unwrap(), "\"checkmark\"");
     }
 
     #[test]
