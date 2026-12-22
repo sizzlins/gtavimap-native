@@ -165,6 +165,7 @@ impl TargetReport {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn scripts_dirs(&self) -> Vec<PathBuf> {
         self.targets.iter().map(|t| t.scripts_dir.clone()).collect()
     }

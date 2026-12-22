@@ -28,7 +28,7 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 
-use crate::runner::{self, RunnerKind, RunnerLayout, TargetReport};
+use crate::runner::{self, RunnerLayout, TargetReport};
 
 /// Supported runner executables (VODKA and upstream LarpCity).
 const TARGET_EXES: &[&str] = &["vodka.exe", "larp.exe"];
@@ -1852,6 +1852,7 @@ impl LiveTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::RunnerKind;
 
     #[test]
     fn parse_mod_storage_reads_done_ids() {

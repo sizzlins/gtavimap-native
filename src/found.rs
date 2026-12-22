@@ -36,6 +36,7 @@ impl FoundLedger {
         &self.collected
     }
 
+    #[cfg(test)]
     pub fn save_synced(&self) -> &HashSet<String> {
         &self.save_synced
     }
@@ -44,6 +45,7 @@ impl FoundLedger {
         self.collected.contains(key)
     }
 
+    #[cfg(test)]
     pub fn is_save_owned(&self, key: &str) -> bool {
         self.save_synced.contains(key)
     }

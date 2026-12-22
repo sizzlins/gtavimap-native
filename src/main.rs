@@ -6,6 +6,7 @@ mod found;
 mod http;
 mod icons;
 mod live;
+mod prompts;
 mod render;
 mod runner;
 mod save;
@@ -19,11 +20,15 @@ use coords::{
 };
 use data::{
     is_permanent_category, load_map_data, migrate_enabled_categories, next_default_preset_name,
-    parked_enabled_categories, upsert_category_preset, CategoryPreset, CustomPin, LoadQa, MapData,
-    UserProgress, CACHE_TTL, MAX_CUSTOM_PINS, TEXT_SCALE_MAX, TEXT_SCALE_MIN,
+    parked_enabled_categories, upsert_category_preset, CustomPin, LoadQa, MapData, UserProgress,
+    CACHE_TTL, MAX_CUSTOM_PINS, TEXT_SCALE_MAX, TEXT_SCALE_MIN,
 };
 use http::HttpClient;
 use live::{ram_category_matches, LivePlayer, LiveTracker, LiveWishlistCar};
+use prompts::{
+    BulkChoice, InstallFacts, PromptAction, PromptCard, PromptInputs, PromptOutcome,
+    TextMeasurer,
+};
 use render::{rgb_to_colorref, PixelCanvas};
 use runner::TargetReport;
 use save::{
@@ -37,10 +42,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tiles::{ScreenshotCache, TileManager};
-use waypoint::{
-    waypoint_report_matches, waypoint_script, write_waypoint_request, PluginWriter, ScriptWriter,
-    WaypointExchange, WaypointReport,
-};
+use waypoint::{PluginWriter, ScriptWriter, WaypointExchange, WaypointReport};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -831,17 +833,10 @@ struct AppState {
     auto_followed_session: bool,
     show_follow_tip: bool,
     install_targets: TargetReport,
-    install_yes_btn: Option<BtnRect>,
-    install_no_btn: Option<BtnRect>,
     update_slot: Arc<Mutex<Option<String>>>,
     pending_update: Option<String>,
-    update_yes_btn: Option<BtnRect>,
-    update_no_btn: Option<BtnRect>,
     update_install_approved: bool,
     pending_bulk_action: Option<u32>,
-    bulk_yes_btn: Option<BtnRect>,
-    bulk_no_btn: Option<BtnRect>,
-    bulk_card_rect: Option<(i32, i32, i32, i32)>,
     was_game_running: bool,
     tip_step: Option<u8>,
     tip_rect: Option<(i32, i32, i32, i32)>,
@@ -868,9 +863,6 @@ struct AppState {
     wishlist_save_ready: bool,
     wishlist_save: WishlistSaveState,
     wishlist_snoozed: HashSet<String>,
-    wishlist_prompt_yes_btn: Option<BtnRect>,
-    wishlist_prompt_no_btn: Option<BtnRect>,
-    wishlist_prompt_rect: Option<(i32, i32, i32, i32)>,
     wishlist_toggle_btn: Option<BtnRect>,
     compass_tween: Option<CompassTween>,
     compass_last_tick: Option<Instant>,
@@ -1437,6 +1429,41 @@ impl AppState {
         v
     }
 
+    fn prompt_toolbar_bottom(&self) -> i32 {
+        self.map_buttons()
+            .iter()
+            .filter(|b| !(b.id == BTN_GITHUB_STAR && self.progress.hide_star))
+            .map(|b| b.y + b.h)
+            .max()
+            .unwrap_or(self.scaled(8))
+    }
+
+    fn prompt_layout(&self, measurer: &dyn TextMeasurer) -> Vec<PromptCard> {
+        let install = (!self.install_targets.is_empty()).then(|| InstallFacts {
+            places: self.install_targets.places(),
+            need_sync: self.install_targets.need_sync(),
+            need_asi: self.install_targets.need_asi(),
+        });
+        let bulk_choice = self.pending_bulk_action.map(|act| match act {
+            BTN_COLLECTIBLES => BulkChoice::Collectibles,
+            BTN_ALL => BulkChoice::All,
+            _ => BulkChoice::None,
+        });
+        let (mx, my, mw, mh) = self.map_rect();
+        let inputs = PromptInputs {
+            install: install.as_ref(),
+            update_tag: self.pending_update.as_deref(),
+            wishlist_prompt: self.should_show_wishlist_prompt(),
+            bulk_choice,
+            map_x: mx,
+            map_y: my,
+            map_w: mw,
+            map_h: mh,
+            toolbar_bottom: self.prompt_toolbar_bottom(),
+            scale: self.progress.text_scale * self.dpi_scale,
+        };
+        prompts::layout(&inputs, measurer)
+    }
     fn should_show_wishlist_prompt(&self) -> bool {
         self.wishlist_save_ready && !self.progress.wishlist_radar_prompted && !self.wishlist_completed()
     }
@@ -1497,8 +1524,6 @@ impl AppState {
     fn set_wishlist_radar_enabled(&mut self, enabled: bool) {
         self.progress.wishlist_radar_prompted = true;
         self.progress.wishlist_radar_enabled = enabled;
-        self.wishlist_prompt_yes_btn = None;
-        self.wishlist_prompt_no_btn = None;
         if enabled {
             self.wishlist_snoozed.clear();
             let report = self
@@ -1598,16 +1623,12 @@ impl AppState {
             && self.progress.declined_mod_version.as_deref() == Some(env!("CARGO_PKG_VERSION"));
         if declined_this_version {
             self.install_targets = TargetReport::default();
-            self.install_yes_btn = None;
-            self.install_no_btn = None;
             return;
         }
         self.install_targets = self
             .live
             .target_report(EMBEDDED_SYNC_LUAU.as_bytes(), EMBEDDED_ROUTE_ASI);
         if self.install_targets.is_empty() {
-            self.install_yes_btn = None;
-            self.install_no_btn = None;
         }
     }
 
@@ -1638,8 +1659,6 @@ impl AppState {
         self.progress.declined_mod_install = true;
         self.progress.declined_mod_version = Some(env!("CARGO_PKG_VERSION").to_string());
         self.install_targets = TargetReport::default();
-        self.install_yes_btn = None;
-        self.install_no_btn = None;
         self.save_progress();
         self.invalidate();
     }
@@ -1654,8 +1673,6 @@ impl AppState {
     fn accept_update(&mut self) {
         if let Some(tag) = self.pending_update.take() {
             self.update_install_approved = true;
-            self.update_yes_btn = None;
-            self.update_no_btn = None;
             self.loading_msg = format!("GTAVIMap v{tag} will install when you exit");
             self.invalidate();
         }
@@ -1664,8 +1681,6 @@ impl AppState {
     fn decline_update(&mut self) {
         if let Some(tag) = self.pending_update.take() {
             self.update_install_approved = false;
-            self.update_yes_btn = None;
-            self.update_no_btn = None;
             self.progress.skipped_update = Some(tag.clone());
             if let Ok(exe) = std::env::current_exe() {
                 update::discard_staged(&exe);
@@ -2501,9 +2516,6 @@ impl AppState {
 
     fn clear_bulk_confirm(&mut self) {
         self.pending_bulk_action = None;
-        self.bulk_yes_btn = None;
-        self.bulk_no_btn = None;
-        self.bulk_card_rect = None;
     }
 
     fn apply_bulk_category_action(&mut self, btn_id: u32) {
@@ -2533,63 +2545,54 @@ impl AppState {
     }
 
     fn handle_click(&mut self, x: i32, y: i32, right_click: bool) -> ClickAction {
-        if let Some(act) = self.pending_bulk_action {
-            if !right_click && self.bulk_yes_btn.is_some_and(|b| hit_rect(b, x, y)) {
-                self.apply_bulk_category_action(act);
-                return ClickAction::None;
+        let hdc = unsafe { GetDC(self.hwnd) };
+        let measurer = GdiMeasurer {
+            hdc,
+            font_bold: self.font_bold,
+            font_small: self.font_small,
+        };
+        let action = self.handle_click_with(x, y, right_click, &measurer);
+        if !hdc.is_null() {
+            unsafe {
+                ReleaseDC(self.hwnd, hdc);
             }
-            if !right_click && self.bulk_no_btn.is_some_and(|b| hit_rect(b, x, y)) {
+        }
+        action
+    }
+
+    fn handle_click_with(
+        &mut self,
+        x: i32,
+        y: i32,
+        right_click: bool,
+        measurer: &dyn TextMeasurer,
+    ) -> ClickAction {
+        let cards = self.prompt_layout(measurer);
+        match prompts::hit_test(&cards, x, y, right_click) {
+            PromptOutcome::PassThrough => {}
+            PromptOutcome::Swallow => return ClickAction::None,
+            PromptOutcome::DismissBulk => {
                 self.clear_bulk_confirm();
                 self.invalidate();
                 return ClickAction::None;
             }
-            let inside = self
-                .bulk_card_rect
-                .is_some_and(|(x0, y0, x1, y1)| x >= x0 && x < x1 && y >= y0 && y < y1);
-            if inside {
+            PromptOutcome::Action(action) => {
+                match action {
+                    PromptAction::AcceptInstall => self.accept_mod_install(EMBEDDED_ROUTE_ASI),
+                    PromptAction::DeclineInstall => self.decline_mod_install(),
+                    PromptAction::AcceptUpdate => self.accept_update(),
+                    PromptAction::DeclineUpdate => self.decline_update(),
+                    PromptAction::EnableWishlist => self.set_wishlist_radar_enabled(true),
+                    PromptAction::DisableWishlist => self.set_wishlist_radar_enabled(false),
+                    PromptAction::ConfirmBulk => {
+                        if let Some(act) = self.pending_bulk_action {
+                            self.apply_bulk_category_action(act);
+                        }
+                    }
+                }
                 return ClickAction::None;
             }
-            self.clear_bulk_confirm();
-            self.invalidate();
-            return ClickAction::None;
-        }
-        if !right_click && self.should_show_wishlist_prompt() {
-            if self.wishlist_prompt_yes_btn.is_some_and(|b| hit_rect(b, x, y)) {
-                self.set_wishlist_radar_enabled(true);
-                return ClickAction::None;
-            }
-            if self.wishlist_prompt_no_btn.is_some_and(|b| hit_rect(b, x, y)) {
-                self.set_wishlist_radar_enabled(false);
-                return ClickAction::None;
-            }
-            if self
-                .wishlist_prompt_rect
-                .is_some_and(|(x0, y0, x1, y1)| x >= x0 && x < x1 && y >= y0 && y < y1)
-            {
-                return ClickAction::None;
-            }
-        }
-        if !right_click && self.pending_update.is_some() {
-            if self.update_yes_btn.is_some_and(|b| hit_rect(b, x, y)) {
-                self.accept_update();
-                return ClickAction::None;
-            }
-            if self.update_no_btn.is_some_and(|b| hit_rect(b, x, y)) {
-                self.decline_update();
-                return ClickAction::None;
-            }
-        }
-        if !right_click && !self.install_targets.is_empty() {
-            if self.install_yes_btn.is_some_and(|b| hit_rect(b, x, y)) {
-                self.accept_mod_install(EMBEDDED_ROUTE_ASI);
-                return ClickAction::None;
-            }
-            if self.install_no_btn.is_some_and(|b| hit_rect(b, x, y)) {
-                self.decline_mod_install();
-                return ClickAction::None;
-            }
-        }
-        if self.active_tip_step().is_some() {
+        }        if self.active_tip_step().is_some() {
             let inside = !right_click
                 && self
                     .tip_rect
@@ -3021,148 +3024,26 @@ impl AppState {
                 self.tip_rect = None;
             }
 
-            // 2b. One-click Yes / No mod installer card at bottom-left of map (when runner lacks live mods).
-            let mut bottom_card_top = my + mh - self.scaled(8);
-            if !self.install_targets.is_empty() {
-                let pad = self.scaled(10);
-                let btn_h = self.scaled(26);
-                let gap = self.scaled(6);
-                let max_cw = (mw - self.scaled(16)).max(self.scaled(200));
-                let cw = self.scaled(370).min(max_cw);
-                let title = "Install Live Mods Automatically?";
-                let places = self.install_targets.places();
-                let need_sync = self.install_targets.need_sync();
-                let need_asi = self.install_targets.need_asi();
-                let what = match (need_sync, need_asi) {
-                    (true, true) => "gtavimap_sync.luau & gtavimap_route.asi",
-                    (true, false) => "gtavimap_sync.luau",
-                    (false, true) => "gtavimap_route.asi",
-                    (false, false) => "live mod files",
-                };
-                let body = format!(
-                    "Install or update {what} in {} for live tracking, double-click waypoints, Fastest GPS, and Randy's Wish List radar.",
-                    places.join(", ")
-                );
-                let style = CardStyle {
-                    title_rgb: COL_TEXT,
-                    body_rgb: COL_MUTED,
-                    border_rgb: COL_BTN_ACTIVE,
-                    min_title_h: self.scaled(18),
-                    min_body_h: self.scaled(28),
-                };
-                let ch = consent_card_height(mem_dc, self.font_bold, self.font_small, cw, title, &body, &style, pad, gap, btn_h);
-                let cx = mx + self.scaled(8);
-                let cy = (bottom_card_top - ch).max(my + self.scaled(48));
-                bottom_card_top = cy - self.scaled(8);
-                let card = draw_consent_card(mem_dc, self.font_bold, self.font_small, cx, cw, cy, title, &body, &style, pad, gap, btn_h);
-                let (yes_btn, no_btn) = card_buttons(&card, self.scaled(96), self.scaled(56), self.scaled(8), "Yes, Install", "No");
-                draw_button(mem_dc, yes_btn, true, self.font_small);
-                draw_button(mem_dc, no_btn, false, self.font_small);
-                self.install_yes_btn = Some(yes_btn);
-                self.install_no_btn = Some(no_btn);
-            } else {
-                self.install_yes_btn = None;
-                self.install_no_btn = None;
+            // 2b. Consent cards (install, update, Wish List, bulk confirm) share one layout with clicks.
+            let prompt_measurer = GdiMeasurer {
+                hdc: mem_dc,
+                font_bold: self.font_bold,
+                font_small: self.font_small,
+            };
+            for card in self.prompt_layout(&prompt_measurer) {
+                draw_prompt_card(mem_dc, self.font_bold, self.font_small, &card);
+                for button in &card.buttons {
+                    let rect = BtnRect {
+                        id: 0,
+                        x: button.rect.x,
+                        y: button.rect.y,
+                        w: button.rect.w,
+                        h: button.rect.h,
+                        label: button.label,
+                    };
+                    draw_button(mem_dc, rect, button.primary, self.font_small);
+                }
             }
-
-            // 2b-i. Explicit consent card for a downloaded and verified app update.
-            if let Some(tag) = self.pending_update.clone() {
-                let pad = self.scaled(10);
-                let btn_h = self.scaled(26);
-                let gap = self.scaled(6);
-                let max_cw = (mw - self.scaled(16)).max(self.scaled(200));
-                let cw = self.scaled(360).min(max_cw);
-                let title = format!("Install GTAVIMap v{tag}?");
-                let body = "Downloaded and SHA-256 verified. It will replace GTAVIMap.exe when you exit.";
-                let style = CardStyle {
-                    title_rgb: COL_TEXT,
-                    body_rgb: COL_MUTED,
-                    border_rgb: COL_BTN_ACTIVE,
-                    min_title_h: self.scaled(18),
-                    min_body_h: self.scaled(28),
-                };
-                let ch = consent_card_height(mem_dc, self.font_bold, self.font_small, cw, &title, body, &style, pad, gap, btn_h);
-                let cx = mx + self.scaled(8);
-                let cy = (bottom_card_top - ch).max(my + self.scaled(48));
-                bottom_card_top = cy - self.scaled(8);
-                let card = draw_consent_card(mem_dc, self.font_bold, self.font_small, cx, cw, cy, &title, body, &style, pad, gap, btn_h);
-                let (yes_btn, no_btn) = card_buttons(&card, self.scaled(80), self.scaled(60), self.scaled(8), "Install", "Skip");
-                draw_button(mem_dc, yes_btn, true, self.font_small);
-                draw_button(mem_dc, no_btn, false, self.font_small);
-                self.update_yes_btn = Some(yes_btn);
-                self.update_no_btn = Some(no_btn);
-            } else {
-                self.update_yes_btn = None;
-                self.update_no_btn = None;
-            }
-
-            // 2b-ii. One-time first-open Yes / No card for Randy's Wish List live radar.
-            if self.should_show_wishlist_prompt() {
-                let pad = self.scaled(10);
-                let btn_h = self.scaled(26);
-                let gap = self.scaled(6);
-                let max_cw = (mw - self.scaled(16)).max(self.scaled(200));
-                let cw = self.scaled(360).min(max_cw);
-                let title = "Enable Randy's Wish List Radar?";
-                let body = "Highlights undelivered Wish List cars spawned in your area in-game and opens a mini floating list. Stays hidden until you unlock the mission and turns off once complete.";
-                let style = CardStyle {
-                    title_rgb: 0xF5B82E,
-                    body_rgb: COL_MUTED,
-                    border_rgb: 0xF5B82E,
-                    min_title_h: self.scaled(18),
-                    min_body_h: self.scaled(34),
-                };
-                let ch = consent_card_height(mem_dc, self.font_bold, self.font_small, cw, title, body, &style, pad, gap, btn_h);
-                let cx = mx + self.scaled(8);
-                let cy = (bottom_card_top - ch).max(my + self.scaled(48));
-                let card = draw_consent_card(mem_dc, self.font_bold, self.font_small, cx, cw, cy, title, body, &style, pad, gap, btn_h);
-                self.wishlist_prompt_rect = Some((card.x, card.y, card.x + card.w, card.y + card.h));
-                let (yes_btn, no_btn) = card_buttons(&card, self.scaled(76), self.scaled(76), self.scaled(8), "Yes", "No");
-                draw_button(mem_dc, yes_btn, true, self.font_small);
-                draw_button(mem_dc, no_btn, false, self.font_small);
-                self.wishlist_prompt_yes_btn = Some(yes_btn);
-                self.wishlist_prompt_no_btn = Some(no_btn);
-            } else {
-                self.wishlist_prompt_yes_btn = None;
-                self.wishlist_prompt_no_btn = None;
-                self.wishlist_prompt_rect = None;
-            }
-
-            // 2c. Yes / No confirmation card for Collectibles / All / None bulk category switches.
-            if let Some(act) = self.pending_bulk_action {
-                let pad = self.scaled(10);
-                let btn_h = self.scaled(26);
-                let gap = self.scaled(6);
-                let max_cw = (mw - self.scaled(16)).max(self.scaled(200));
-                let cw = self.scaled(320).min(max_cw);
-                let title = match act {
-                    BTN_COLLECTIBLES => "Show Collectibles Only?",
-                    BTN_ALL => "Enable All Categories?",
-                    _ => "Hide All Categories?",
-                };
-                let body = "Replace your current category checkboxes? You can undo anytime from Presets.";
-                let style = CardStyle {
-                    title_rgb: COL_TEXT,
-                    body_rgb: COL_MUTED,
-                    border_rgb: COL_BTN_ACTIVE,
-                    min_title_h: self.scaled(18),
-                    min_body_h: self.scaled(28),
-                };
-                let cx = mx + self.scaled(8);
-                let cy = all_btns_bottom + self.scaled(8);
-                let card = draw_consent_card(mem_dc, self.font_bold, self.font_small, cx, cw, cy, title, body, &style, pad, gap, btn_h);
-                self.bulk_card_rect = Some((card.x, card.y, card.x + card.w, card.y + card.h));
-                let (yes_btn, no_btn) = card_buttons(&card, self.scaled(76), self.scaled(76), self.scaled(8), "Yes", "No");
-                draw_button(mem_dc, yes_btn, true, self.font_small);
-                draw_button(mem_dc, no_btn, false, self.font_small);
-                self.bulk_yes_btn = Some(yes_btn);
-                self.bulk_no_btn = Some(no_btn);
-            } else {
-                self.bulk_yes_btn = None;
-                self.bulk_no_btn = None;
-                self.bulk_card_rect = None;
-            }
-
             // 3. Hover tooltip card over map
             if let Some(mi) = self.hovered_marker.filter(|&mi| self.marker_visible(mi)) {
                 self.draw_tooltip(mem_dc, mi, mx, my, mw, mh, false);
@@ -3912,109 +3793,53 @@ unsafe fn draw_text_wrapped(hdc: HDC, s: &str, l: i32, t: i32, r: i32, b: i32) {
     DrawTextW(hdc, w.as_ptr(), -1, &mut rc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
 }
 
-/// Colours and minimum text heights for one consent / prompt card.
-struct CardStyle {
-    title_rgb: u32,
-    body_rgb: u32,
-    border_rgb: u32,
-    min_title_h: i32,
-    min_body_h: i32,
-}
-
-struct CardBox {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    pad: i32,
-    btn_y: i32,
-    btn_h: i32,
-}
-
-/// Height the shared card needs; bottom-anchored cards subtract this from their floor.
-#[allow(clippy::too_many_arguments)]
-unsafe fn consent_card_height(
+struct GdiMeasurer {
     hdc: HDC,
     font_bold: HFONT,
     font_small: HFONT,
-    w: i32,
-    title: &str,
-    body: &str,
-    style: &CardStyle,
-    pad: i32,
-    gap: i32,
-    btn_h: i32,
-) -> i32 {
-    let inner_w = (w - pad * 2).max(1);
-    SelectObject(hdc, font_bold);
-    let title_h = measure_wrapped_height(hdc, title, inner_w).max(style.min_title_h);
-    SelectObject(hdc, font_small);
-    let body_h = measure_wrapped_height(hdc, body, inner_w).max(style.min_body_h);
-    pad + title_h + gap + body_h + gap + btn_h + pad
 }
 
-/// Paint the shared card (frame, bold title, wrapped body) and return its geometry;
-/// callers draw their own buttons at `btn_y`.
-#[allow(clippy::too_many_arguments)]
-unsafe fn draw_consent_card(
-    hdc: HDC,
-    font_bold: HFONT,
-    font_small: HFONT,
-    x: i32,
-    w: i32,
-    y: i32,
-    title: &str,
-    body: &str,
-    style: &CardStyle,
-    pad: i32,
-    gap: i32,
-    btn_h: i32,
-) -> CardBox {
-    let inner_w = (w - pad * 2).max(1);
-    SelectObject(hdc, font_bold);
-    let title_h = measure_wrapped_height(hdc, title, inner_w).max(style.min_title_h);
-    SelectObject(hdc, font_small);
-    let body_h = measure_wrapped_height(hdc, body, inner_w).max(style.min_body_h);
-    let h = pad + title_h + gap + body_h + gap + btn_h + pad;
-    fill_rect_rgb(hdc, x, y, x + w, y + h, 0x111622);
-    frame_rect_rgb(hdc, x, y, x + w, y + h, style.border_rgb);
-    SelectObject(hdc, font_bold);
-    SetTextColor(hdc, rgb_to_colorref(style.title_rgb));
-    draw_text_wrapped(hdc, title, x + pad, y + pad, x + w - pad, y + pad + title_h);
-    SelectObject(hdc, font_small);
-    SetTextColor(hdc, rgb_to_colorref(style.body_rgb));
-    draw_text_wrapped(
-        hdc,
-        body,
-        x + pad,
-        y + pad + title_h + gap,
-        x + w - pad,
-        y + pad + title_h + gap + body_h,
-    );
-    CardBox {
-        x,
-        y,
-        w,
-        h,
-        pad,
-        btn_y: y + h - pad - btn_h,
-        btn_h,
+impl TextMeasurer for GdiMeasurer {
+    fn wrapped_height(&self, text: &str, max_w: i32, bold: bool) -> i32 {
+        if self.hdc.is_null() {
+            return 0;
+        }
+        let font = if bold { self.font_bold } else { self.font_small };
+        if font.is_null() {
+            return 0;
+        }
+        unsafe {
+            SelectObject(self.hdc, font);
+            measure_wrapped_height(self.hdc, text, max_w)
+        }
     }
 }
 
-fn card_buttons(
-    card: &CardBox,
-    yes_w: i32,
-    no_w: i32,
-    gap: i32,
-    yes_label: &'static str,
-    no_label: &'static str,
-) -> (BtnRect, BtnRect) {
-    let yes_btn = BtnRect { id: 0, x: card.x + card.pad, y: card.btn_y, w: yes_w, h: card.btn_h, label: yes_label };
-    let no_btn = BtnRect { id: 0, x: yes_btn.x + yes_btn.w + gap, y: card.btn_y, w: no_w, h: card.btn_h, label: no_label };
-    (yes_btn, no_btn)
+unsafe fn draw_prompt_card(hdc: HDC, font_bold: HFONT, font_small: HFONT, card: &PromptCard) {
+    let r = card.rect;
+    fill_rect_rgb(hdc, r.x, r.y, r.x + r.w, r.y + r.h, 0x111622);
+    frame_rect_rgb(hdc, r.x, r.y, r.x + r.w, r.y + r.h, card.style.border_rgb);
+    SelectObject(hdc, font_bold);
+    SetTextColor(hdc, rgb_to_colorref(card.style.title_rgb));
+    draw_text_wrapped(
+        hdc,
+        &card.title,
+        r.x + card.pad,
+        r.y + card.pad,
+        r.x + r.w - card.pad,
+        r.y + card.pad + card.title_h,
+    );
+    SelectObject(hdc, font_small);
+    SetTextColor(hdc, rgb_to_colorref(card.style.body_rgb));
+    draw_text_wrapped(
+        hdc,
+        &card.body,
+        r.x + card.pad,
+        r.y + card.pad + card.title_h + card.gap,
+        r.x + r.w - card.pad,
+        r.y + card.pad + card.title_h + card.gap + card.body_h,
+    );
 }
-
 unsafe fn make_font(height: i32, bold: bool) -> HFONT {
     let face = to_wide("Segoe UI");
     CreateFontW(
@@ -5570,17 +5395,10 @@ fn main() {
         auto_followed_session: false,
         show_follow_tip: false,
         install_targets: TargetReport::default(),
-        install_yes_btn: None,
-        install_no_btn: None,
         update_slot: Arc::clone(&update_slot),
         pending_update: None,
-        update_yes_btn: None,
-        update_no_btn: None,
         update_install_approved: false,
         pending_bulk_action: None,
-        bulk_yes_btn: None,
-        bulk_no_btn: None,
-        bulk_card_rect: None,
         was_game_running: false,
         tip_step: None,
         tip_rect: None,
@@ -5603,9 +5421,6 @@ fn main() {
         wishlist_save_ready: false,
         wishlist_save: WishlistSaveState::default(),
         wishlist_snoozed: HashSet::new(),
-        wishlist_prompt_yes_btn: None,
-        wishlist_prompt_no_btn: None,
-        wishlist_prompt_rect: None,
         wishlist_toggle_btn: None,
         compass_tween: None,
         compass_last_tick: None,
@@ -5780,6 +5595,7 @@ fn main() {
 #[cfg(test)]
 mod font_scale_tests {
     use super::*;
+    use crate::waypoint::{waypoint_report_matches, waypoint_script, write_waypoint_request};
 
     #[test]
     fn sanitize_text_scale_clamps_and_defaults() {
@@ -6239,12 +6055,42 @@ mod font_scale_tests {
 #[cfg(test)]
 mod state_tests {
     use super::*;
-    use crate::data::{Category, Marker};
+    use crate::data::{Category, CategoryPreset, Marker};
     use crate::live::{LivePickup, SaveInfo};
+    use crate::prompts::{CardRect, PromptKind};
     use crate::save::CryptoParams;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use windows_sys::Win32::System::Threading::{GetGuiResources, GR_GDIOBJECTS};
+
+    struct StubMeasurer;
+
+    impl TextMeasurer for StubMeasurer {
+        fn wrapped_height(&self, _text: &str, _max_w: i32, _bold: bool) -> i32 {
+            0
+        }
+    }
+
+    fn prompt_card(st: &AppState, kind: PromptKind) -> Option<PromptCard> {
+        st.prompt_layout(&StubMeasurer)
+            .into_iter()
+            .find(|c| c.kind == kind)
+    }
+
+    fn prompt_center(rect: CardRect) -> (i32, i32) {
+        (rect.x + rect.w / 2, rect.y + rect.h / 2)
+    }
+
+    fn click_prompt_button(
+        st: &mut AppState,
+        kind: PromptKind,
+        button: usize,
+        right_click: bool,
+    ) -> ClickAction {
+        let card = prompt_card(st, kind).expect("prompt card layout");
+        let (x, y) = prompt_center(card.buttons[button].rect);
+        st.handle_click_with(x, y, right_click, &StubMeasurer)
+    }
 
     fn set_found(st: &mut AppState, keys: &[&str]) {
         st.progress.found = found::FoundLedger::default();
@@ -6341,17 +6187,10 @@ mod state_tests {
             auto_followed_session: false,
             show_follow_tip: false,
             install_targets: TargetReport::default(),
-            install_yes_btn: None,
-            install_no_btn: None,
             update_slot: Arc::new(Mutex::new(None)),
             pending_update: None,
-            update_yes_btn: None,
-            update_no_btn: None,
             update_install_approved: false,
             pending_bulk_action: None,
-            bulk_yes_btn: None,
-            bulk_no_btn: None,
-            bulk_card_rect: None,
             was_game_running: false,
             tip_step: None,
             tip_rect: None,
@@ -6375,9 +6214,6 @@ mod state_tests {
             wishlist_save_ready: true,
             wishlist_save: WishlistSaveState::default(),
             wishlist_snoozed: HashSet::new(),
-            wishlist_prompt_yes_btn: None,
-            wishlist_prompt_no_btn: None,
-            wishlist_prompt_rect: None,
             wishlist_toggle_btn: None,
             compass_tween: None,
             compass_last_tick: None,
@@ -6877,11 +6713,7 @@ mod state_tests {
             st.sidebar_buttons().into_iter().find(|b| b.id == id).expect("sidebar button")
         };
         let confirm_bulk = |st: &mut AppState, yes: bool| {
-            st.bulk_yes_btn = Some(BtnRect { id: 0, x: 400, y: 100, w: 76, h: 26, label: "Yes" });
-            st.bulk_no_btn = Some(BtnRect { id: 0, x: 484, y: 100, w: 76, h: 26, label: "No" });
-            st.bulk_card_rect = Some((390, 50, 710, 140));
-            let (cx, cy) = if yes { (420, 110) } else { (500, 110) };
-            st.handle_click(cx, cy, false);
+            click_prompt_button(st, PromptKind::Bulk, if yes { 0 } else { 1 }, false);
         };
         // Clicking None opens confirmation without changing categories; No cancels; Yes applies.
         let (x, y) = center_btn(side_btn(&st, BTN_NONE));
@@ -7460,9 +7292,8 @@ mod state_tests {
         std::fs::write(runner.join("scripts").join("gtavimap_sync.luau"), b"OLD_SYNC").unwrap();
         st.install_targets = runner::target_report(&only_layout, EMBEDDED_SYNC_LUAU.as_bytes(), EMBEDDED_ROUTE_ASI);
         assert!(!st.install_targets.is_empty());
-        st.install_no_btn = Some(BtnRect { id: 0, x: 400, y: 400, w: 56, h: 26, label: "No" });
         st.tip_step = None;
-        st.handle_click(410, 410, false);
+        click_prompt_button(&mut st, PromptKind::Install, 1, false);
         assert!(st.progress.declined_mod_install && st.install_targets.is_empty());
         let (p, _) = UserProgress::load(&st.progress_path);
         assert!(p.declined_mod_install);
@@ -8013,6 +7844,17 @@ mod state_tests {
         st.trail.record(0.49, 0.50);
         st.trail.record(0.50, 0.50);
         // Exercise every shared consent-card variant in this paint.
+        st.install_targets = TargetReport {
+            targets: vec![runner::InstallTarget {
+                scripts_dir: PathBuf::from(r"C:\Runner\scripts"),
+                sync_path: PathBuf::from(r"C:\Runner\scripts\gtavimap_sync.luau"),
+                plugin_dir: PathBuf::from(r"C:\Runner\plugins"),
+                asi_path: PathBuf::from(r"C:\Runner\plugins\gtavimap_route.asi"),
+                needs_sync: true,
+                needs_asi: true,
+            }],
+        };
+        st.progress.wishlist_radar_prompted = false;
         st.pending_update = Some("0.6.13".into());
         st.pending_bulk_action = Some(BTN_ALL);
 
@@ -8023,9 +7865,21 @@ mod state_tests {
             let bmp = CreateCompatibleBitmap(screen, 1280, 800);
             let old = SelectObject(mem, bmp);
             st.paint(mem);
-            assert!(!st.update_yes_btn.is_some_and(|b| b.w == 0));
-            assert!(st.update_no_btn.is_some(), "update card buttons were laid out");
-            assert!(st.bulk_yes_btn.is_some() && st.bulk_card_rect.is_some(), "bulk card was laid out");
+            let measurer = GdiMeasurer {
+                hdc: mem,
+                font_bold: st.font_bold,
+                font_small: st.font_small,
+            };
+            let cards = st.prompt_layout(&measurer);
+            assert_eq!(cards.len(), 4, "all four consent cards laid out");
+            for card in &cards {
+                assert_eq!(
+                    GetPixel(mem, card.rect.x + 2, card.rect.y + 2),
+                    rgb_to_colorref(0x111622),
+                    "card body rendered: {:?}",
+                    card.kind
+                );
+            }
             let map_px = GetPixel(mem, 900, 600);
             let sidebar_px = GetPixel(mem, 5, 300);
             let status_px = GetPixel(mem, 5, 790);
@@ -8161,14 +8015,12 @@ mod state_tests {
         assert!(st.should_show_wishlist_prompt());
 
         // Clicking inside the prompt card body is swallowed instead of toggling the map.
-        st.wishlist_prompt_rect = Some((100, 100, 300, 200));
-        st.wishlist_prompt_yes_btn = Some(BtnRect { id: 0, x: 110, y: 160, w: 76, h: 26, label: "Yes" });
-        st.wishlist_prompt_no_btn = Some(BtnRect { id: 0, x: 200, y: 160, w: 76, h: 26, label: "No" });
-        assert!(matches!(st.handle_click(150, 130, false), ClickAction::None));
+        let card = prompt_card(&st, PromptKind::Wishlist).expect("wishlist prompt card");
+        assert!(matches!(
+            st.handle_click_with(card.rect.x + 4, card.rect.y + 4, false, &StubMeasurer),
+            ClickAction::None
+        ));
         assert!(!st.progress.wishlist_radar_enabled && !st.progress.wishlist_radar_prompted);
-        st.wishlist_prompt_rect = None;
-        st.wishlist_prompt_yes_btn = None;
-        st.wishlist_prompt_no_btn = None;
 
         // Clicking Yes on the first-open card enables radar & persists, but stays hidden while locked.
         let car = LiveWishlistCar {
@@ -8186,7 +8038,7 @@ mod state_tests {
             delivered_models: HashSet::new(),
             cars: vec![car.clone()],
         });
-        st.set_wishlist_radar_enabled(true);
+        click_prompt_button(&mut st, PromptKind::Wishlist, 0, false);
         assert!(st.progress.wishlist_radar_prompted && st.progress.wishlist_radar_enabled);
         assert!(st.visible_wishlist_cars().is_empty(), "hidden until mission unlocked");
 
@@ -8275,22 +8127,16 @@ mod state_tests {
         assert_eq!(st.pending_update.as_deref(), Some("0.6.13"));
         assert!(!st.update_install_approved);
 
-        st.update_yes_btn = Some(BtnRect { id: 0, x: 400, y: 400, w: 80, h: 26, label: "Install" });
-        st.update_no_btn = Some(BtnRect { id: 0, x: 488, y: 400, w: 60, h: 26, label: "Skip" });
-        st.handle_click(410, 410, false);
+        click_prompt_button(&mut st, PromptKind::Update, 0, false);
         assert_eq!(st.pending_update, None);
         assert!(st.update_install_approved);
-        assert!(st.update_yes_btn.is_none() && st.update_no_btn.is_none());
         assert!(st.loading_msg.contains("0.6.13"));
 
         st.update_install_approved = false;
         st.pending_update = Some("0.6.14".into());
-        st.update_yes_btn = Some(BtnRect { id: 0, x: 400, y: 400, w: 80, h: 26, label: "Install" });
-        st.update_no_btn = Some(BtnRect { id: 0, x: 488, y: 400, w: 60, h: 26, label: "Skip" });
-        st.handle_click(500, 410, false);
+        click_prompt_button(&mut st, PromptKind::Update, 1, false);
         assert_eq!(st.pending_update, None);
         assert!(!st.update_install_approved);
-        assert!(st.update_yes_btn.is_none() && st.update_no_btn.is_none());
         assert!(st.loading_msg.contains("skipped"));
         assert_eq!(st.progress.skipped_update.as_deref(), Some("0.6.14"));
         let (saved, _) = UserProgress::load(&st.progress_path);
