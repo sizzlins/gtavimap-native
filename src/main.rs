@@ -1206,6 +1206,9 @@ impl AppState {
         let write_res = self.live.write_fastest_gps_setting(self.progress.fastest_game_gps);
         self.loading_msg = match write_res {
             Err(e) => format!("Fastest GPS setting write failed: {e}"),
+            Ok(()) if self.live.x3gps_installed() => {
+                "x3GPS detected: x3GPS handles in-game routing (map waypoints use VISE)".into()
+            }
             Ok(()) if !self.live.route_plugin_installed() => {
                 "Fastest GPS needs gtavimap_route.asi in your runner's plugins folder".into()
             }

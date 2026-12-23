@@ -40,6 +40,25 @@ impl RunnerLayout {
         })
     }
 
+    /// True if `x3GPS` (`.dll` or `.asi`) is installed in `plugins\` or `mods\`.
+    pub fn has_x3gps(&self) -> bool {
+        self.bases().iter().any(|b| {
+            ["plugins", "mods"].iter().any(|sub| {
+                fs::read_dir(b.join(sub))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|e| {
+                        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                        name.starts_with("x3gps")
+                            && (name.ends_with(".dll") || name.ends_with(".asi"))
+                            && e.path().is_file()
+                    })
+            })
+        })
+    }
+
     pub fn route_plugin_installed(&self) -> bool {
         self.has_mods_route_plugin()
             || self
@@ -208,7 +227,7 @@ pub fn target_report(
     let mut seen: HashSet<String> = HashSet::new();
     let mut targets = Vec::new();
     for layout in layouts {
-        let mod_dll_present = layout.has_mods_route_plugin();
+        let mod_dll_present = layout.has_mods_route_plugin() || layout.has_x3gps();
         for base in layout.bases() {
             let scripts = base.join("scripts");
             if !scripts.is_dir() || !seen.insert(canonical_dir_key(&scripts)) {

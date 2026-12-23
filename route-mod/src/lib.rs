@@ -34,7 +34,7 @@ use hook::{
     K_FRAME_HASH, K_FRAME_RVA, K_FRAME_STOLEN, K_START_ROUTE_HASH, K_START_ROUTE_RVA,
     K_START_ROUTE_STOLEN, K_TICK_NATIVES, caller_starts_tick, detour, dispatch_hooked,
     gtavimap_tick_hook_0, gtavimap_tick_hook_1, gtavimap_tick_hook_2, in_self, in_title,
-    record_self_image_range, through_a_hook, title_base,
+    record_self_image_range, through_a_hook, title_base, x3gps_loaded,
 };
 use ipc::{
     WaypointCmd, export_cleared, export_route, log_line, read_game_fastest_cfg, read_waypoint_cmd,
@@ -551,8 +551,17 @@ unsafe fn init_thread_inner() {
     GAME_BASE.store(base, Ordering::Release);
     record_self_image_range();
 
+    if x3gps_loaded() {
+        log_line("x3GPS detected; yielding hooks so x3GPS keeps routing and track glyphs");
+        return;
+    }
+
     let mut orig = ptr::null_mut();
     for _ in 0..1200 {
+        if x3gps_loaded() {
+            log_line("x3GPS detected; yielding hooks so x3GPS keeps routing and track glyphs");
+            return;
+        }
         orig = detour(
             base + K_START_ROUTE_RVA,
             K_START_ROUTE_STOLEN,

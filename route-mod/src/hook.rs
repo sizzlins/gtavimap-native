@@ -12,7 +12,7 @@ use windows_sys::Win32::System::Memory::{
     VirtualAlloc, VirtualProtect, VirtualQuery,
 };
 use windows_sys::Win32::System::ProcessStatus::{
-    EnumProcessModules, GetModuleInformation, MODULEINFO,
+    EnumProcessModules, GetModuleBaseNameW, GetModuleInformation, MODULEINFO,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -67,6 +67,39 @@ pub(crate) fn in_self(at: usize) -> bool {
     let base = SELF_BASE.load(Ordering::Relaxed);
     let size = SELF_SIZE.load(Ordering::Relaxed);
     base != 0 && at.wrapping_sub(base) < size
+}
+
+pub(crate) fn is_x3gps_module_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("x3gps") && (lower.ends_with(".dll") || lower.ends_with(".asi"))
+}
+
+/// True if another GPS mod (`x3GPS.dll` / `x3GPS.asi`) is loaded in this process.
+pub(crate) unsafe fn x3gps_loaded() -> bool {
+    let mut modules = [ptr::null_mut(); 1024];
+    let mut bytes = 0u32;
+    let proc_handle = GetCurrentProcess();
+    if EnumProcessModules(
+        proc_handle,
+        modules.as_mut_ptr(),
+        std::mem::size_of_val(&modules) as u32,
+        &mut bytes,
+    ) == 0
+    {
+        return false;
+    }
+    let count = ((bytes as usize) / std::mem::size_of::<HMODULE>()).min(modules.len());
+    let mut name_buf = [0u16; 128];
+    for &m in &modules[..count] {
+        let len = GetModuleBaseNameW(proc_handle, m, name_buf.as_mut_ptr(), name_buf.len() as u32) as usize;
+        if len > 0 && len <= name_buf.len() {
+            let name = String::from_utf16_lossy(&name_buf[..len]);
+            if is_x3gps_module_name(&name) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Record our own module range so the stack walk can skip our frames while
@@ -386,5 +419,14 @@ mod tests {
         assert!(caller_starts_tick(false, false, false, true));
         // A mod calling a tick native from its own script or thread is not a script tick.
         assert!(!caller_starts_tick(false, false, false, false));
+    }
+
+    #[test]
+    fn x3gps_module_name_matcher_handles_case_and_extensions() {
+        assert!(is_x3gps_module_name("x3GPS.dll"));
+        assert!(is_x3gps_module_name("X3GPS.ASI"));
+        assert!(is_x3gps_module_name("x3gps_v032.dll"));
+        assert!(!is_x3gps_module_name("gtavimap_route.asi"));
+        assert!(!is_x3gps_module_name("x3gps.ini"));
     }
 }

@@ -244,6 +244,18 @@
         assert!(report.need_sync() && !report.need_asi());
         assert_eq!(report.install(b"--v2", b"ASI_V2").unwrap(), (1, 0));
         assert!(!mods_asi.join("plugins").join("gtavimap_route.asi").exists());
+
+        // An existing x3GPS plugin suppresses installing gtavimap_route.asi while still installing sync.
+        let x3 = dir.join("WithX3Gps");
+        fs::create_dir_all(x3.join("scripts")).unwrap();
+        fs::create_dir_all(x3.join("plugins")).unwrap();
+        fs::write(x3.join("plugins").join("x3GPS.dll"), b"X3GPS").unwrap();
+        let x3_layout = RunnerLayout::for_root(&x3);
+        assert!(x3_layout.has_x3gps());
+        let report = target_report(&[x3_layout], b"--v2", b"ASI_V2");
+        assert!(report.need_sync() && !report.need_asi());
+        assert_eq!(report.install(b"--v2", b"ASI_V2").unwrap(), (1, 0));
+        assert!(!x3.join("plugins").join("gtavimap_route.asi").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

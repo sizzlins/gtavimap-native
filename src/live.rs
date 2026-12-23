@@ -174,6 +174,7 @@ pub enum RouteUpdate {
     Cleared,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum WaypointTarget {
     Plugin,
     Script(PathBuf),
@@ -743,12 +744,42 @@ impl LiveTracker {
             .any(RunnerLayout::route_plugin_installed)
     }
 
+    /// True if `x3GPS` is present in the current runner's plugins or mods folder.
+    pub fn x3gps_installed(&self) -> bool {
+        if let Some(layout) = self.layout.as_ref() {
+            return layout.has_x3gps();
+        }
+        self.candidate_layouts().iter().any(RunnerLayout::has_x3gps)
+    }
+
     pub fn waypoint_target(&self) -> Option<WaypointTarget> {
+        if self.x3gps_installed() {
+            return self
+                .waypoint_script_path()
+                .or_else(|| self.sync_sibling_waypoint_path())
+                .map(WaypointTarget::Script);
+        }
         if self.route_plugin_installed() {
             Some(WaypointTarget::Plugin)
         } else {
             self.waypoint_script_path().map(WaypointTarget::Script)
         }
+    }
+
+    /// When x3GPS owns routing, write `gtavimap_waypoint.luau` beside an already-installed
+    /// `gtavimap_sync.luau` so waypoints from GTAVIMap still work via VISE without manual setup.
+    fn sync_sibling_waypoint_path(&self) -> Option<PathBuf> {
+        let pick = |layout: &RunnerLayout| {
+            layout
+                .script_dirs()
+                .into_iter()
+                .find(|d| d.join("gtavimap_sync.luau").is_file())
+                .map(|d| d.join("gtavimap_waypoint.luau"))
+        };
+        if let Some(layout) = self.layout.as_ref() {
+            return pick(layout);
+        }
+        self.candidate_layouts().iter().find_map(pick)
     }
 
     pub fn target_report(&self, expected_sync: &[u8], expected_asi: &[u8]) -> TargetReport {
@@ -2751,6 +2782,26 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         let mut t = LiveTracker::new();
         t.test_set_mod_roots(Some(vodka.join("scripts").join(".data").join("gtavimap_sync.json")), None);
         assert!(t.route_plugin_installed());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn x3gps_routes_waypoints_through_vise_script_even_if_route_asi_present() {
+        let dir = std::env::temp_dir().join(format!("gtavimap_x3gps_wp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("plugins")).unwrap();
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::write(dir.join("plugins").join("x3GPS.dll"), b"x3").unwrap();
+        fs::write(dir.join("plugins").join("gtavimap_route.asi"), b"asi").unwrap();
+        fs::write(dir.join("scripts").join("gtavimap_sync.luau"), b"--sync").unwrap();
+
+        let mut t = LiveTracker::new();
+        t.layout = Some(RunnerLayout::for_root(&dir));
+        assert!(t.x3gps_installed());
+        assert_eq!(
+            t.waypoint_target(),
+            Some(WaypointTarget::Script(dir.join("scripts").join("gtavimap_waypoint.luau")))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
