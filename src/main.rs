@@ -62,6 +62,7 @@ const WM_DATA_READY: u32 = WM_APP + 2;
 const WM_SAVE_SYNC: u32 = WM_APP + 3;
 const WM_BRIDGE_READY: u32 = WM_APP + 4;
 const WM_UPDATE_READY: u32 = WM_APP + 5;
+const WM_MOD_INSTALL_DONE: u32 = WM_APP + 6;
 const IDT_LIVE_POLL: usize = 1;
 
 const IDC_SEARCH_EDIT: isize = 101;
@@ -242,7 +243,6 @@ enum ListRow {
 
 const GITHUB_REPO_URL: &str = "https://github.com/sizzlins/gtavimap-native";
 const EMBEDDED_SYNC_LUAU: &str = include_str!("../mod/gtavimap_sync.luau");
-const EMBEDDED_ROUTE_ASI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gtavimap_route.asi"));
 /// GitHub Primer Dark `--button-star-iconColor` yellow (`#eac54f`) and muted outline (`#8b949e`).
 const COL_GITHUB_STAR_FILLED: u32 = 0xEAC54F;
 const COL_GITHUB_STAR_OUTLINE: u32 = 0x8B949E;
@@ -857,6 +857,10 @@ struct AppState {
     auto_followed_session: bool,
     install_targets: TargetReport,
     update_slot: Arc<Mutex<Option<String>>>,
+    route_asi_slot: Arc<Mutex<Option<update::ReleaseAsset>>>,
+    route_asi_asset: Option<update::ReleaseAsset>,
+    mod_install_slot: Arc<Mutex<Option<Result<(usize, usize), String>>>>,
+    mod_install_in_flight: bool,
     pending_update: Option<String>,
     update_install_approved: bool,
     pending_bulk_action: Option<BulkChoice>,
@@ -1593,9 +1597,10 @@ impl AppState {
         self.progress.wishlist_radar_enabled = enabled;
         if enabled {
             self.wishlist_snoozed.clear();
-            let report = self
-                .live
-                .target_report(EMBEDDED_SYNC_LUAU.as_bytes(), EMBEDDED_ROUTE_ASI);
+            let report = self.live.target_report(
+                EMBEDDED_SYNC_LUAU.as_bytes(),
+                self.route_asi_asset.as_ref().map(|a| a.sha256.as_str()),
+            );
             if !report.is_empty() {
                 self.progress.declined_mod_install = false;
                 self.progress.declined_mod_version = None;
@@ -1686,22 +1691,38 @@ impl AppState {
     }
 
     fn refresh_install_prompt(&mut self) {
+        if self.mod_install_in_flight {
+            return;
+        }
         let declined_this_version = self.progress.declined_mod_install
             && self.progress.declined_mod_version.as_deref() == Some(env!("CARGO_PKG_VERSION"));
         if declined_this_version {
             self.install_targets = TargetReport::default();
             return;
         }
-        self.install_targets = self
-            .live
-            .target_report(EMBEDDED_SYNC_LUAU.as_bytes(), EMBEDDED_ROUTE_ASI);
+        self.install_targets = self.live.target_report(
+            EMBEDDED_SYNC_LUAU.as_bytes(),
+            self.route_asi_asset.as_ref().map(|a| a.sha256.as_str()),
+        );
     }
 
-    fn accept_mod_install(&mut self, asi_bytes: &[u8]) {
-        match self
-            .install_targets
-            .install(EMBEDDED_SYNC_LUAU.as_bytes(), asi_bytes)
-        {
+    fn local_route_asi_bytes(&self) -> Option<Vec<u8>> {
+        let bytes = std::fs::read(self.exe_dir.join("gtavimap_route.asi")).ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        if let Some(ref asset) = self.route_asi_asset {
+            use sha2::Digest;
+            if format!("{:x}", sha2::Sha256::digest(&bytes)) != asset.sha256 {
+                return None;
+            }
+        }
+        Some(bytes)
+    }
+
+    fn finish_mod_install(&mut self, res: Result<(usize, usize), String>) {
+        self.mod_install_in_flight = false;
+        match res {
             Ok((n_files, n_asi)) => {
                 let note = if n_asi > 0 && self.live.game_running {
                     " (restart game once to load gtavimap_route.asi)"
@@ -1720,6 +1741,49 @@ impl AppState {
         self.invalidate();
     }
 
+    fn accept_mod_install(&mut self) {
+        if self.mod_install_in_flight {
+            return;
+        }
+        if !self.install_targets.need_asi() {
+            let res = self.install_targets.install(EMBEDDED_SYNC_LUAU.as_bytes(), &[]);
+            self.finish_mod_install(res);
+            return;
+        }
+        if let Some(local_asi) = self.local_route_asi_bytes() {
+            let res = self
+                .install_targets
+                .install(EMBEDDED_SYNC_LUAU.as_bytes(), &local_asi);
+            self.finish_mod_install(res);
+            return;
+        }
+        let targets = std::mem::take(&mut self.install_targets);
+        let client = Arc::clone(&self.client);
+        let cached = self.route_asi_asset.clone();
+        let slot = Arc::clone(&self.mod_install_slot);
+        let hwnd_val = self.hwnd as isize;
+        self.mod_install_in_flight = true;
+        self.loading_msg = "Downloading gtavimap_route.asi...".into();
+        self.invalidate();
+        std::thread::spawn(move || {
+            let res = update::fetch_route_asi(&client, env!("CARGO_PKG_VERSION"), cached.as_ref())
+                .and_then(|asi| targets.install(EMBEDDED_SYNC_LUAU.as_bytes(), &asi));
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            if hwnd_val != 0 {
+                unsafe {
+                    PostMessageW(hwnd_val as HWND, WM_MOD_INSTALL_DONE, 0, 0);
+                }
+            }
+        });
+    }
+
+    fn apply_mod_install_done(&mut self) {
+        let taken = self.mod_install_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(res) = taken {
+            self.finish_mod_install(res);
+        }
+    }
+
     fn decline_mod_install(&mut self) {
         self.progress.declined_mod_install = true;
         self.progress.declined_mod_version = Some(env!("CARGO_PKG_VERSION").to_string());
@@ -1729,8 +1793,19 @@ impl AppState {
     }
 
     fn apply_update_checked(&mut self) {
-        if let Some(tag) = self.update_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let mut dirty = false;
+        let tag = self.update_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(tag) = tag {
             self.pending_update = Some(tag);
+            dirty = true;
+        }
+        let asi = self.route_asi_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(asi) = asi {
+            self.route_asi_asset = Some(asi);
+            self.refresh_install_prompt();
+            dirty = true;
+        }
+        if dirty {
             self.invalidate();
         }
     }
@@ -2613,7 +2688,7 @@ impl AppState {
             }
             PromptOutcome::Action(action) => {
                 match action {
-                    PromptAction::AcceptInstall => self.accept_mod_install(EMBEDDED_ROUTE_ASI),
+                    PromptAction::AcceptInstall => self.accept_mod_install(),
                     PromptAction::DeclineInstall => self.decline_mod_install(),
                     PromptAction::AcceptUpdate => self.accept_update(),
                     PromptAction::DeclineUpdate => self.decline_update(),
@@ -4636,6 +4711,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             state.apply_update_checked();
             0
         }
+        WM_MOD_INSTALL_DONE => {
+            state.apply_mod_install_done();
+            0
+        }
         WM_TIMER => {
             if wparam == IDT_LIVE_POLL {
                 let mut dirty = state.live.poll();
@@ -5384,6 +5463,7 @@ fn main() {
     let mut rc = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
     unsafe { GetClientRect(hwnd, &mut rc) };
     let update_slot = Arc::new(Mutex::new(None::<String>));
+    let route_asi_slot = Arc::new(Mutex::new(None::<update::ReleaseAsset>));
     let startup_skipped_update = progress.skipped_update.clone();
     let startup_watch_exe = progress.watch_exe.clone();
     let startup_runner = progress.runner_dir.clone().map(PathBuf::from);
@@ -5446,6 +5526,10 @@ fn main() {
         auto_followed_session: false,
         install_targets: TargetReport::default(),
         update_slot: Arc::clone(&update_slot),
+        route_asi_slot: Arc::clone(&route_asi_slot),
+        route_asi_asset: None,
+        mod_install_slot: Arc::new(Mutex::new(None)),
+        mod_install_in_flight: false,
         pending_update: None,
         update_install_approved: false,
         pending_bulk_action: None,
@@ -5530,19 +5614,30 @@ fn main() {
             SetWindowLongPtrW(wishlist_hwnd, GWLP_USERDATA, state_ptr as isize);
         }
         let update_slot_thread = Arc::clone(&update_slot);
+        let route_asi_slot_thread = Arc::clone(&route_asi_slot);
         let update_client = Arc::clone(&client);
         if let Ok(exe_path) = std::env::current_exe() {
             let version = env!("CARGO_PKG_VERSION").to_string();
             let hwnd_val = hwnd as isize;
             std::thread::spawn(move || {
-                if let Ok(Some(tag)) = update::check_and_stage(
+                if let Ok((tag, route_asi)) = update::check_and_stage(
                     &update_client,
                     &exe_path,
                     &version,
                     startup_skipped_update.as_deref(),
                 ) {
-                    *update_slot_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(tag);
-                    PostMessageW(hwnd_val as HWND, WM_UPDATE_READY, 0, 0);
+                    let mut notify = false;
+                    if let Some(tag) = tag {
+                        *update_slot_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(tag);
+                        notify = true;
+                    }
+                    if let Some(asi) = route_asi {
+                        *route_asi_slot_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(asi);
+                        notify = true;
+                    }
+                    if notify {
+                        PostMessageW(hwnd_val as HWND, WM_UPDATE_READY, 0, 0);
+                    }
                 }
             });
         }
@@ -6228,6 +6323,10 @@ mod state_tests {
             auto_followed_session: false,
             install_targets: TargetReport::default(),
             update_slot: Arc::new(Mutex::new(None)),
+            route_asi_slot: Arc::new(Mutex::new(None)),
+            route_asi_asset: None,
+            mod_install_slot: Arc::new(Mutex::new(None)),
+            mod_install_in_flight: false,
             pending_update: None,
             update_install_approved: false,
             pending_bulk_action: None,
@@ -7326,7 +7425,8 @@ mod state_tests {
         st.progress.declined_mod_install = false;
         st.refresh_install_prompt();
         assert!(!st.install_targets.is_empty());
-        st.accept_mod_install(b"FAKEASI");
+        std::fs::write(st.exe_dir.join("gtavimap_route.asi"), b"FAKEASI").unwrap();
+        st.accept_mod_install();
         assert!(st.install_targets.is_empty());
         assert!(runner.join("scripts").join("gtavimap_sync.luau").is_file());
         assert_eq!(
@@ -7336,7 +7436,11 @@ mod state_tests {
         // Outdated gtavimap_sync.luau and gtavimap_route.asi both update in place,
         // keeping a .bak copy of the replaced sync script.
         std::fs::write(runner.join("scripts").join("gtavimap_sync.luau"), b"OLD_SYNC").unwrap();
-        let report = runner::target_report(&only_layout, EMBEDDED_SYNC_LUAU.as_bytes(), b"NEW_ASI");
+        let new_asi_sha = {
+            use sha2::Digest;
+            format!("{:x}", sha2::Sha256::digest(b"NEW_ASI"))
+        };
+        let report = runner::target_report(&only_layout, EMBEDDED_SYNC_LUAU.as_bytes(), Some(&new_asi_sha));
         assert_eq!(report.install(EMBEDDED_SYNC_LUAU.as_bytes(), b"NEW_ASI").unwrap(), (2, 1));
         assert_eq!(
             std::fs::read(runner.join("scripts").join("gtavimap_sync.luau")).unwrap(),
@@ -7351,7 +7455,7 @@ mod state_tests {
             b"NEW_ASI"
         );
         // Identical sync script + route plugin is a no-op.
-        let report = runner::target_report(&only_layout, EMBEDDED_SYNC_LUAU.as_bytes(), b"NEW_ASI");
+        let report = runner::target_report(&only_layout, EMBEDDED_SYNC_LUAU.as_bytes(), Some(&new_asi_sha));
         assert!(report.is_empty());
         // Direct waypoint command path when route plugin is installed.
         let wp_cmd = st.exe_dir.join("wp_cmd.txt");
@@ -7364,7 +7468,7 @@ mod state_tests {
         // Clicking No persists declined_mod_install.
         st.live.test_set_candidate_layouts(only_layout.clone());
         std::fs::write(runner.join("scripts").join("gtavimap_sync.luau"), b"OLD_SYNC").unwrap();
-        st.install_targets = runner::target_report(&only_layout, EMBEDDED_SYNC_LUAU.as_bytes(), EMBEDDED_ROUTE_ASI);
+        st.install_targets = runner::target_report(&only_layout, EMBEDDED_SYNC_LUAU.as_bytes(), None);
         assert!(!st.install_targets.is_empty());
         st.tip_step = None;
         click_prompt_button(&mut st, PromptKind::Install, 1, false);

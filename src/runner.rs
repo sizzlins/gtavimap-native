@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -222,7 +223,7 @@ impl TargetReport {
 pub fn target_report(
     layouts: &[RunnerLayout],
     expected_sync: &[u8],
-    expected_asi: &[u8],
+    expected_asi_sha256: Option<&str>,
 ) -> TargetReport {
     let mut seen: HashSet<String> = HashSet::new();
     let mut targets = Vec::new();
@@ -241,10 +242,13 @@ pub fn target_report(
             };
             let plugin_dir = base.join("plugins");
             let asi_path = plugin_dir.join("gtavimap_route.asi");
-            let needs_asi = !expected_asi.is_empty()
-                && plugin_dir.is_dir()
-                && !mod_dll_present
-                && fs::read(&asi_path).ok().as_deref() != Some(expected_asi);
+            let asi_up_to_date = match expected_asi_sha256 {
+                Some(want) if !want.is_empty() => fs::read(&asi_path)
+                    .ok()
+                    .is_some_and(|b| format!("{:x}", Sha256::digest(&b)) == want),
+                _ => asi_path.is_file(),
+            };
+            let needs_asi = plugin_dir.is_dir() && !mod_dll_present && !asi_up_to_date;
             if needs_sync || needs_asi {
                 targets.push(InstallTarget {
                     scripts_dir: scripts,

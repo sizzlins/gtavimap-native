@@ -205,22 +205,24 @@
         fs::create_dir_all(larp.join("bin").join("scripts")).unwrap();
         fs::write(larp.join("bin").join("scripts").join("gtavimap_sync.luau"), b"--v2").unwrap();
         let layouts = vec![RunnerLayout::for_root(&vodka), RunnerLayout::for_root(&larp)];
-        let report = target_report(&layouts, b"--v2", b"ASI_V2");
+        let asi_v2_sha = format!("{:x}", sha2::Sha256::digest(b"ASI_V2"));
+        let report = target_report(&layouts, b"--v2", Some(&asi_v2_sha));
         assert_eq!(report.scripts_dirs(), vec![vodka.join("scripts")]);
         assert!(report.need_sync() && report.need_asi());
         assert_eq!(report.places(), vec![vodka.display().to_string()]);
         assert_eq!(report.install(b"--v2", b"ASI_V2").unwrap(), (2, 1));
-        assert!(target_report(&layouts, b"--v2", b"ASI_V2").is_empty());
+        assert!(target_report(&layouts, b"--v2", Some(&asi_v2_sha)).is_empty());
+        assert!(target_report(&layouts, b"--v2", None).is_empty());
 
         fs::write(vodka.join("scripts").join("gtavimap_sync.luau"), b"OLD").unwrap();
-        let report = target_report(&layouts, b"--v2", b"ASI_V2");
+        let report = target_report(&layouts, b"--v2", Some(&asi_v2_sha));
         assert_eq!(report.scripts_dirs(), vec![vodka.join("scripts")]);
         assert_eq!(report.install(b"--v2", b"ASI_V2").unwrap(), (1, 0));
         assert_eq!(fs::read(vodka.join("scripts").join("gtavimap_sync.luau.bak")).unwrap(), b"OLD");
 
         fs::write(vodka.join("plugins").join("gtavimap_route.asi"), b"OLD").unwrap();
         fs::write(vodka.join("scripts").join("gtavimap_sync.luau"), b"--v2").unwrap();
-        let report = target_report(&layouts, b"--v2", b"ASI_V2");
+        let report = target_report(&layouts, b"--v2", Some(&asi_v2_sha));
         assert!(report.need_asi() && !report.need_sync());
         assert_eq!(report.scripts_dirs(), vec![vodka.join("scripts")]);
         assert_eq!(report.install(b"--v2", b"ASI_V2").unwrap(), (1, 1));
@@ -230,7 +232,7 @@
         fs::create_dir_all(no_plugins.join("scripts")).unwrap();
         fs::write(no_plugins.join("scripts").join("gtavimap_sync.luau"), b"--v2").unwrap();
         let layouts = vec![RunnerLayout::for_root(&no_plugins)];
-        assert!(target_report(&layouts, b"--v2", b"ASI_V2").is_empty());
+        assert!(target_report(&layouts, b"--v2", Some(&asi_v2_sha)).is_empty());
 
         // An existing mods\gtavimap_route.asi suppresses installing a duplicate in plugins\.
         let mods_asi = dir.join("ModsAsi");
@@ -240,7 +242,7 @@
         fs::write(mods_asi.join("mods").join("gtavimap_route.asi"), b"EXISTING").unwrap();
         let mods_layout = RunnerLayout::for_root(&mods_asi);
         assert!(mods_layout.route_plugin_installed());
-        let report = target_report(&[mods_layout], b"--v2", b"ASI_V2");
+        let report = target_report(&[mods_layout], b"--v2", Some(&asi_v2_sha));
         assert!(report.need_sync() && !report.need_asi());
         assert_eq!(report.install(b"--v2", b"ASI_V2").unwrap(), (1, 0));
         assert!(!mods_asi.join("plugins").join("gtavimap_route.asi").exists());
@@ -252,7 +254,7 @@
         fs::write(x3.join("plugins").join("x3GPS.dll"), b"X3GPS").unwrap();
         let x3_layout = RunnerLayout::for_root(&x3);
         assert!(x3_layout.has_x3gps());
-        let report = target_report(&[x3_layout], b"--v2", b"ASI_V2");
+        let report = target_report(&[x3_layout], b"--v2", Some(&asi_v2_sha));
         assert!(report.need_sync() && !report.need_asi());
         assert_eq!(report.install(b"--v2", b"ASI_V2").unwrap(), (1, 0));
         assert!(!x3.join("plugins").join("gtavimap_route.asi").exists());
@@ -277,7 +279,7 @@
             layout.script_dirs(),
             [root.join("scripts"), root.join("bin").join("scripts")]
         );
-        let report = target_report(&[layout.clone(), layout.clone()], b"NEW", b"ASI");
+        let report = target_report(&[layout.clone(), layout.clone()], b"NEW", None);
         assert_eq!(
             report.scripts_dirs(),
             vec![root.join("scripts"), root.join("bin").join("scripts")]
@@ -307,7 +309,8 @@
         fs::write(vodka.join("scripts").join("gtavimap_sync.luau"), b"USER_CUSTOM").unwrap();
 
         let layouts = vec![RunnerLayout::for_root(&vodka)];
-        let report = target_report(&layouts, b"", b"ASI_V1");
+        let asi_v1_sha = format!("{:x}", sha2::Sha256::digest(b"ASI_V1"));
+        let report = target_report(&layouts, b"", Some(&asi_v1_sha));
         assert!(report.need_asi() && !report.need_sync());
         assert_eq!(report.install(b"", b"ASI_V1").unwrap(), (1, 1));
         assert_eq!(
@@ -317,10 +320,10 @@
         );
 
         // Two updates preserve the original .bak created on the first update.
-        let r1 = target_report(&layouts, b"V1", b"ASI_V1");
+        let r1 = target_report(&layouts, b"V1", Some(&asi_v1_sha));
         assert_eq!(r1.install(b"V1", b"ASI_V1").unwrap(), (1, 0));
         assert_eq!(fs::read(vodka.join("scripts").join("gtavimap_sync.luau.bak")).unwrap(), b"USER_CUSTOM");
-        let r2 = target_report(&layouts, b"V2", b"ASI_V1");
+        let r2 = target_report(&layouts, b"V2", Some(&asi_v1_sha));
         assert_eq!(r2.install(b"V2", b"ASI_V1").unwrap(), (1, 0));
         assert_eq!(fs::read(vodka.join("scripts").join("gtavimap_sync.luau.bak")).unwrap(), b"USER_CUSTOM");
 
@@ -332,6 +335,6 @@
         fs::write(with_mod_dll.join("scripts").join("gtavimap_sync.luau"), b"V2").unwrap();
         fs::write(with_mod_dll.join("mods").join("gtavimap_route.dll"), b"DLL").unwrap();
         let mod_layouts = vec![RunnerLayout::for_root(&with_mod_dll)];
-        assert!(target_report(&mod_layouts, b"V2", b"ASI_V1").is_empty());
+        assert!(target_report(&mod_layouts, b"V2", Some(&asi_v1_sha)).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }

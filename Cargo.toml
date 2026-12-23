@@ -3,7 +3,7 @@ members = [".", "route-mod"]
 
 [package]
 name = "gtavimap"
-version = "0.6.22"
+version = "0.6.23"
 edition = "2021"
 license = "MIT"
 
@@ -44,4 +44,3 @@ embed-resource = "3"
 opt-level = 3
 lto = true
 codegen-units = 1
-strip = true

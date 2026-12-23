@@ -49,11 +49,10 @@ jobs:
           }
       - run: cargo test --workspace --locked
       - run: cargo build --release -p gtavimap_route --locked
-      - name: Build GTAVIMap.exe with embedded route plugin
+      - name: Build GTAVIMap.exe
         shell: pwsh
         run: |
           Copy-Item target/release/gtavimap_route.dll target/release/gtavimap_route.asi -Force
-          $env:GTAVIMAP_ROUTE_ASI = (Resolve-Path target/release/gtavimap_route.asi).Path
           cargo build --release -p gtavimap --locked
       - name: Upload assets
         shell: bash

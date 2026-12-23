@@ -782,8 +782,8 @@ impl LiveTracker {
         self.candidate_layouts().iter().find_map(pick)
     }
 
-    pub fn target_report(&self, expected_sync: &[u8], expected_asi: &[u8]) -> TargetReport {
-        runner::target_report(&self.candidate_layouts(), expected_sync, expected_asi)
+    pub fn target_report(&self, expected_sync: &[u8], expected_asi_sha256: Option<&str>) -> TargetReport {
+        runner::target_report(&self.candidate_layouts(), expected_sync, expected_asi_sha256)
     }
 
     /// Push Randy's Wish List config to every installed VISE `scripts\` directory

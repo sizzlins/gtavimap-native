@@ -9,6 +9,14 @@ use std::path::{Path, PathBuf};
 
 const REPO: &str = "sizzlins/gtavimap-native";
 const MAX_EXE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ASI_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub size: u64,
+    pub sha256: String,
+    pub url: String,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LatestRelease {
@@ -18,15 +26,12 @@ pub struct LatestRelease {
     pub url: String,
 }
 
-/// Parse `GET /repos/{repo}/releases/latest` JSON, picking the exe asset.
-pub fn parse_latest(json: &[u8]) -> Option<LatestRelease> {
-    let v: serde_json::Value = serde_json::from_slice(json).ok()?;
-    let tag = v.get("tag_name")?.as_str()?.trim_start_matches('v').to_string();
+fn parse_asset(v: &serde_json::Value, name: &str) -> Option<ReleaseAsset> {
     let asset = v
         .get("assets")?
         .as_array()?
         .iter()
-        .find(|a| a.get("name").and_then(|n| n.as_str()) == Some("GTAVIMap.exe"))?;
+        .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(name))?;
     let sha256 = asset
         .get("digest")?
         .as_str()?
@@ -35,12 +40,30 @@ pub fn parse_latest(json: &[u8]) -> Option<LatestRelease> {
     if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    Some(LatestRelease {
-        tag,
+    Some(ReleaseAsset {
         size: asset.get("size")?.as_u64()?,
         sha256,
         url: asset.get("browser_download_url")?.as_str()?.to_string(),
     })
+}
+
+/// Parse `GET /repos/{repo}/releases/latest` JSON, picking the exe asset.
+pub fn parse_latest(json: &[u8]) -> Option<LatestRelease> {
+    let v: serde_json::Value = serde_json::from_slice(json).ok()?;
+    let tag = v.get("tag_name")?.as_str()?.trim_start_matches('v').to_string();
+    let asset = parse_asset(&v, "GTAVIMap.exe")?;
+    Some(LatestRelease {
+        tag,
+        size: asset.size,
+        sha256: asset.sha256,
+        url: asset.url,
+    })
+}
+
+/// Parse a GitHub release JSON for the `gtavimap_route.asi` asset metadata.
+pub fn parse_route_asi(json: &[u8]) -> Option<ReleaseAsset> {
+    let v: serde_json::Value = serde_json::from_slice(json).ok()?;
+    parse_asset(&v, "gtavimap_route.asi")
 }
 
 /// Numeric dotted compare: "0.4.14" is newer than "0.4.13". Prerelease tags
@@ -107,30 +130,68 @@ fn split_https(url: &str) -> Option<(String, String)> {
 }
 
 /// Background entry point: check, download, verify, stage. Returns the new
-/// version tag when a verified update is sitting next to the exe.
+/// version tag when a verified exe update is sitting next to the exe, plus the
+/// `gtavimap_route.asi` release metadata from the same response for on-demand installs.
 /// `skipped_version` is the tag the user clicked Skip on last time.
 pub fn check_and_stage(
     http: &HttpClient,
     current_exe: &Path,
     current_version: &str,
     skipped_version: Option<&str>,
-) -> Result<Option<String>, String> {
+) -> Result<(Option<String>, Option<ReleaseAsset>), String> {
     if updates_disabled() {
-        return Ok(None);
+        return Ok((None, None));
     }
     discard_staged(current_exe);
     let json = http.get_https("api.github.com", &format!("/repos/{REPO}/releases/latest"))?;
-    let latest = parse_latest(&json).ok_or("latest release has no GTAVIMap.exe asset")?;
+    let route_asi = parse_route_asi(&json);
+    let Some(latest) = parse_latest(&json) else {
+        return Ok((None, route_asi));
+    };
     if !should_offer(&latest.tag, current_version, skipped_version) {
-        return Ok(None);
+        return Ok((None, route_asi));
     }
     if latest.size == 0 || latest.size > MAX_EXE_BYTES {
-        return Ok(None);
+        return Ok((None, route_asi));
     }
     let (host, path) = split_https(&latest.url).ok_or("bad asset url")?;
     let bytes = http.get_https(&host, &path)?;
     verify_and_stage_bytes(current_exe, &latest, &bytes)?;
-    Ok(Some(latest.tag))
+    Ok((Some(latest.tag), route_asi))
+}
+
+fn verify_asset_bytes(asset: &ReleaseAsset, max_bytes: u64, bytes: &[u8]) -> Result<(), String> {
+    if asset.size == 0 || asset.size > max_bytes || bytes.len() as u64 != asset.size {
+        return Err("download size mismatch".into());
+    }
+    if format!("{:x}", Sha256::digest(bytes)) != asset.sha256 {
+        return Err("download sha256 mismatch".into());
+    }
+    Ok(())
+}
+
+/// Download and SHA-256 verify `gtavimap_route.asi` from the matching GitHub
+/// release (or `latest` if the current tag isn't published yet).
+pub fn fetch_route_asi(
+    http: &HttpClient,
+    current_version: &str,
+    cached: Option<&ReleaseAsset>,
+) -> Result<Vec<u8>, String> {
+    let owned;
+    let asset = if let Some(a) = cached {
+        a
+    } else {
+        let tag_path = format!("/repos/{REPO}/releases/tags/v{}", current_version.trim_start_matches('v'));
+        let json = http
+            .get_https("api.github.com", &tag_path)
+            .or_else(|_| http.get_https("api.github.com", &format!("/repos/{REPO}/releases/latest")))?;
+        owned = parse_route_asi(&json).ok_or("release has no gtavimap_route.asi asset")?;
+        &owned
+    };
+    let (host, path) = split_https(&asset.url).ok_or("bad route asset url")?;
+    let bytes = http.get_https(&host, &path)?;
+    verify_asset_bytes(asset, MAX_ASI_BYTES, &bytes)?;
+    Ok(bytes)
 }
 
 fn verify_and_stage_bytes(
@@ -233,6 +294,18 @@ mod tests {
         assert!(parse_latest(bad_algo.as_bytes()).is_none());
         let short = br#"{"tag_name":"v0.5.0","assets":[{"name":"GTAVIMap.exe","size":1,"digest":"sha256:abcd","browser_download_url":"https://github.com/x/a"}]}"#;
         assert!(parse_latest(short).is_none());
+
+        let asi_json = format!(
+            r#"{{"tag_name":"v0.6.23","assets":[{{"name":"gtavimap_route.asi","size":5,"digest":"sha256:{sha}","browser_download_url":"https://github.com/x/gtavimap_route.asi"}}]}}"#
+        );
+        let asi = parse_route_asi(asi_json.as_bytes()).unwrap();
+        assert_eq!(asi.size, 5);
+        assert_eq!(asi.sha256, sha);
+        assert!(verify_asset_bytes(&asi, MAX_ASI_BYTES, b"wrong").is_err());
+        let good_sha = format!("{:x}", Sha256::digest(b"hello"));
+        let good = ReleaseAsset { size: 5, sha256: good_sha, url: asi.url };
+        assert!(verify_asset_bytes(&good, MAX_ASI_BYTES, b"hello").is_ok());
+        assert!(verify_asset_bytes(&good, MAX_ASI_BYTES, b"hell").is_err());
     }
 
     #[test]
