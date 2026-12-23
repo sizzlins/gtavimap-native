@@ -213,6 +213,9 @@ struct GameHost {
     wp_cmd_read_ms: Option<u64>,
     last_wp_cmd_seq: u64,
     cfg_read_ms: Option<u64>,
+    paused_export_ms: u64,
+    paused_exported_sig: Option<(i32, i32)>,
+    paused_pts: Vec<(f32, f32)>,
 }
 
 impl GameHost {
@@ -223,6 +226,46 @@ impl GameHost {
             wp_cmd_read_ms: None,
             last_wp_cmd_seq: 0,
             cfg_read_ms: None,
+            paused_export_ms: 0,
+            paused_exported_sig: None,
+            paused_pts: Vec::new(),
+        }
+    }
+
+    /// Read-only slot-0 route export safe to call from `frame_hook` while paused
+    /// (no `N_ADD_BLIP` / helper creation, which requires an active script thread).
+    /// Leaves `sh.seen.fresh` untouched so `Planner` still optimizes on unpause.
+    unsafe fn export_paused_slot0(&mut self, now: u64) {
+        if now.saturating_sub(self.paused_export_ms) < 250 {
+            return;
+        }
+        self.paused_export_ms = now;
+        if !waypoint_active() {
+            if self.paused_exported_sig != Some((0, 0)) {
+                export_cleared();
+                self.paused_exported_sig = Some((0, 0));
+            }
+            return;
+        }
+        if !route_ready(K_WAYPOINT_SLOT) {
+            return;
+        }
+        let count = route_point_count(K_WAYPOINT_SLOT);
+        let len = route_length(K_WAYPOINT_SLOT);
+        let sig = (count, len.round() as i32);
+        if count < 2 || self.paused_exported_sig == Some(sig) {
+            return;
+        }
+        let waypoint = with_shared(|sh| sh.seen.waypoint);
+        let pin = (waypoint != 0)
+            .then(|| blip_coords(waypoint))
+            .flatten()
+            .or_else(|| route_end(K_WAYPOINT_SLOT));
+        let Some(pin) = pin else { return };
+        read_route_points_into(K_WAYPOINT_SLOT, &mut self.paused_pts);
+        if self.paused_pts.len() >= 2 {
+            export_route(pin, len, GAME_FASTEST.load(Ordering::Relaxed), &self.paused_pts);
+            self.paused_exported_sig = Some(sig);
         }
     }
 
@@ -456,15 +499,15 @@ unsafe fn run_tick(source: Option<usize>) {
         }
         let state = (*ptr::addr_of_mut!(GLOBAL_TICK)).get_or_insert_with(TickState::new);
         state.host.now_ms = now;
+        state.host.paused_exported_sig = None;
         state.host.poll_waypoint_cmd(now);
         state.planner.step(&mut state.host);
     }));
 }
 
-/// Waypoint commands must still reach the game on the pause map and when no
-/// script tick is accepted. This runs only the command poll (no route trial
-/// work), from the title function that runs every frame, paused or not.
-unsafe fn paused_cmd_tick() {
+/// Waypoint commands and read-only slot-0 route export must still run on the
+/// pause map (without creating helper blips, which require an active script thread).
+unsafe fn paused_cmd_tick(in_game: bool) {
     if IN_TICK.with(|c| c.get()) {
         return;
     }
@@ -482,6 +525,9 @@ unsafe fn paused_cmd_tick() {
         let state = (*ptr::addr_of_mut!(GLOBAL_TICK)).get_or_insert_with(TickState::new);
         state.host.now_ms = now;
         state.host.poll_waypoint_cmd(now);
+        if in_game {
+            state.host.export_paused_slot0(now);
+        }
     }));
 }
 
@@ -492,9 +538,9 @@ unsafe extern "C" fn frame_hook() {
         let now = GetTickCount64();
         let last_script = LAST_SCRIPT_TICK_MS.load(Ordering::Relaxed);
         if now.saturating_sub(last_script) >= K_PAUSED_TICK_MS {
-            paused_cmd_tick();
+            paused_cmd_tick(last_script != 0);
             if last_script != 0 && !FRAME_TICK_SEEN.swap(true, Ordering::Relaxed) {
-                log_line("ticks active via paused frame (waypoint commands only)");
+                log_line("ticks active via paused frame (waypoint commands + route export)");
             }
         }
     }));
