@@ -10,6 +10,7 @@ mod prompts;
 mod render;
 mod runner;
 mod save;
+mod search;
 mod tiles;
 mod update;
 mod waypoint;
@@ -51,8 +52,8 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_DELETE, VK_ESCAPE,
-    VK_RETURN, VK_SHIFT, VK_TAB,
+    EnableWindow, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_DELETE, VK_DOWN,
+    VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -155,21 +156,6 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn contains_ci(hay: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_ascii() {
-        let n = needle_lower.as_bytes();
-        n.is_empty() || hay.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
-    } else {
-        hay.to_lowercase().contains(needle_lower)
-    }
-}
-
-fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
-    a.bytes()
-        .map(|c| c.to_ascii_lowercase())
-        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
-}
-
 fn tooltip_screenshot_note(has_image: bool, has_path: bool, failed: bool) -> &'static str {
     if has_image {
         ""
@@ -237,8 +223,9 @@ fn save_summary_text(s: &SaveSummary) -> String {
 
 #[derive(Debug, PartialEq, Eq)]
 enum ListRow {
+    Section(String),
     Category(usize),
-    Marker(usize),
+    Marker(search::MarkerHit),
 }
 
 const GITHUB_REPO_URL: &str = "https://github.com/sizzlins/gtavimap-native";
@@ -651,6 +638,7 @@ struct RowsCacheKey {
     rows_h: i32,
     scroll: i32,
     hovered_row: Option<usize>,
+    search_cursor: Option<usize>,
     rows_rev: u64,
     enabled_hash: u64,
     text_bits: u32,
@@ -833,6 +821,8 @@ struct AppState {
     collectible_total: usize,
 
     search_text: String,
+    search_cursor: Option<usize>,
+    search_hidden_found: usize,
     list_scroll: i32,
     list_rows: Vec<ListRow>,
 
@@ -1934,72 +1924,158 @@ impl AppState {
     fn rebuild_list_rows(&mut self) {
         self.rows_rev = self.rows_rev.wrapping_add(1);
         self.list_rows.clear();
-        let q = self.search_text.trim().to_lowercase();
-        if q.is_empty() {
+        if self.search_text.trim().is_empty() {
+            self.search_cursor = None;
+            self.search_hidden_found = 0;
             for i in 0..self.data.categories.len() {
                 self.list_rows.push(ListRow::Category(i));
             }
         } else {
-            let mut matched_cats: Vec<usize> = self
-                .data
-                .categories
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| {
-                    let money_hit = c.pays_money && (q == "money" || q == "cash" || q == "$");
-                    (money_hit
-                        || contains_ci(&c.name, &q)
-                        || contains_ci(&c.group, &q)
-                        || contains_ci(c.reward, &q)
-                        || contains_ci(c.unlock_note, &q))
-                    .then_some(i)
-                })
-                .collect();
-            matched_cats.sort_by(|&a, &b| {
-                cmp_ascii_ci(&self.data.categories[a].name, &self.data.categories[b].name)
-            });
-            for i in matched_cats {
-                self.list_rows.push(ListRow::Category(i));
-            }
-
-            let (ref_x, ref_y) = self
+            let ref_xy = self
                 .live
                 .player
                 .as_ref()
                 .map(|p| (p.x, p.y))
                 .unwrap_or_else(|| crate::coords::uv_to_game(self.cam.center_u, self.cam.center_v));
-            let mut matched_markers: Vec<(usize, f64)> = self
-                .data
-                .markers
-                .iter()
-                .enumerate()
-                .filter_map(|(i, m)| {
-                    let money_hit = m.pays_money && (q == "money" || q == "cash" || q == "$");
-                    let cat_name = &self.data.categories[m.cat_idx].name;
-                    if money_hit
-                        || contains_ci(&m.name, &q)
-                        || contains_ci(cat_name, &q)
-                        || contains_ci(&m.area, &q)
-                        || contains_ci(&m.desc, &q)
-                    {
-                        let dx = m.game_x - ref_x;
-                        let dy = m.game_y - ref_y;
-                        Some((i, dx * dx + dy * dy))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            matched_markers.sort_by(|&(ia, d2a), &(ib, d2b)| {
-                cmp_ascii_ci(&self.data.markers[ia].name, &self.data.markers[ib].name)
-                    .then_with(|| d2a.total_cmp(&d2b))
-            });
-            for (i, _) in matched_markers.into_iter().take(120) {
-                self.list_rows.push(ListRow::Marker(i));
+            let res = search::run_search(
+                &self.data,
+                &self.search_text,
+                self.progress.found.collected(),
+                self.progress.hide_collected,
+                ref_xy,
+            );
+            self.search_hidden_found = res.hidden_found_markers;
+            if !res.categories.is_empty() {
+                let mut hdr = format!("Categories ({})", res.categories.len());
+                if res.used_typo_fallback && res.markers.is_empty() {
+                    hdr.push_str(" · typo match");
+                }
+                self.list_rows.push(ListRow::Section(hdr));
+                for ci in res.categories {
+                    self.list_rows.push(ListRow::Category(ci));
+                }
             }
+            if !res.markers.is_empty() {
+                let mut hdr = if res.total_markers > res.markers.len() {
+                    format!("Markers ({} · top {})", res.total_markers, res.markers.len())
+                } else {
+                    format!("Markers ({})", res.total_markers)
+                };
+                if res.hidden_found_markers > 0 {
+                    hdr.push_str(&format!(" · {} found hidden", res.hidden_found_markers));
+                }
+                if res.used_typo_fallback {
+                    hdr.push_str(" · typo match");
+                }
+                self.list_rows.push(ListRow::Section(hdr));
+                for hit in res.markers {
+                    self.list_rows.push(ListRow::Marker(hit));
+                }
+            }
+            self.search_cursor = self
+                .list_rows
+                .iter()
+                .position(|r| matches!(r, ListRow::Marker(_)))
+                .or_else(|| self.list_rows.iter().position(|r| matches!(r, ListRow::Category(_))));
         }
         let max_scroll = self.max_list_scroll();
         self.list_scroll = self.list_scroll.clamp(0, max_scroll);
+        if self
+            .hovered_row
+            .is_some_and(|i| matches!(self.list_rows.get(i), None | Some(ListRow::Section(_))))
+        {
+            self.hovered_row = None;
+        }
+    }
+
+    fn search_clear_rect(&self) -> Option<BtnRect> {
+        if !self.sidebar_open || self.search_text.is_empty() {
+            return None;
+        }
+        let t = self.top_layout();
+        let btn_w = t.edit_h.max(20);
+        Some(BtnRect {
+            id: 0,
+            x: self.sidebar_w() - 10 - btn_w,
+            y: t.edit_y,
+            w: btn_w,
+            h: t.edit_h,
+            label: "×",
+        })
+    }
+
+    fn clear_search(&mut self) {
+        if self.search_text.is_empty() {
+            return;
+        }
+        self.search_text.clear();
+        self.list_scroll = 0;
+        self.rebuild_list_rows();
+        if !self.search_hwnd.is_null() {
+            let empty = to_wide("");
+            unsafe { SetWindowTextW(self.search_hwnd, empty.as_ptr()) };
+        }
+        self.layout_controls();
+        self.invalidate();
+    }
+
+    fn move_search_cursor(&mut self, delta: i32) {
+        if self.search_text.trim().is_empty() || delta == 0 {
+            return;
+        }
+        let clickable: Vec<usize> = self
+            .list_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| (!matches!(r, ListRow::Section(_))).then_some(i))
+            .collect();
+        if clickable.is_empty() {
+            self.search_cursor = None;
+            return;
+        }
+        let next = match self.search_cursor.and_then(|c| clickable.iter().position(|&i| i == c)) {
+            Some(pos) => {
+                let target = (pos as isize + delta as isize).clamp(0, clickable.len() as isize - 1) as usize;
+                clickable[target]
+            }
+            None if delta > 0 => clickable[0],
+            None => *clickable.last().unwrap(),
+        };
+        if self.search_cursor == Some(next) {
+            return;
+        }
+        self.search_cursor = Some(next);
+        let rh = self.row_height();
+        let visible_h = (self.win_h - self.status_height() - self.list_top()).max(rh);
+        let row_top = next as i32 * rh;
+        let row_bot = row_top + rh;
+        if row_top < self.list_scroll {
+            self.list_scroll = row_top;
+        } else if row_bot > self.list_scroll + visible_h {
+            self.list_scroll = (row_bot - visible_h).clamp(0, self.max_list_scroll());
+        }
+        self.invalidate();
+    }
+
+    fn toggle_category_row(&mut self, ci: usize, right_click: bool) {
+        let Some(cat) = self.data.categories.get(ci) else { return };
+        let key = cat.key.clone();
+        self.parked_cats.clear();
+        if right_click {
+            self.prev_enabled_cats = Some(self.enabled_cats.clone());
+            // Right-click solos category; right-clicking soloed category resets to collectibles.
+            if self.enabled_cats.len() == 1 && self.enabled_cats.contains(&key) {
+                self.enable_collectibles_only();
+            } else {
+                self.enabled_cats.clear();
+                self.enabled_cats.insert(key);
+            }
+        } else if !self.enabled_cats.remove(&key) {
+            self.enabled_cats.insert(key);
+        }
+        self.enabled_cats_unset = false;
+        self.save_progress();
+        self.invalidate();
     }
 
     fn max_list_scroll(&self) -> i32 {
@@ -2384,10 +2460,9 @@ impl AppState {
             self.hovered_stack = 0;
             if y >= self.list_top() && y < self.win_h - self.status_height() {
                 let idx = ((y - self.list_top() + self.list_scroll) / self.row_height()) as usize;
-                self.hovered_row = if idx < self.list_rows.len() {
-                    Some(idx)
-                } else {
-                    None
+                self.hovered_row = match self.list_rows.get(idx) {
+                    Some(ListRow::Category(_) | ListRow::Marker(_)) => Some(idx),
+                    _ => None,
                 };
             } else {
                 self.hovered_row = None;
@@ -2571,9 +2646,25 @@ impl AppState {
     }
 
     fn jump_first_result(&mut self) {
-        if let Some(ListRow::Marker(mi)) = self.list_rows.iter().find(|r| matches!(r, ListRow::Marker(_))) {
-            let mi = *mi;
-            self.jump_to_marker(mi);
+        let target = self
+            .search_cursor
+            .filter(|&i| i < self.list_rows.len() && !matches!(self.list_rows[i], ListRow::Section(_)))
+            .or_else(|| self.list_rows.iter().position(|r| matches!(r, ListRow::Marker(_))))
+            .or_else(|| {
+                (!self.search_text.trim().is_empty())
+                    .then(|| self.list_rows.iter().position(|r| matches!(r, ListRow::Category(_))))
+                    .flatten()
+            });
+        match target.and_then(|i| self.list_rows.get(i)) {
+            Some(ListRow::Marker(hit)) => {
+                let mi = hit.idx;
+                self.jump_to_marker(mi);
+            }
+            Some(ListRow::Category(ci)) => {
+                let ci = *ci;
+                self.toggle_category_row(ci, false);
+            }
+            _ => {}
         }
     }
 
@@ -2601,7 +2692,9 @@ impl AppState {
             if !self.search_hwnd.is_null() {
                 if self.sidebar_open {
                     ShowWindow(self.search_hwnd, SW_SHOW);
-                    MoveWindow(self.search_hwnd, 10, t.edit_y, (self.sidebar_w() - 20).max(0), t.edit_h, 1);
+                    let clear_reserve = self.search_clear_rect().map_or(0, |b| b.w + 4);
+                    let edit_w = (self.sidebar_w() - 20 - clear_reserve).max(0);
+                    MoveWindow(self.search_hwnd, 10, t.edit_y, edit_w, t.edit_h, 1);
                 } else {
                     ShowWindow(self.search_hwnd, SW_HIDE);
                 }
@@ -2644,6 +2737,9 @@ impl AppState {
         }
         self.collectible_found = col_found;
         self.collectible_total = col_total;
+        if !self.search_text.trim().is_empty() {
+            self.rebuild_list_rows();
+        }
     }
 
     fn collectible_counts(&self) -> (usize, usize) {
@@ -2753,6 +2849,10 @@ impl AppState {
         let sw = self.sidebar_w();
         if x < sw {
             if !right_click {
+                if self.search_clear_rect().is_some_and(|b| hit_rect(b, x, y)) {
+                    self.clear_search();
+                    return ClickAction::None;
+                }
                 if self.wishlist_toggle_btn.is_some_and(|b| hit_rect(b, x, y)) {
                     self.set_wishlist_radar_enabled(!self.progress.wishlist_radar_enabled);
                     return ClickAction::None;
@@ -2791,7 +2891,12 @@ impl AppState {
                                     scale: self.progress.text_scale * self.dpi_scale,
                                 };
                             }
-                            BTN_HIDE_FOUND => self.progress.hide_collected = !self.progress.hide_collected,
+                            BTN_HIDE_FOUND => {
+                                self.progress.hide_collected = !self.progress.hide_collected;
+                                if !self.search_text.trim().is_empty() {
+                                    self.rebuild_list_rows();
+                                }
+                            }
                             BTN_DAY_NIGHT => self.progress.night_mode = !self.progress.night_mode,
                             BTN_REFRESH => self.start_data_load(true),
                             _ => {}
@@ -2804,31 +2909,20 @@ impl AppState {
             }
             if y >= self.list_top() && y < self.win_h - self.status_height() {
                 let idx = ((y - self.list_top() + self.list_scroll) / self.row_height()) as usize;
-                if let Some(row) = self.list_rows.get(idx) {
-                    match *row {
-                        ListRow::Category(ci) => {
-                            let key = self.data.categories[ci].key.clone();
-                            self.parked_cats.clear();
-                            if right_click {
-                                self.prev_enabled_cats = Some(self.enabled_cats.clone());
-                                // Right-click solos category; right-clicking soloed category resets to collectibles.
-                                if self.enabled_cats.len() == 1 && self.enabled_cats.contains(&key) {
-                                    self.enable_collectibles_only();
-                                } else {
-                                    self.enabled_cats.clear();
-                                    self.enabled_cats.insert(key);
-                                }
-                            } else if !self.enabled_cats.remove(&key) {
-                                self.enabled_cats.insert(key);
-                            }
-                            self.enabled_cats_unset = false;
-                            self.save_progress();
-                            self.invalidate();
+                match self.list_rows.get(idx) {
+                    Some(ListRow::Category(ci)) => {
+                        let ci = *ci;
+                        if !self.search_text.trim().is_empty() {
+                            self.search_cursor = Some(idx);
                         }
-                        ListRow::Marker(mi) => {
-                            self.jump_to_marker(mi);
-                        }
+                        self.toggle_category_row(ci, right_click);
                     }
+                    Some(ListRow::Marker(hit)) => {
+                        let mi = hit.idx;
+                        self.search_cursor = Some(idx);
+                        self.jump_to_marker(mi);
+                    }
+                    _ => {}
                 }
             }
             return ClickAction::None;
@@ -3207,6 +3301,10 @@ impl AppState {
         draw_button(hdc, wl_btn, self.progress.wishlist_radar_enabled, self.font_small);
         self.wishlist_toggle_btn = Some(wl_btn);
 
+        if let Some(cb) = self.search_clear_rect() {
+            draw_button(hdc, cb, false, self.font_bold);
+        }
+
         // Action buttons
         for b in self.sidebar_buttons() {
             let active = (b.id == BTN_HIDE_FOUND && self.progress.hide_collected)
@@ -3314,6 +3412,7 @@ impl AppState {
             rows_h,
             scroll: self.list_scroll,
             hovered_row: self.hovered_row,
+            search_cursor: self.search_cursor,
             rows_rev: self.rows_rev,
             enabled_hash: enabled_cats_hash(&self.enabled_cats),
             text_bits: self.progress.text_scale.to_bits(),
@@ -3331,17 +3430,66 @@ impl AppState {
                 fill_rect_rgb(cdc, 0, 0, sw, rows_h, COL_PANEL);
                 // Transparent glyph backgrounds, matching the backbuffer DC's text mode.
                 SetBkMode(cdc, TRANSPARENT as i32);
+                let searching = !self.search_text.trim().is_empty();
+                if self.list_rows.is_empty() && searching {
+                    let y0 = self.scaled(18);
+                    SelectObject(cdc, self.font_regular);
+                    SetTextColor(cdc, rgb_to_colorref(COL_MUTED));
+                    let msg = format!("No matches for \"{}\"", self.search_text.trim());
+                    draw_text_line(cdc, &msg, 12, y0, sw - 12, y0 + row_h, DT_CENTER | DT_END_ELLIPSIS);
+                    SelectObject(cdc, self.font_small);
+                    let (sub_col, sub_msg) = if self.search_hidden_found > 0 {
+                        (
+                            COL_AMBER,
+                            format!("{} found hidden · press H to show", self.search_hidden_found),
+                        )
+                    } else {
+                        (COL_MUTED, "Try a shorter word, area, or $ for cash".to_string())
+                    };
+                    SetTextColor(cdc, rgb_to_colorref(sub_col));
+                    draw_text_line(
+                        cdc,
+                        &sub_msg,
+                        12,
+                        y0 + row_h + 2,
+                        sw - 12,
+                        y0 + row_h * 2 + 2,
+                        DT_CENTER | DT_END_ELLIPSIS,
+                    );
+                }
                 let first_row = (self.list_scroll / row_h).max(0) as usize;
                 let visible_rows = (rows_h / row_h + 2).max(1) as usize;
                 let last_row = (first_row + visible_rows).min(self.list_rows.len());
 
                 for idx in first_row..last_row {
                     let ry = idx as i32 * row_h - self.list_scroll;
-                    if self.hovered_row == Some(idx) {
+                    let is_cursor = searching && self.search_cursor == Some(idx);
+                    let is_section = matches!(self.list_rows[idx], ListRow::Section(_));
+                    let highlighted = !is_section && (self.hovered_row == Some(idx) || is_cursor);
+                    if highlighted {
                         fill_rect_rgb(cdc, 2, ry, sw - 3, ry + row_h, COL_ROW_HOVER);
                     }
-                    match self.list_rows[idx] {
+                    if is_cursor && !is_section {
+                        fill_rect_rgb(cdc, 2, ry + 2, 5, ry + row_h - 2, COL_BTN_ACTIVE);
+                    }
+                    let row_bg = if highlighted { COL_ROW_HOVER } else { COL_PANEL };
+                    match &self.list_rows[idx] {
+                        ListRow::Section(title) => {
+                            SelectObject(cdc, self.font_small);
+                            SetTextColor(cdc, rgb_to_colorref(COL_MUTED));
+                            draw_text_line(
+                                cdc,
+                                title,
+                                10,
+                                ry,
+                                sw - 10,
+                                ry + row_h - 1,
+                                DT_LEFT | DT_END_ELLIPSIS,
+                            );
+                            fill_rect_rgb(cdc, 10, ry + row_h - 1, sw - 10, ry + row_h, COL_BORDER);
+                        }
                         ListRow::Category(ci) => {
+                            let ci = *ci;
                             let c = &self.data.categories[ci];
                             let enabled = self.enabled_cats.contains(&c.key);
                             let c_found = self.cat_found_counts.get(ci).copied().unwrap_or(0);
@@ -3359,7 +3507,6 @@ impl AppState {
                                 draw_text_line(cdc, "✓", bx, by, bx + cb, by + cb, DT_CENTER);
                             }
 
-                            let row_bg = if self.hovered_row == Some(idx) { COL_ROW_HOVER } else { COL_PANEL };
                             let icon_sz = self.scaled(16);
                             let icon_x = bx + cb + self.scaled(3);
                             blit_icon(cdc, icon_x, ry + (row_h - icon_sz) / 2, icons::icon_row(&c.key), row_bg, icon_sz);
@@ -3397,11 +3544,10 @@ impl AppState {
                             let cnt = format!("{c_found}/{c_total}");
                             draw_text_line(cdc, &cnt, sw - 10 - count_w, ry, sw - 10, ry + row_h, DT_RIGHT);
                         }
-                        ListRow::Marker(mi) => {
-                            let m = &self.data.markers[mi];
+                        ListRow::Marker(hit) => {
+                            let m = &self.data.markers[hit.idx];
                             let cat = &self.data.categories[m.cat_idx];
                             let found = self.progress.found.contains(&m.key);
-                            let row_bg = if self.hovered_row == Some(idx) { COL_ROW_HOVER } else { COL_PANEL };
                             let icon_sz = self.scaled(16);
                             let ix = self.scaled(9);
                             blit_icon(cdc, ix, ry + (row_h - icon_sz) / 2, icons::icon_row(&cat.key), row_bg, icon_sz);
@@ -3410,17 +3556,37 @@ impl AppState {
                                 format_distance(distance_m((p.x, p.y), (m.game_x, m.game_y)))
                             });
                             let dist_w = if dist_str.is_some() { self.scaled(48).max(44) } else { 0 };
+                            let text_x = ix + icon_sz + self.scaled(3);
+                            let text_right = sw - 10 - dist_w;
+                            let suffix = if !hit.hint.is_empty() {
+                                format!(" · {}", hit.hint)
+                            } else {
+                                format!(" ({})", cat.name)
+                            };
+                            let name_w = measure_line_width(cdc, &m.name);
+                            let name_right = (text_x + name_w).min(text_right);
                             SetTextColor(cdc, rgb_to_colorref(if found { COL_GREEN } else { COL_TEXT }));
-                            let label = format!("{} ({})", m.name, cat.name);
                             draw_text_line(
                                 cdc,
-                                &label,
-                                ix + icon_sz + self.scaled(3),
+                                &m.name,
+                                text_x,
                                 ry,
-                                sw - 10 - dist_w,
+                                name_right,
                                 ry + row_h,
                                 DT_LEFT | DT_END_ELLIPSIS,
                             );
+                            if name_right + self.scaled(12) < text_right {
+                                SetTextColor(cdc, rgb_to_colorref(COL_MUTED));
+                                draw_text_line(
+                                    cdc,
+                                    &suffix,
+                                    name_right,
+                                    ry,
+                                    text_right,
+                                    ry + row_h,
+                                    DT_LEFT | DT_END_ELLIPSIS,
+                                );
+                            }
                             if let Some(ds) = dist_str {
                                 SetTextColor(cdc, rgb_to_colorref(COL_MUTED));
                                 draw_text_line(cdc, &ds, sw - 10 - dist_w, ry, sw - 10, ry + row_h, DT_RIGHT);
@@ -3672,12 +3838,19 @@ impl AppState {
                     }
                     parts.join("  |  ")
                 }
-                Some(ListRow::Marker(mi)) => {
-                    let m = &self.data.markers[*mi];
+                Some(ListRow::Marker(hit)) => {
+                    let m = &self.data.markers[hit.idx];
                     let c = &self.data.categories[m.cat_idx];
-                    format!("{} — {} ({:.0}, {:.0})", m.name, c.name, m.game_x, m.game_y)
+                    if hit.hint.is_empty() {
+                        format!("{} — {} ({:.0}, {:.0})", m.name, c.name, m.game_x, m.game_y)
+                    } else {
+                        format!(
+                            "{} — {} ({:.0}, {:.0}) · {}",
+                            m.name, c.name, m.game_x, m.game_y, hit.hint
+                        )
+                    }
                 }
-                None => self.loading_msg.clone(),
+                Some(ListRow::Section(_)) | None => self.loading_msg.clone(),
             }
         } else if let Some(mi) = self.selected_marker.filter(|&mi| self.marker_visible(mi)) {
             let m = &self.data.markers[mi];
@@ -4466,6 +4639,19 @@ unsafe extern "system" fn child_wheel_proc(
             return SendMessageW(parent, msg, wparam, lparam);
         }
     }
+    if GetDlgCtrlID(hwnd) == IDC_SEARCH_EDIT as i32 {
+        if msg == WM_KEYDOWN {
+            let vk = wparam as u16;
+            if vk == VK_DOWN || vk == VK_UP || vk == VK_ESCAPE {
+                let parent = GetParent(hwnd);
+                if !parent.is_null() {
+                    return SendMessageW(parent, WM_KEYDOWN, wparam, lparam);
+                }
+            }
+        } else if msg == WM_CHAR && (wparam == 0x0D || wparam == 0x1B) {
+            return 0; // Suppress single-line EDIT ding on Enter / Esc.
+        }
+    }
     let old = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if old != 0 {
         let old_proc: WNDPROC = std::mem::transmute(old);
@@ -4838,9 +5024,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if id == IDC_FIRST_RESULT {
                 state.jump_first_result();
             } else if id == IDC_SEARCH_EDIT && code == EN_CHANGE {
+                let was_empty = state.search_text.is_empty();
                 let mut buf = [0u16; 256];
                 let len = GetWindowTextW(state.search_hwnd, buf.as_mut_ptr(), buf.len() as i32);
                 state.search_text = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
+                if was_empty != state.search_text.is_empty() {
+                    state.layout_controls();
+                }
                 state.list_scroll = 0;
                 state.rebuild_list_rows();
                 state.invalidate();
@@ -4977,11 +5167,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     state.layout_controls();
                     state.invalidate();
                 }
+                x if x == VK_DOWN => {
+                    state.move_search_cursor(1);
+                }
+                x if x == VK_UP => {
+                    state.move_search_cursor(-1);
+                }
                 x if x == VK_ESCAPE => {
-                    state.pending_bulk_action = None;
-                    state.dismiss_follow_tip();
-                    state.selected_marker = None;
-                    state.invalidate();
+                    if !state.search_text.is_empty() {
+                        state.clear_search();
+                    } else {
+                        state.pending_bulk_action = None;
+                        state.dismiss_follow_tip();
+                        state.selected_marker = None;
+                        state.invalidate();
+                    }
+                    drop(state);
+                    SetFocus(hwnd);
                 }
                 x if x == VK_DELETE => {
                     state.clear_waypoint();
@@ -4995,6 +5197,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 0x48 => {
                     // H -> Hide/Show Found toggle
                     state.progress.hide_collected = !state.progress.hide_collected;
+                    if !state.search_text.trim().is_empty() {
+                        state.rebuild_list_rows();
+                    }
                     state.save_progress();
                     state.invalidate();
                 }
@@ -5505,6 +5710,8 @@ fn main() {
         collectible_found: 0,
         collectible_total: 0,
         search_text: String::new(),
+        search_cursor: None,
+        search_hidden_found: 0,
         list_scroll: 0,
         list_rows: Vec::new(),
         dragging: false,
@@ -6302,6 +6509,8 @@ mod state_tests {
             collectible_found: 0,
             collectible_total: 0,
             search_text: String::new(),
+            search_cursor: None,
+            search_hidden_found: 0,
             list_scroll: 0,
             list_rows: Vec::new(),
             dragging: false,
@@ -6610,9 +6819,10 @@ mod state_tests {
 
     fn row_tags(rows: &[ListRow]) -> Vec<(bool, usize)> {
         rows.iter()
-            .map(|r| match r {
-                ListRow::Category(i) => (true, *i),
-                ListRow::Marker(i) => (false, *i),
+            .filter_map(|r| match r {
+                ListRow::Section(_) => None,
+                ListRow::Category(i) => Some((true, *i)),
+                ListRow::Marker(h) => Some((false, h.idx)),
             })
             .collect()
     }
@@ -6773,9 +6983,10 @@ mod state_tests {
         st.data.categories = vec![category("bulk", "Other", false, vec![])];
         st.search_text = "cap match".into();
         st.rebuild_list_rows();
-        assert_eq!(st.list_rows.len(), 120);
-        assert!(matches!(st.list_rows.first(), Some(ListRow::Marker(0))));
-        assert!(matches!(st.list_rows.last(), Some(ListRow::Marker(119))));
+        assert_eq!(st.list_rows.len(), 121);
+        assert!(matches!(st.list_rows.first(), Some(ListRow::Section(_))));
+        assert!(matches!(st.list_rows.get(1), Some(ListRow::Marker(h)) if h.idx == 0));
+        assert!(matches!(st.list_rows.last(), Some(ListRow::Marker(h)) if h.idx == 119));
         let max_scroll = st.max_list_scroll();
         assert!(max_scroll > 0);
         st.list_scroll = 1_000_000;
@@ -6807,14 +7018,34 @@ mod state_tests {
         // Marker search row jumps to the marker, enables its category, and stops following.
         st.search_text = "needle".into();
         st.rebuild_list_rows();
-        assert!(matches!(st.list_rows.first(), Some(ListRow::Marker(0))));
+        assert!(matches!(st.list_rows.first(), Some(ListRow::Section(_))));
+        assert!(matches!(st.list_rows.get(1), Some(ListRow::Marker(h)) if h.idx == 0));
         st.follow_player = true;
+        // Clicking the section header is a no-op; clicking the marker row below it jumps.
         st.handle_click(10, top + 5, false);
+        assert!(st.follow_player);
+        st.handle_click(10, top + rh + 5, false);
         assert!(!st.follow_player);
         assert_eq!(st.selected_marker, Some(0));
         assert!(st.enabled_cats.contains("card"));
         assert_eq!((st.cam.center_u, st.cam.center_v), (0.5, 0.5));
         assert!(st.cam.zoom >= 14.0);
+
+        // Hide Found filters found markers out of search results and reports hidden count.
+        mark_found(&mut st, "needle-card");
+        st.progress.hide_collected = true;
+        st.rebuild_list_rows();
+        assert!(st.list_rows.is_empty());
+        assert_eq!(st.search_hidden_found, 1);
+
+        // Clicking the clear ("×") button resets search back to the full category list.
+        let clear_btn = st.search_clear_rect().expect("clear button shown when searching");
+        let (cx, cy) = center_btn(clear_btn);
+        st.handle_click(cx, cy, false);
+        assert!(st.search_text.is_empty());
+        assert_eq!(st.search_hidden_found, 0);
+        assert_eq!(st.search_cursor, None);
+        assert_eq!(row_tags(&st.list_rows), vec![(true, 0), (true, 1), (true, 2)]);
         st.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&st.exe_dir);
     }
@@ -7357,19 +7588,19 @@ mod state_tests {
         st.search_text = "safe".into();
         st.rebuild_list_rows();
         assert_eq!(
-            st.list_rows,
+            row_tags(&st.list_rows),
             vec![
-                ListRow::Category(1), // Apple Safe before Zebra Safe
-                ListRow::Category(0),
-                ListRow::Marker(2),   // Alpha Safe (A->Z first)
-                ListRow::Marker(1),   // Safe (50 m) before Safe (1000 m)
-                ListRow::Marker(0),
+                (true, 1),  // Apple Safe before Zebra Safe
+                (true, 0),
+                (false, 1), // Exact "Safe" (50 m) before exact "Safe" (1000 m)
+                (false, 0),
+                (false, 2), // Word-boundary "Alpha Safe" after exact matches
             ]
         );
         // Searching a category name also lists its markers even if their own names don't repeat it.
         st.search_text = "apple".into();
         st.rebuild_list_rows();
-        assert_eq!(st.list_rows, vec![ListRow::Category(1), ListRow::Marker(2)]);
+        assert_eq!(row_tags(&st.list_rows), vec![(true, 1), (false, 2)]);
 
         // One-time upgrade reset keyed by ONBOARDING_REV: resets legacy/dev users once
         // while keeping collected pins; future versions with same rev are unaffected.
@@ -7879,16 +8110,41 @@ mod state_tests {
         st.handle_click(x, y, false);
         assert_eq!(st.selected_marker, Some(0));
 
-        // jump_first_result picks the first Marker row and enables its category.
+        // jump_first_result + Up/Down keyboard cursor navigate across Categories and Markers.
+        let hit = |idx| search::MarkerHit {
+            idx,
+            source: search::MatchSource::Name,
+            hint: String::new(),
+            typo: false,
+        };
         st.selected_marker = None;
         st.enabled_cats.clear();
-        st.list_rows = vec![ListRow::Category(0), ListRow::Marker(2), ListRow::Marker(1)];
+        st.search_text = "pin".into();
+        st.list_rows = vec![
+            ListRow::Section("Categories (1)".into()),
+            ListRow::Category(0),
+            ListRow::Section("Markers (2)".into()),
+            ListRow::Marker(hit(2)),
+            ListRow::Marker(hit(1)),
+        ];
+        st.search_cursor = Some(3);
         st.jump_first_result();
         assert_eq!(st.selected_marker, Some(2));
         assert!(st.enabled_cats.contains("shop"));
-        st.list_rows = vec![ListRow::Category(0)];
+        // Up skips the Markers section header and lands on Category(0); Enter toggles it on.
+        st.move_search_cursor(-1);
+        assert_eq!(st.search_cursor, Some(1));
         st.jump_first_result();
-        assert_eq!(st.selected_marker, Some(2));
+        assert!(st.enabled_cats.contains("card"));
+        // Down twice moves past Category(0) and Markers header to Marker(2) then Marker(1).
+        st.move_search_cursor(1);
+        assert_eq!(st.search_cursor, Some(3));
+        st.move_search_cursor(1);
+        assert_eq!(st.search_cursor, Some(4));
+        st.jump_first_result();
+        assert_eq!(st.selected_marker, Some(1));
+        st.search_text.clear();
+        st.search_cursor = None;
 
         // Follow toggle without a player still flips flags; with one it centers/clamps zoom.
         st.live.player = None;
