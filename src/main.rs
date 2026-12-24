@@ -3378,10 +3378,7 @@ impl AppState {
         } else if self.live.access_denied {
             (COL_AMBER, "Live: run map as Admin (game elevated)".into())
         } else {
-            let wait_for = self
-                .progress.watch_exe
-                .as_deref()
-                .unwrap_or("vodka.exe / larp.exe");
+            let wait_for = self.live.watch_exe().unwrap_or("vodka.exe / larp.exe");
             (COL_MUTED, format!("Live: waiting for {wait_for}"))
         };
         let dot_d = self.scaled(8).max(6);

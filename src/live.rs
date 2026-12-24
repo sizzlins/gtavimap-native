@@ -287,6 +287,10 @@ impl LiveTracker {
         }
     }
 
+    pub fn watch_exe(&self) -> Option<&str> {
+        self.watch_exe.as_deref()
+    }
+
     /// Override the runner root (folder holding `data\7952987A`, or the runner
     /// install with its exe/plugins/scripts for non-portable VODKA). Ignored
     /// when the folder is neither, so a wrong or stale `runner_dir` falls back
@@ -2148,6 +2152,11 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert_eq!(matched_process_exe("clancy.exe", list), Some((2, "clancy.exe".into())));
         assert_eq!(matched_process_exe("larp.exe", list), None);
         assert_eq!(normalize_watch_exe(Some(" , ")), None);
+        assert_eq!(
+            LiveTracker::with_config(Some(r" C:\Forks\vodka.exe, tequila ".into()), None).watch_exe(),
+            Some("vodka.exe, tequila.exe")
+        );
+        assert_eq!(LiveTracker::with_config(Some(" , ".into()), None).watch_exe(), None);
     }
 
     #[test]
