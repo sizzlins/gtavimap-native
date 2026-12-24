@@ -206,7 +206,7 @@ pub struct LiveTracker {
     proc_handle: Option<Arc<ProcessHandle>>,
     pid: u32,
     exe_name: String,
-    /// Optional exact runner process name override (for GTA VI forks).
+    /// Optional exact runner process names override (for GTA VI forks), joined by ", ".
     watch_exe: Option<String>,
     game_base: usize,
     title_id: String,
@@ -277,7 +277,7 @@ impl LiveTracker {
         tracker
     }
 
-    /// Override the runner process name to watch (None keeps vodka.exe / larp.exe).
+    /// Override the runner process names to watch (None keeps vodka.exe / larp.exe).
     pub fn set_watch_exe(&mut self, watch_exe: Option<String>) {
         let next = normalize_watch_exe(watch_exe.as_deref());
         if next != self.watch_exe {
@@ -1609,8 +1609,14 @@ fn verify_game_base(handle: HANDLE, base: usize) -> bool {
     rva_ok != 0 && probe_n == 8
 }
 
+/// `watch_exe` holds one process name or several separated by commas, most preferred first.
 fn normalize_watch_exe(input: Option<&str>) -> Option<String> {
-    let text = input?.trim();
+    let names: Vec<String> = input?.split(',').filter_map(normalize_exe_name).collect();
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
+fn normalize_exe_name(input: &str) -> Option<String> {
+    let text = input.trim();
     if text.is_empty() {
         return None;
     }
@@ -1628,9 +1634,11 @@ fn normalize_watch_exe(input: Option<&str>) -> Option<String> {
 
 fn matched_process_exe(name: &str, custom_exe: Option<&str>) -> Option<(usize, String)> {
     if let Some(custom) = custom_exe {
-        return name
-            .eq_ignore_ascii_case(custom)
-            .then(|| (0, custom.to_string()));
+        return custom
+            .split(", ")
+            .enumerate()
+            .find(|(_, exe)| name.eq_ignore_ascii_case(exe))
+            .map(|(prio, exe)| (prio, exe.to_string()));
     }
     TARGET_EXES
         .iter()
@@ -2128,6 +2136,18 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert_eq!(matched_process_exe("larp.exe", None).unwrap().0, 1);
         let tracker = LiveTracker::with_config(Some("MyGame".into()), None);
         assert_eq!(tracker.watch_exe.as_deref(), Some("MyGame.exe"));
+    }
+
+    #[test]
+    fn watch_exe_accepts_several_names_in_order_of_preference() {
+        let list = normalize_watch_exe(Some(r" vodka.exe,Tequila ,, C:\Forks\clancy.exe,"));
+        assert_eq!(list.as_deref(), Some("vodka.exe, Tequila.exe, clancy.exe"));
+        let list = list.as_deref();
+        assert_eq!(matched_process_exe("vodka.exe", list), Some((0, "vodka.exe".into())));
+        assert_eq!(matched_process_exe("TEQUILA.EXE", list), Some((1, "Tequila.exe".into())));
+        assert_eq!(matched_process_exe("clancy.exe", list), Some((2, "clancy.exe".into())));
+        assert_eq!(matched_process_exe("larp.exe", list), None);
+        assert_eq!(normalize_watch_exe(Some(" , ")), None);
     }
 
     #[test]
