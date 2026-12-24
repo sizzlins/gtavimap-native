@@ -283,7 +283,8 @@ pub struct UserProgress {
     /// Monotonic snooze counter pushed to the VISE mod; kept across restarts.
     #[serde(default)]
     pub wishlist_snooze_seq: u32,
-    /// Optional exact runner process name to watch (e.g. "mygame.exe") for GTA VI forks.
+    /// Optional exact runner process name(s) to watch for GTA VI forks, separated by
+    /// commas (e.g. "vodka.exe, mygame.exe").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_exe: Option<String>,
     /// Runner root folder (the folder holding `data\7952987A`) when it is not
