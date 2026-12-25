@@ -96,6 +96,59 @@ struct SharedState {
     shutdown: bool,
 }
 
+/// Batched access to the tile cache under a single lock acquisition for one frame.
+pub struct TileBatch<'a> {
+    st: &'a mut SharedState,
+    enqueued: usize,
+}
+
+impl TileBatch<'_> {
+    pub fn get_or_request(&mut self, key: TileKey) -> Option<Arc<DecodedTile>> {
+        if let Some(entry) = self.st.cache.get_mut(&key) {
+            self.st.lru_clock += 1;
+            entry.0 = self.st.lru_clock;
+            return Some(Arc::clone(&entry.1));
+        }
+        let failed_recently = self
+            .st
+            .failed
+            .get(&key)
+            .is_some_and(|t| t.elapsed() < RETRY_COOLDOWN);
+        if failed_recently {
+            return None;
+        }
+        if self.st.in_flight.contains(&key) {
+            // Bump re-requested queued tile to front so panning back loads it first.
+            if let Some(pos) = self.st.queue.iter().position(|k| *k == key) {
+                if pos > 0 {
+                    if let Some(k) = self.st.queue.remove(pos) {
+                        self.st.queue.push_front(k);
+                    }
+                }
+            }
+            return None;
+        }
+        self.st.failed.remove(&key);
+        self.st.in_flight.insert(key);
+        // Push to front so most recently visible tiles load first.
+        self.st.queue.push_front(key);
+        if self.st.queue.len() > TILE_QUEUE_MAX {
+            if let Some(dropped) = self.st.queue.pop_back() {
+                self.st.in_flight.remove(&dropped);
+            }
+        }
+        self.enqueued += 1;
+        None
+    }
+
+    pub fn get_cached(&mut self, key: TileKey) -> Option<Arc<DecodedTile>> {
+        let entry = self.st.cache.get_mut(&key)?;
+        self.st.lru_clock += 1;
+        entry.0 = self.st.lru_clock;
+        Some(Arc::clone(&entry.1))
+    }
+}
+
 pub struct TileManager {
     state: Arc<(Mutex<SharedState>, Condvar)>,
 }
@@ -133,68 +186,29 @@ impl TileManager {
         Self { state }
     }
 
-    /// Return a cached decoded tile if available, or enqueue an async fetch if not yet cached/failed.
-    pub fn get_or_request(&self, key: TileKey) -> Option<Arc<DecodedTile>> {
-        let (lock, cvar) = &*self.state;
-        let st = &mut *lock.lock().unwrap();
-        if let Some(entry) = st.cache.get_mut(&key) {
-            st.lru_clock += 1;
-            entry.0 = st.lru_clock;
-            return Some(Arc::clone(&entry.1));
-        }
-        let failed_recently = st
-            .failed
-            .get(&key)
-            .is_some_and(|t| t.elapsed() < RETRY_COOLDOWN);
-        if failed_recently {
-            return None;
-        }
-        if st.in_flight.contains(&key) {
-            // Bump re-requested queued tile to front so panning back loads it first.
-            if let Some(pos) = st.queue.iter().position(|k| *k == key) {
-                if pos > 0 {
-                    if let Some(k) = st.queue.remove(pos) {
-                        st.queue.push_front(k);
-                    }
-                }
-            }
-            return None;
-        }
-        st.failed.remove(&key);
-        st.in_flight.insert(key);
-        // Push to front so most recently visible tiles load first.
-        st.queue.push_front(key);
-        if st.queue.len() > TILE_QUEUE_MAX {
-            if let Some(dropped) = st.queue.pop_back() {
-                st.in_flight.remove(&dropped);
-            }
-        }
-        cvar.notify_one();
-        None
-    }
-
-    /// Peek cache without enqueueing a network request (used for parent fallback tiles).
-    /// Counts as a use, so fallbacks that are on screen every repaint are not
-    /// the first tiles evicted.
-    pub fn get_cached(&self, key: TileKey) -> Option<Arc<DecodedTile>> {
-        let (lock, _) = &*self.state;
-        let st = &mut *lock.lock().unwrap();
-        let entry = st.cache.get_mut(&key)?;
-        st.lru_clock += 1;
-        entry.0 = st.lru_clock;
-        Some(Arc::clone(&entry.1))
-    }
-
-    /// Size the decoded tile cache to a view showing `visible_tiles` tiles
-    /// and trim anything past the new budget right away, so shrinking the
-    /// window or zooming out releases memory instead of holding the
-    /// largest working set the app has ever needed.
-    pub fn set_view_budget(&self, visible_tiles: usize) {
+    /// Update the view budget and resolve all tiles for a frame under one lock.
+    pub fn with_batch<R>(&self, visible_tiles: usize, f: impl FnOnce(&mut TileBatch<'_>) -> R) -> R {
         let budget = tile_budget_for_visible(visible_tiles);
-        let (lock, _) = &*self.state;
-        let mut st = lock.lock().unwrap();
-        st.tile_budget = budget;
-        trim_tiles(&mut st.cache, budget);
+        let (lock, cvar) = &*self.state;
+        let enqueued;
+        let out = {
+            let mut st = lock.lock().unwrap();
+            st.tile_budget = budget;
+            trim_tiles(&mut st.cache, budget);
+            let mut batch = TileBatch {
+                st: &mut st,
+                enqueued: 0,
+            };
+            let out = f(&mut batch);
+            enqueued = batch.enqueued;
+            out
+        };
+        if enqueued == 1 {
+            cvar.notify_one();
+        } else if enqueued > 1 {
+            cvar.notify_all();
+        }
+        out
     }
 
     /// Release most cached tiles while the map is idle in the background.
@@ -974,16 +988,19 @@ mod tests {
             }
             st.lru_clock = 40;
         }
-        assert!(mgr.get_cached(key(99)).is_none());
-        let hit = mgr.get_cached(key(0)).expect("cached tile returned");
-        assert_eq!(hit.pixels, vec![0]);
+        mgr.with_batch(40, |b| {
+            assert!(b.get_cached(key(99)).is_none());
+            let hit = b.get_cached(key(0)).expect("cached tile returned");
+            assert_eq!(hit.pixels, vec![0]);
+        });
         // get_cached marked key(0) as most recently used (clock 41).
-        mgr.set_view_budget(1);
-        assert!(mgr.get_cached(key(0)).is_some());
-        assert!(mgr.get_cached(key(39)).is_some());
-        assert!(mgr.get_cached(key(25)).is_some());
-        assert!(mgr.get_cached(key(24)).is_none());
-        assert!(mgr.get_cached(key(1)).is_none());
+        mgr.with_batch(1, |b| {
+            assert!(b.get_cached(key(0)).is_some());
+            assert!(b.get_cached(key(39)).is_some());
+            assert!(b.get_cached(key(25)).is_some());
+            assert!(b.get_cached(key(24)).is_none());
+            assert!(b.get_cached(key(1)).is_none());
+        });
         {
             let (lock, _) = &*mgr.state;
             let st = lock.lock().unwrap();
@@ -991,7 +1008,7 @@ mod tests {
             assert_eq!(st.tile_budget, MIN_MEM_TILES);
         }
         // Raising the budget never fabricates entries for evicted keys.
-        mgr.set_view_budget(10_000);
+        mgr.with_batch(10_000, |_| {});
         {
             let (lock, _) = &*mgr.state;
             let st = lock.lock().unwrap();
@@ -1008,9 +1025,11 @@ mod tests {
         let (k_cached, k1, k2, k3) = (key(1), key(2), key(3), key(4));
         let tile = Arc::new(DecodedTile { width: 1, height: 1, pixels: vec![7] });
         let mgr = TileManager::test_new_with_tiles(vec![(k_cached, tile)]);
-        assert_eq!(mgr.get_or_request(k_cached).unwrap().pixels, vec![7]);
-        assert!(mgr.get_or_request(k1).is_none());
-        assert!(mgr.get_or_request(k2).is_none());
+        mgr.with_batch(16, |b| {
+            assert_eq!(b.get_or_request(k_cached).unwrap().pixels, vec![7]);
+            assert!(b.get_or_request(k1).is_none());
+            assert!(b.get_or_request(k2).is_none());
+        });
         {
             let (lock, _) = &*mgr.state;
             let st = lock.lock().unwrap();
@@ -1019,7 +1038,7 @@ mod tests {
             assert_eq!(st.queue.len(), 2, "re-request must not duplicate queue entries");
         }
         // Re-requesting a queued tile bumps it to the front.
-        assert!(mgr.get_or_request(k1).is_none());
+        assert!(mgr.with_batch(16, |b| b.get_or_request(k1)).is_none());
         {
             let (lock, _) = &*mgr.state;
             let st = lock.lock().unwrap();
@@ -1031,7 +1050,7 @@ mod tests {
             let mut st = lock.lock().unwrap();
             st.failed.insert(k3, Instant::now());
         }
-        assert!(mgr.get_or_request(k3).is_none());
+        assert!(mgr.with_batch(16, |b| b.get_or_request(k3)).is_none());
         {
             let (lock, _) = &*mgr.state;
             let st = lock.lock().unwrap();
@@ -1046,7 +1065,7 @@ mod tests {
                 Instant::now().checked_sub(Duration::from_secs(3600)).expect("old instant"),
             );
         }
-        assert!(mgr.get_or_request(k3).is_none());
+        assert!(mgr.with_batch(16, |b| b.get_or_request(k3)).is_none());
         {
             let (lock, _) = &*mgr.state;
             let st = lock.lock().unwrap();
@@ -1056,9 +1075,11 @@ mod tests {
 
         // Queue cap drops the oldest request and releases it from in_flight.
         let mgr = TileManager::test_new_with_tiles(Vec::new());
-        for x in 0..=(TILE_QUEUE_MAX as i32) {
-            assert!(mgr.get_or_request(key(x)).is_none());
-        }
+        mgr.with_batch(16, |b| {
+            for x in 0..=(TILE_QUEUE_MAX as i32) {
+                assert!(b.get_or_request(key(x)).is_none());
+            }
+        });
         let (lock, _) = &*mgr.state;
         let st = lock.lock().unwrap();
         assert_eq!(st.queue.len(), TILE_QUEUE_MAX);
@@ -1170,5 +1191,27 @@ mod tests {
         let st = lock.lock().unwrap();
         assert_eq!(st.in_flight.len(), 16);
         assert!(!st.in_flight.contains("g0.webp"));
+    }
+
+    #[test]
+    fn tile_manager_with_batch_resolves_cached_and_enqueues_missing_once() {
+        let k_hit = TileKey { night: false, z: 10, x: 1, y: 1 };
+        let k_miss = TileKey { night: false, z: 10, x: 2, y: 2 };
+        let tile = Arc::new(DecodedTile { width: 1, height: 1, pixels: vec![0x112233] });
+        let mgr = TileManager::test_new_with_tiles(vec![(k_hit, tile)]);
+
+        let (hit, miss, peek) = mgr.with_batch(4, |b| {
+            (
+                b.get_or_request(k_hit).is_some(),
+                b.get_or_request(k_miss).is_none(),
+                b.get_cached(k_hit).is_some(),
+            )
+        });
+        assert!(hit && miss && peek);
+        let (lock, _) = &*mgr.state;
+        let st = lock.lock().unwrap();
+        assert_eq!(st.tile_budget, tile_budget_for_visible(4));
+        assert!(st.in_flight.contains(&k_miss));
+        assert_eq!(st.queue.front(), Some(&k_miss));
     }
 }
