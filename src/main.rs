@@ -629,6 +629,10 @@ fn rect_contains(outer: [i32; 4], inner: [i32; 4]) -> bool {
         && outer[3] >= inner[3]
 }
 
+fn should_defer_paint(due: bool, was_animating: bool, paint_pending: bool, focused: bool) -> bool {
+    !due && (was_animating || (paint_pending && !focused))
+}
+
 unsafe fn visible_window_rect(hwnd: HWND) -> Option<[i32; 4]> {
     let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     let got_dwm = DwmGetWindowAttribute(
@@ -657,38 +661,50 @@ unsafe fn is_window_cloaked(hwnd: HWND) -> bool {
         && cloaked != 0
 }
 
+unsafe fn is_opaque_cover_candidate(cur: HWND) -> bool {
+    if IsWindowVisible(cur) == 0 || IsIconic(cur) != 0 {
+        return false;
+    }
+    let ex = GetWindowLongW(cur, GWL_EXSTYLE) as u32;
+    let skip =
+        (ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0;
+    !skip && !is_window_cloaked(cur)
+}
+
 /// True when `hwnd` is completely covered by an opaque top-level window above
 /// it (for example borderless-fullscreen GTA VI on the same monitor).
 unsafe fn is_window_occluded(hwnd: HWND) -> bool {
+    let fg = GetForegroundWindow();
+    if fg == hwnd {
+        return false;
+    }
     let Some(our_rc) = visible_window_rect(hwnd) else {
         return true;
     };
+    // GTAVIMap is never topmost, so an opaque foreground window covering our
+    // rect is above us without walking Z-order at all.
+    if !fg.is_null()
+        && is_opaque_cover_candidate(fg)
+        && visible_window_rect(fg).is_some_and(|rc| rect_contains(rc, our_rc))
+    {
+        return true;
+    }
     let mut cur = GetWindow(hwnd, GW_HWNDPREV);
-    let mut steps = 0usize;
-    while !cur.is_null() && steps < 64 {
-        steps += 1;
-        if IsWindowVisible(cur) != 0 && IsIconic(cur) == 0 && !is_window_cloaked(cur) {
-            let ex = GetWindowLongW(cur, GWL_EXSTYLE) as u32;
-            let skip = (ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0;
-            if !skip {
-                if let Some(other_rc) = visible_window_rect(cur) {
-                    if rect_contains(other_rc, our_rc) {
-                        return true;
-                    }
-                }
+    let mut visible_checked = 0usize;
+    let mut total_steps = 0usize;
+    while !cur.is_null() && visible_checked < 64 && total_steps < 1024 {
+        total_steps += 1;
+        if cur != fg && IsWindowVisible(cur) != 0 && IsIconic(cur) == 0 {
+            visible_checked += 1;
+            if is_opaque_cover_candidate(cur)
+                && visible_window_rect(cur).is_some_and(|rc| rect_contains(rc, our_rc))
+            {
+                return true;
             }
         }
         cur = GetWindow(cur, GW_HWNDPREV);
     }
     false
-}
-
-unsafe fn window_visible_for_paint(hwnd: HWND) -> bool {
-    !hwnd.is_null()
-        && IsWindowVisible(hwnd) != 0
-        && IsIconic(hwnd) == 0
-        && !is_window_cloaked(hwnd)
-        && !is_window_occluded(hwnd)
 }
 
 /// Full-window GDI memory DC reused only while live-follow frames are animating,
@@ -995,12 +1011,42 @@ struct AppState {
     smooth_player: Option<(f64, f64)>,
     smooth_cam_fwd: Option<(f64, f64)>,
     motion_animating: bool,
+    cached_occluded: bool,
+    occlusion_checked_at: Option<Instant>,
     frame_buffer: Option<FrameBuffer>,
     rows_rev: u64,
     rows_cache: Option<SidebarRowsCache>,
 }
 
 impl AppState {
+    /// True when the map window should paint. Uses cheap local checks every
+    /// call and caches DWM cloak/occlusion queries for 200 ms while unfocused.
+    fn visible_for_paint(&mut self) -> bool {
+        if self.hwnd.is_null() {
+            return false;
+        }
+        unsafe {
+            if IsWindowVisible(self.hwnd) == 0 || IsIconic(self.hwnd) != 0 {
+                self.cached_occluded = true;
+                self.occlusion_checked_at = None;
+                return false;
+            }
+            if GetForegroundWindow() == self.hwnd {
+                self.cached_occluded = false;
+                self.occlusion_checked_at = None;
+                return true;
+            }
+            let stale = self
+                .occlusion_checked_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(200));
+            if stale {
+                self.cached_occluded =
+                    is_window_cloaked(self.hwnd) || is_window_occluded(self.hwnd);
+                self.occlusion_checked_at = Some(Instant::now());
+            }
+            !self.cached_occluded
+        }
+    }
     fn sidebar_w(&self) -> i32 {
         if self.sidebar_open {
             // Grow with the text scale so labels keep room, but always leave
@@ -5094,7 +5140,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 // Also step here so live follow keeps moving inside modal menu/prompt loops,
                 // which block the present loop but still dispatch WM_TIMER.
-                let visible = window_visible_for_paint(hwnd);
+                let visible = state.visible_for_paint();
                 if visible
                     && state.follow_player
                     && state.live.player.is_some()
@@ -5878,6 +5924,8 @@ fn main() {
         smooth_player: None,
         smooth_cam_fwd: None,
         motion_animating: false,
+        cached_occluded: false,
+        occlusion_checked_at: None,
         frame_buffer: None,
         rows_rev: 0,
         rows_cache: None,
@@ -5981,11 +6029,17 @@ fn main() {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            let visible = window_visible_for_paint(hwnd);
-            if !visible {
-                if let Ok(mut state) = cell.try_borrow_mut() {
-                    state.reset_motion();
+            let visible = match cell.try_borrow_mut() {
+                Ok(mut state) => {
+                    let v = state.visible_for_paint();
+                    if !v {
+                        state.reset_motion();
+                    }
+                    v
                 }
+                Err(_) => false,
+            };
+            if !visible {
                 was_visible = false;
                 was_animating = false;
                 paint_pending = false;
@@ -6001,7 +6055,7 @@ fn main() {
                 let now = Instant::now();
                 let deadline = last_paint.map(|(s, e)| next_frame_deadline(s, e, focused));
                 let due = deadline.is_none_or(|d| now >= d);
-                if !due && (was_animating || (paint_pending && !focused)) {
+                if should_defer_paint(due, was_animating, paint_pending, focused) {
                     let wait_ms = deadline
                         .map_or(1, |d| d.saturating_duration_since(now).as_millis().clamp(1, 33) as u32);
                     MsgWaitForMultipleObjects(0, ptr::null(), 0, wait_ms, QS_ALLINPUT);
@@ -6031,7 +6085,6 @@ fn main() {
                     };
                     continue;
                 }
-                last_paint = None;
             }
 
             // While idle in the background, hand unused pages back so the game
@@ -6708,6 +6761,8 @@ mod state_tests {
             smooth_player: None,
             smooth_cam_fwd: None,
             motion_animating: false,
+            cached_occluded: false,
+            occlusion_checked_at: None,
             frame_buffer: None,
             rows_rev: 0,
             rows_cache: None,
@@ -8894,6 +8949,13 @@ mod state_tests {
         let slow_end = t0 + Duration::from_millis(28);
         assert_eq!(next_frame_deadline(t0, slow_end, true), slow_end + Duration::from_millis(4));
         assert_eq!(next_frame_deadline(t0, slow_end, false), slow_end + Duration::from_millis(12));
+
+        // Unfocused non-animating repaints (e.g. WM_TIMER / WM_TILE_READY) defer until due;
+        // focused non-animating repaints (clicks/drags) paint immediately.
+        assert!(should_defer_paint(false, false, true, false));
+        assert!(!should_defer_paint(false, false, true, true));
+        assert!(should_defer_paint(false, true, false, true));
+        assert!(!should_defer_paint(true, true, true, false));
     }
 
     #[test]
