@@ -629,6 +629,14 @@ fn rect_contains(outer: [i32; 4], inner: [i32; 4]) -> bool {
         && outer[3] >= inner[3]
 }
 
+fn rect_intersect(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
+    let l = a[0].max(b[0]);
+    let t = a[1].max(b[1]);
+    let r = a[2].min(b[2]);
+    let bo = a[3].min(b[3]);
+    (r > l && bo > t).then_some([l, t, r, bo])
+}
+
 fn should_defer_paint(due: bool, was_animating: bool, paint_pending: bool, focused: bool) -> bool {
     !due && (was_animating || (paint_pending && !focused))
 }
@@ -678,9 +686,21 @@ unsafe fn is_window_occluded(hwnd: HWND) -> bool {
     if fg == hwnd {
         return false;
     }
-    let Some(our_rc) = visible_window_rect(hwnd) else {
+    let Some(mut our_rc) = visible_window_rect(hwnd) else {
         return true;
     };
+    // Clip to the virtual desktop so pixels sticking past a monitor edge
+    // don't stop a fullscreen game from counting as full coverage.
+    let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if vw > 0 && vh > 0 {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let Some(on_screen) = rect_intersect(our_rc, [vx, vy, vx + vw, vy + vh]) else {
+            return true;
+        };
+        our_rc = on_screen;
+    }
     // GTAVIMap is never topmost, so an opaque foreground window covering our
     // rect is above us without walking Z-order at all.
     if !fg.is_null()
@@ -8968,5 +8988,12 @@ mod state_tests {
         assert!(rect_contains(monitor1, monitor1));
         assert!(!rect_contains(monitor1, map_on_m2));
         assert!(!rect_contains(monitor1, map_split));
+        // A window hanging slightly past the bottom edge of a 1080p screen still
+        // counts as covered by a 1080p fullscreen game once clipped to screen bounds.
+        let hanging_off_bottom = [133, 125, 1717, 1117];
+        let clipped = rect_intersect(hanging_off_bottom, monitor1).unwrap();
+        assert_eq!(clipped, [133, 125, 1717, 1080]);
+        assert!(rect_contains(monitor1, clipped));
+        assert!(rect_intersect([2000, 0, 2500, 500], monitor1).is_none());
     }
 }
