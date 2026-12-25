@@ -37,6 +37,12 @@ fn tile_dst_rect(
 
 const FOUND_OUTLINE_COLOR: u32 = 0x0024_7A4B;
 
+struct PlannedTile {
+    lx: i32,
+    ly: i32,
+    blit: Option<(Arc<DecodedTile>, f64, f64, f64, f64)>,
+}
+
 pub struct PixelCanvas {
     pub width: usize,
     pub height: usize,
@@ -44,6 +50,7 @@ pub struct PixelCanvas {
     sx_lut: Vec<usize>,
     sx_w_lut: Vec<u32>,
     row_tmp: Vec<u32>,
+    tile_plan: Vec<PlannedTile>,
     unfound_buf: Vec<(i32, i32, usize, bool)>,
     /// North-up oversized tile buffer used only while compass rotation is on.
     rot_canvas: Option<Box<PixelCanvas>>,
@@ -58,6 +65,7 @@ impl PixelCanvas {
             sx_lut: Vec::new(),
             sx_w_lut: Vec::new(),
             row_tmp: Vec::new(),
+            tile_plan: Vec::new(),
             unfound_buf: Vec::new(),
             rot_canvas: None,
         }
@@ -83,6 +91,7 @@ impl PixelCanvas {
         self.sx_lut = Vec::new();
         self.sx_w_lut = Vec::new();
         self.row_tmp = Vec::new();
+        self.tile_plan = Vec::new();
         self.unfound_buf = Vec::new();
         self.rot_canvas = None;
     }
@@ -181,119 +190,114 @@ impl PixelCanvas {
             cam.center_u,
             cam.center_v,
         );
-        tiles.set_view_budget(visible);
-
-        for ly in ly_min..=ly_max {
-            for lx in lx_min..=lx_max {
-                if let Some(clip) = rotated_clip {
-                    // Skip tiles in the north-up square's corners that the rotated view never samples.
-                    if !clip.tile_hits(
-                        lx,
-                        ly,
-                        tiles_per_side,
-                        tile_screen_px,
-                        wp,
-                        cam.center_u,
-                        cam.center_v,
-                    ) {
-                        continue;
+        // Resolve every visible tile and fallback under one cache lock, then drop
+        // the lock before CPU blitting so tile worker threads are never blocked.
+        let mut plan = std::mem::take(&mut self.tile_plan);
+        plan.clear();
+        tiles.with_batch(visible, |batch| {
+            let mut warmed_base = false;
+            for ly in ly_min..=ly_max {
+                for lx in lx_min..=lx_max {
+                    if let Some(clip) = rotated_clip {
+                        // Skip tiles in the north-up square's corners that the rotated view never samples.
+                        if !clip.tile_hits(
+                            lx,
+                            ly,
+                            tiles_per_side,
+                            tile_screen_px,
+                            wp,
+                            cam.center_u,
+                            cam.center_v,
+                        ) {
+                            continue;
+                        }
                     }
+                    let (tx, ty) = local_to_tile(tz, lx, ly);
+                    let key = TileKey {
+                        night,
+                        z: tz,
+                        x: tx,
+                        y: ty,
+                    };
+                    let blit = if let Some(tile) = batch.get_or_request(key) {
+                        Some((tile, 0.0, 0.0, TILE_SIZE, TILE_SIZE))
+                    } else {
+                        // Walk up ancestor tiles so zooming stays smooth while new tiles download.
+                        let mut pz = tz;
+                        let mut plx = lx;
+                        let mut ply = ly;
+                        let mut parent = None;
+                        while pz > BASE_ZOOM {
+                            pz -= 1;
+                            plx >>= 1;
+                            ply >>= 1;
+                            let (ptx, pty) = local_to_tile(pz, plx, ply);
+                            let pkey = TileKey {
+                                night,
+                                z: pz,
+                                x: ptx,
+                                y: pty,
+                            };
+                            if let Some(ptile) = batch.get_cached(pkey) {
+                                let scale = 1_i32 << (tz - pz);
+                                let sub_x = (lx - (plx << (tz - pz))) as f64;
+                                let sub_y = (ly - (ply << (tz - pz))) as f64;
+                                let step = TILE_SIZE / scale as f64;
+                                parent = Some((ptile, sub_x * step, sub_y * step, step, step));
+                                break;
+                            }
+                        }
+                        // Also warm the single base zoom-8 overview tile on first launch.
+                        if parent.is_none() && tz > BASE_ZOOM && !warmed_base {
+                            warmed_base = true;
+                            let (btx, bty) = local_to_tile(BASE_ZOOM, 0, 0);
+                            let _ = batch.get_or_request(TileKey {
+                                night,
+                                z: BASE_ZOOM,
+                                x: btx,
+                                y: bty,
+                            });
+                        }
+                        parent
+                    };
+                    plan.push(PlannedTile { lx, ly, blit });
                 }
-                let (tx, ty) = local_to_tile(tz, lx, ly);
-                let key = TileKey {
-                    night,
-                    z: tz,
-                    x: tx,
-                    y: ty,
-                };
+            }
+        });
 
-                let (dst_x0, dst_y0, dst_x1, dst_y1) = tile_dst_rect(
-                    lx,
-                    ly,
-                    tiles_per_side,
-                    wp,
-                    cam.center_u,
-                    cam.center_v,
-                    w as f64,
-                    h as f64,
-                );
-
-                if let Some(tile) = tiles.get_or_request(key) {
-                    self.blit_tile_subrect(
-                        &tile,
-                        0.0,
-                        0.0,
-                        TILE_SIZE,
-                        TILE_SIZE,
-                        dst_x0,
-                        dst_y0,
-                        dst_x1,
-                        dst_y1,
-                    );
-                } else {
-                    // Walk up ancestor tiles so zooming stays smooth while new tiles download.
-                    let mut pz = tz;
-                    let mut plx = lx;
-                    let mut ply = ly;
-                    let mut found_parent = false;
-                    while pz > BASE_ZOOM {
-                        pz -= 1;
-                        plx >>= 1;
-                        ply >>= 1;
-                        let (ptx, pty) = local_to_tile(pz, plx, ply);
-                        let pkey = TileKey {
-                            night,
-                            z: pz,
-                            x: ptx,
-                            y: pty,
-                        };
-                        if let Some(ptile) = tiles.get_cached(pkey) {
-                            let scale = 1_i32 << (tz - pz);
-                            let sub_x = (lx - (plx << (tz - pz))) as f64;
-                            let sub_y = (ly - (ply << (tz - pz))) as f64;
-                            let step = TILE_SIZE / scale as f64;
-                            self.blit_tile_subrect(
-                                &ptile,
-                                sub_x * step,
-                                sub_y * step,
-                                step,
-                                step,
-                                dst_x0,
-                                dst_y0,
-                                dst_x1,
-                                dst_y1,
-                            );
-                            found_parent = true;
-                            break;
-                        }
-                    }
-                    // If even the first tile is missing, one contiguous fill
-                    // is cheaper on a cold cache. Nothing has been drawn yet.
-                    if !found_parent && !cleared && lx == lx_min && ly == ly_min {
-                        self.fill(bg);
-                        cleared = true;
-                    }
-                    if !found_parent && !cleared {
-                        let x0 = dst_x0.clamp(0, w as i32) as usize;
-                        let x1 = dst_x1.clamp(0, w as i32) as usize;
-                        for y in dst_y0.max(0)..dst_y1.min(h as i32) {
-                            let row = y as usize * w;
-                            self.pixels[row + x0..row + x1].fill(bg);
-                        }
-                    }
-                    // Also warm the single base zoom-8 overview tile on first launch.
-                    if !found_parent && tz > BASE_ZOOM {
-                        let (btx, bty) = local_to_tile(BASE_ZOOM, 0, 0);
-                        let _ = tiles.get_or_request(TileKey {
-                            night,
-                            z: BASE_ZOOM,
-                            x: btx,
-                            y: bty,
-                        });
+        for entry in &plan {
+            let (dst_x0, dst_y0, dst_x1, dst_y1) = tile_dst_rect(
+                entry.lx,
+                entry.ly,
+                tiles_per_side,
+                wp,
+                cam.center_u,
+                cam.center_v,
+                w as f64,
+                h as f64,
+            );
+            if let Some((tile, sx, sy, sw, sh)) = &entry.blit {
+                self.blit_tile_subrect(tile, *sx, *sy, *sw, *sh, dst_x0, dst_y0, dst_x1, dst_y1);
+            } else {
+                // If even the first tile is missing, one contiguous fill
+                // is cheaper on a cold cache. Nothing has been drawn yet.
+                if !cleared && entry.lx == lx_min && entry.ly == ly_min {
+                    self.fill(bg);
+                    cleared = true;
+                }
+                if !cleared {
+                    let x0 = dst_x0.clamp(0, w as i32) as usize;
+                    let x1 = dst_x1.clamp(0, w as i32) as usize;
+                    for y in dst_y0.max(0)..dst_y1.min(h as i32) {
+                        let row = y as usize * w;
+                        self.pixels[row + x0..row + x1].fill(bg);
                     }
                 }
             }
         }
+        // Drop Arc<DecodedTile> refs right away so LRU eviction frees memory promptly.
+        plan.clear();
+        self.tile_plan = plan;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -420,8 +424,11 @@ impl PixelCanvas {
         let cw = self.width;
         let sx_lut = &self.sx_lut;
         let sw_lut = &self.sx_w_lut;
+        let sx_min = sx_lut[0];
+        let sx_max = (sx_lut[span_w - 1] + 1).min(max_sx);
         let row_tmp = &mut self.row_tmp;
         let pixels = &mut self.pixels;
+        let mut last_row: Option<(usize, u32)> = None;
         for dy in cy0..cy1 {
             let s = src_y + (dy - dst_y0) as f64 * inv_dh + 0.5 * inv_dh - 0.5;
             let (y0, ty) = if s <= 0.0 {
@@ -432,11 +439,20 @@ impl PixelCanvas {
                 let i = s.floor() as usize;
                 (i, (((s - i as f64) * 256.0).round() as u32).min(256))
             };
-            let y1 = if y0 < max_sy { y0 + 1 } else { y0 };
-            let row0 = &tile.pixels[y0 * tw..(y0 + 1) * tw];
-            let row1 = &tile.pixels[y1 * tw..(y1 + 1) * tw];
-            for (out, (&a, &b)) in row_tmp.iter_mut().zip(row0.iter().zip(row1.iter())) {
-                *out = blend_rgb(a, b, ty);
+            if last_row != Some((y0, ty)) {
+                let row0 = &tile.pixels[y0 * tw + sx_min..=y0 * tw + sx_max];
+                if ty == 0 {
+                    row_tmp[sx_min..=sx_max].copy_from_slice(row0);
+                } else {
+                    let y1 = if y0 < max_sy { y0 + 1 } else { y0 };
+                    let row1 = &tile.pixels[y1 * tw + sx_min..=y1 * tw + sx_max];
+                    for (out, (&a, &b)) in
+                        row_tmp[sx_min..=sx_max].iter_mut().zip(row0.iter().zip(row1.iter()))
+                    {
+                        *out = blend_rgb(a, b, ty);
+                    }
+                }
+                last_row = Some((y0, ty));
             }
             let dst_row =
                 &mut pixels[dy as usize * cw + cx0 as usize..dy as usize * cw + cx1 as usize];
@@ -1038,12 +1054,17 @@ fn blend_rgb(a: u32, b: u32, t: u32) -> u32 {
     rb | (g << 8)
 }
 
+/// Cap compass resample workers at half the machine's cores (max 4) so
+/// background map rotation never saturates all CPU cores alongside GTA VI.
+fn resample_thread_count(cores: usize) -> usize {
+    (cores / 2).clamp(1, 4)
+}
+
 fn resample_threads() -> usize {
     static CORES: OnceLock<usize> = OnceLock::new();
-    (*CORES.get_or_init(|| {
+    resample_thread_count(*CORES.get_or_init(|| {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
     }))
-    .clamp(1, 8)
 }
 
 /// Fixed-point 16.16 bilinear rows of the rotated resample (split across threads).
@@ -2136,5 +2157,60 @@ mod tests {
         .unwrap();
         assert_eq!(seg_idx, 0);
         assert!((proj.0 - 0.501).abs() < 1e-9);
+    }
+
+    #[test]
+    fn resample_thread_count_leaves_headroom_for_game() {
+        assert_eq!(resample_thread_count(1), 1);
+        assert_eq!(resample_thread_count(2), 1);
+        assert_eq!(resample_thread_count(4), 2);
+        assert_eq!(resample_thread_count(6), 3);
+        assert_eq!(resample_thread_count(8), 4);
+        assert_eq!(resample_thread_count(20), 4);
+    }
+
+    #[test]
+    fn magnified_subrect_matches_full_bilinear_sampling() {
+        let mut pixels = vec![0u32; 16 * 16];
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                pixels[(y * 16 + x) as usize] = ((x * 16) << 16) | ((y * 16) << 8) | ((x + y) * 8);
+            }
+        }
+        let tile = DecodedTile { width: 16, height: 16, pixels };
+        let reference = |src_x: f64, src_y: f64, src_w: f64, src_h: f64, dw: usize, dh: usize| {
+            let mut out = vec![0u32; dw * dh];
+            let inv_dw = src_w / dw as f64;
+            let inv_dh = src_h / dh as f64;
+            let sample_coord = |s: f64| {
+                if s <= 0.0 {
+                    (0usize, 0u32)
+                } else if s >= 15.0 {
+                    (15usize, 0u32)
+                } else {
+                    let i = s.floor() as usize;
+                    (i, (((s - i as f64) * 256.0).round() as u32).min(256))
+                }
+            };
+            for dy in 0..dh {
+                let (y0, ty) = sample_coord(src_y + dy as f64 * inv_dh + 0.5 * inv_dh - 0.5);
+                let y1 = (y0 + 1).min(15);
+                for dx in 0..dw {
+                    let (x0, tx) = sample_coord(src_x + dx as f64 * inv_dw + 0.5 * inv_dw - 0.5);
+                    let x1 = (x0 + 1).min(15);
+                    let top = blend_rgb(tile.pixels[y0 * 16 + x0], tile.pixels[y0 * 16 + x1], tx);
+                    let bot = blend_rgb(tile.pixels[y1 * 16 + x0], tile.pixels[y1 * 16 + x1], tx);
+                    out[dy * dw + dx] = blend_rgb(top, bot, ty);
+                }
+            }
+            out
+        };
+        let mut c = PixelCanvas::new();
+        c.resize(32, 32);
+        // Inner subrect (only blends active columns) and corner subrect (hits clamped ty == 0 + row reuse).
+        for (sx, sy, sw, sh) in [(4.0, 4.0, 4.0, 4.0), (0.0, 0.0, 4.0, 4.0), (12.0, 12.0, 4.0, 4.0)] {
+            c.blit_tile_subrect(&tile, sx, sy, sw, sh, 0, 0, 32, 32);
+            assert_eq!(c.pixels, reference(sx, sy, sw, sh, 32, 32), "subrect ({sx},{sy})");
+        }
     }
 }

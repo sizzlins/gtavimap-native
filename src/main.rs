@@ -42,11 +42,15 @@ use std::time::{Duration, Instant, SystemTime};
 use tiles::{ScreenshotCache, TileManager};
 use waypoint::{WaypointExchange, WaypointReport};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
+};
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -592,6 +596,99 @@ impl MotionTrack {
         }
         (self.shown, settled)
     }
+}
+
+/// Target interval between live-follow frames: ~60 Hz while focused, ~30 Hz
+/// while unfocused (playing GTA VI on another monitor) so CPU rendering and
+/// DWM composition never compete with the game on 120-240 Hz displays.
+fn follow_frame_interval(focused: bool) -> Duration {
+    if focused {
+        Duration::from_millis(16)
+    } else {
+        Duration::from_millis(33)
+    }
+}
+
+/// Next frame deadline after a paint spanning `paint_start..paint_end`.
+/// Always leaves a small idle gap after slow paints so high-refresh monitors
+/// or heavy frames never spin a CPU core back-to-back.
+fn next_frame_deadline(paint_start: Instant, paint_end: Instant, focused: bool) -> Instant {
+    let interval = follow_frame_interval(focused);
+    let min_gap = if focused {
+        Duration::from_millis(4)
+    } else {
+        Duration::from_millis(12)
+    };
+    (paint_start + interval).max(paint_end + min_gap)
+}
+
+fn rect_contains(outer: [i32; 4], inner: [i32; 4]) -> bool {
+    outer[0] <= inner[0]
+        && outer[1] <= inner[1]
+        && outer[2] >= inner[2]
+        && outer[3] >= inner[3]
+}
+
+unsafe fn visible_window_rect(hwnd: HWND) -> Option<[i32; 4]> {
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let got_dwm = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+        (&mut rc as *mut RECT).cast(),
+        std::mem::size_of::<RECT>() as u32,
+    ) == 0;
+    if !got_dwm && GetWindowRect(hwnd, &mut rc) == 0 {
+        return None;
+    }
+    if rc.right <= rc.left || rc.bottom <= rc.top {
+        return None;
+    }
+    Some([rc.left, rc.top, rc.right, rc.bottom])
+}
+
+unsafe fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED as u32,
+        (&mut cloaked as *mut u32).cast(),
+        std::mem::size_of::<u32>() as u32,
+    ) == 0
+        && cloaked != 0
+}
+
+/// True when `hwnd` is completely covered by an opaque top-level window above
+/// it (for example borderless-fullscreen GTA VI on the same monitor).
+unsafe fn is_window_occluded(hwnd: HWND) -> bool {
+    let Some(our_rc) = visible_window_rect(hwnd) else {
+        return true;
+    };
+    let mut cur = GetWindow(hwnd, GW_HWNDPREV);
+    let mut steps = 0usize;
+    while !cur.is_null() && steps < 64 {
+        steps += 1;
+        if IsWindowVisible(cur) != 0 && IsIconic(cur) == 0 && !is_window_cloaked(cur) {
+            let ex = GetWindowLongW(cur, GWL_EXSTYLE) as u32;
+            let skip = (ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0;
+            if !skip {
+                if let Some(other_rc) = visible_window_rect(cur) {
+                    if rect_contains(other_rc, our_rc) {
+                        return true;
+                    }
+                }
+            }
+        }
+        cur = GetWindow(cur, GW_HWNDPREV);
+    }
+    false
+}
+
+unsafe fn window_visible_for_paint(hwnd: HWND) -> bool {
+    !hwnd.is_null()
+        && IsWindowVisible(hwnd) != 0
+        && IsIconic(hwnd) == 0
+        && !is_window_cloaked(hwnd)
+        && !is_window_occluded(hwnd)
 }
 
 /// Full-window GDI memory DC reused only while live-follow frames are animating,
@@ -4997,13 +5094,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 // Also step here so live follow keeps moving inside modal menu/prompt loops,
                 // which block the present loop but still dispatch WM_TIMER.
-                if state.follow_player
+                let visible = window_visible_for_paint(hwnd);
+                if visible
+                    && state.follow_player
                     && state.live.player.is_some()
+                    && state
+                        .motion_last_frame
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(33))
                     && state.advance_smooth_motion()
                 {
                     dirty = true;
                 }
-                if dirty {
+                if dirty && visible {
                     state.invalidate();
                 }
             }
@@ -5479,6 +5581,8 @@ fn main() {
     }
     let _instance_mutex = instance_mutex;
     unsafe {
+        // Yield CPU scheduling to GTA VI / VODKA / LarpCity when the game needs cores.
+        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let mut dpi_scale = {
@@ -5855,6 +5959,9 @@ fn main() {
         let cell = &*state_ptr;
         let mut msg = std::mem::zeroed::<MSG>();
         let mut paint_pending = false;
+        let mut was_visible = true;
+        let mut was_animating = false;
+        let mut last_paint: Option<(Instant, Instant)> = None;
         'messages: loop {
             // Drain queued messages; WM_PAINT is coalesced into the paced repaint below.
             while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) > 0 {
@@ -5874,13 +5981,34 @@ fn main() {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            let animating = match cell.try_borrow_mut() {
-                Ok(mut state) => {
-                    let visible = IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0;
-                    if !visible {
-                        state.reset_motion();
-                        false
-                    } else {
+            let visible = window_visible_for_paint(hwnd);
+            if !visible {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.reset_motion();
+                }
+                was_visible = false;
+                was_animating = false;
+                paint_pending = false;
+                last_paint = None;
+            } else {
+                if !was_visible {
+                    // Force a fresh frame when uncovered or unminimized (DWM may skip WM_PAINT).
+                    was_visible = true;
+                    paint_pending = true;
+                    last_paint = None;
+                }
+                let focused = GetForegroundWindow() == hwnd;
+                let now = Instant::now();
+                let deadline = last_paint.map(|(s, e)| next_frame_deadline(s, e, focused));
+                let due = deadline.is_none_or(|d| now >= d);
+                if !due && (was_animating || (paint_pending && !focused)) {
+                    let wait_ms = deadline
+                        .map_or(1, |d| d.saturating_duration_since(now).as_millis().clamp(1, 33) as u32);
+                    MsgWaitForMultipleObjects(0, ptr::null(), 0, wait_ms, QS_ALLINPUT);
+                    continue;
+                }
+                let animating = match cell.try_borrow_mut() {
+                    Ok(mut state) => {
                         let animating = state.advance_smooth_motion();
                         if animating || paint_pending {
                             state.idle_trimmed = false;
@@ -5888,45 +6016,51 @@ fn main() {
                         }
                         animating
                     }
+                    Err(_) => false,
+                };
+                was_animating = animating;
+                if animating || paint_pending {
+                    let paint_start = Instant::now();
+                    paint_pending = false;
+                    UpdateWindow(hwnd);
+                    let paint_end = Instant::now();
+                    last_paint = if animating || !focused {
+                        Some((paint_start, paint_end))
+                    } else {
+                        None
+                    };
+                    continue;
                 }
-                Err(_) => false,
-            };
-            if animating || paint_pending {
-                paint_pending = false;
-                UpdateWindow(hwnd);
-                // Pace live-follow frames to the compositor's refresh (60/120/144 Hz).
-                if animating && DwmFlush() < 0 {
-                    std::thread::sleep(Duration::from_millis(1));
+                last_paint = None;
+            }
+
+            // While idle in the background, hand unused pages back so the game
+            // keeps the RAM; foreground activity is never trimmed under the user.
+            let now = Instant::now();
+            let mut trim_now = false;
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                if !state.idle_trimmed
+                    && GetForegroundWindow() != hwnd
+                    && state
+                        .last_idle_trim
+                        .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30))
+                {
+                    state.idle_trimmed = true;
+                    state.last_idle_trim = Some(now);
+                    // Release transient render buffers while idle in the background; WM_PAINT rebuilds them on return.
+                    state.frame_buffer = None;
+                    state.rows_cache = None;
+                    state.canvas.release_scratch();
+                    state.tiles.trim_idle();
+                    state.screenshots.release_cached();
+                    trim_now = true;
                 }
-            } else {
-                // While idle in the background, hand unused pages back so the game
-                // keeps the RAM; foreground activity is never trimmed under the user.
-                let now = Instant::now();
-                let mut trim_now = false;
-                if let Ok(mut state) = cell.try_borrow_mut() {
-                    if !state.idle_trimmed
-                        && GetForegroundWindow() != hwnd
-                        && state
-                            .last_idle_trim
-                            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30))
-                    {
-                        state.idle_trimmed = true;
-                        state.last_idle_trim = Some(now);
-                        // Release transient render buffers while idle in the background; WM_PAINT rebuilds them on return.
-                        state.frame_buffer = None;
-                        state.rows_cache = None;
-                        state.canvas.release_scratch();
-                        state.tiles.trim_idle();
-                        state.screenshots.release_cached();
-                        trim_now = true;
-                    }
-                }
-                if trim_now {
-                    trim_working_set();
-                }
-                if WaitMessage() == 0 {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+            }
+            if trim_now {
+                trim_working_set();
+            }
+            if WaitMessage() == 0 {
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
         if !accel_table.is_null() {
@@ -8743,5 +8877,34 @@ mod state_tests {
             assert_eq!(marker_status(&c, false), (todo, done, col), "{key} unmarked");
             assert_eq!(marker_status(&c, true), (done, done, COL_GREEN), "{key} marked");
         }
+    }
+
+    #[test]
+    fn follow_frame_pacing_caps_rate_and_leaves_idle_gap() {
+        assert_eq!(follow_frame_interval(true), Duration::from_millis(16));
+        assert_eq!(follow_frame_interval(false), Duration::from_millis(33));
+
+        let t0 = Instant::now();
+        // Fast 3 ms paint hits the target cadence (60 Hz focused, 30 Hz unfocused).
+        let fast_end = t0 + Duration::from_millis(3);
+        assert_eq!(next_frame_deadline(t0, fast_end, true), t0 + Duration::from_millis(16));
+        assert_eq!(next_frame_deadline(t0, fast_end, false), t0 + Duration::from_millis(33));
+
+        // Slow 28 ms paint still enforces a breather so CPU never spins back-to-back.
+        let slow_end = t0 + Duration::from_millis(28);
+        assert_eq!(next_frame_deadline(t0, slow_end, true), slow_end + Duration::from_millis(4));
+        assert_eq!(next_frame_deadline(t0, slow_end, false), slow_end + Duration::from_millis(12));
+    }
+
+    #[test]
+    fn rect_contains_distinguishes_same_monitor_cover_from_side_monitor() {
+        let monitor1 = [0, 0, 1920, 1080];
+        let map_on_m1 = [100, 100, 1380, 900];
+        let map_on_m2 = [1920, 0, 3200, 800];
+        let map_split = [1500, 0, 2200, 800];
+        assert!(rect_contains(monitor1, map_on_m1));
+        assert!(rect_contains(monitor1, monitor1));
+        assert!(!rect_contains(monitor1, map_on_m2));
+        assert!(!rect_contains(monitor1, map_split));
     }
 }
