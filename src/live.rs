@@ -30,8 +30,9 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::runner::{self, RunnerLayout, TargetReport};
 
-/// Supported runner executables (VODKA and upstream LarpCity).
-const TARGET_EXES: &[&str] = &["vodka.exe", "larp.exe"];
+/// Supported runner executables (VODKA, VODKA Continued and upstream LarpCity),
+/// most preferred first.
+pub(crate) const TARGET_EXES: &[&str] = &["vodka.exe", "vodka-continued.exe", "larp.exe"];
 /// GTA VI Xbox Series build 1.0.2.1 BLAKE3 prefix & PE header fingerprints.
 const BUILD_1_0_2_1_PREFIX: &str = "b99f876b74d4a77f";
 const BUILD_1_0_2_1_COFF_TIMESTAMP: u32 = 0x6AF7_83D4;
@@ -277,7 +278,7 @@ impl LiveTracker {
         tracker
     }
 
-    /// Override the runner process names to watch (None keeps vodka.exe / larp.exe).
+    /// Override the runner process names to watch (None keeps `TARGET_EXES`).
     pub fn set_watch_exe(&mut self, watch_exe: Option<String>) {
         let next = normalize_watch_exe(watch_exe.as_deref());
         if next != self.watch_exe {
@@ -2137,7 +2138,8 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         );
         assert_eq!(matched_process_exe("vodka.exe", Some("MyGame.exe")), None);
         assert_eq!(matched_process_exe("vodka.exe", None).unwrap().0, 0);
-        assert_eq!(matched_process_exe("larp.exe", None).unwrap().0, 1);
+        assert_eq!(matched_process_exe("VODKA-Continued.exe", None).unwrap().0, 1);
+        assert_eq!(matched_process_exe("larp.exe", None).unwrap().0, 2);
         let tracker = LiveTracker::with_config(Some("MyGame".into()), None);
         assert_eq!(tracker.watch_exe.as_deref(), Some("MyGame.exe"));
     }

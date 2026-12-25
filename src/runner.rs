@@ -286,17 +286,21 @@ pub(crate) fn has_game_data(root: &Path) -> bool {
     root.join("data").join("7952987A").exists()
 }
 
+fn has_runner_exe(dir: &Path) -> bool {
+    crate::live::TARGET_EXES.iter().any(|exe| dir.join(exe).is_file())
+}
+
 pub(crate) fn is_runner_root(root: &Path) -> bool {
     [root.to_path_buf(), root.join("bin")].into_iter().any(|dir| {
-        dir.join("vodka.exe").is_file()
-            || dir.join("larp.exe").is_file()
+        has_runner_exe(&dir)
             || dir.join("vise_core.dll").is_file()
             || (dir.join("plugins").is_dir() && dir.join("scripts").is_dir())
     })
 }
 
 fn normalize_runner_dir(dir: &Path) -> PathBuf {
-    if !dir.join("vodka.exe").is_file() && !has_game_data(dir) {
+    let has_vodka_exe = ["vodka.exe", "vodka-continued.exe"].iter().any(|exe| dir.join(exe).is_file());
+    if !has_vodka_exe && !has_game_data(dir) {
         if let Some(parent) = dir.parent() {
             if parent.join("data").exists() || parent.join("logs").exists() {
                 return parent.to_path_buf();
