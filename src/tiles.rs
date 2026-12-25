@@ -96,51 +96,6 @@ struct SharedState {
     shutdown: bool,
 }
 
-impl SharedState {
-    fn get_or_request(&mut self, key: TileKey) -> (Option<Arc<DecodedTile>>, bool) {
-        if let Some(entry) = self.cache.get_mut(&key) {
-            self.lru_clock += 1;
-            entry.0 = self.lru_clock;
-            return (Some(Arc::clone(&entry.1)), false);
-        }
-        let failed_recently = self
-            .failed
-            .get(&key)
-            .is_some_and(|t| t.elapsed() < RETRY_COOLDOWN);
-        if failed_recently {
-            return (None, false);
-        }
-        if self.in_flight.contains(&key) {
-            // Bump re-requested queued tile to front so panning back loads it first.
-            if let Some(pos) = self.queue.iter().position(|k| *k == key) {
-                if pos > 0 {
-                    if let Some(k) = self.queue.remove(pos) {
-                        self.queue.push_front(k);
-                    }
-                }
-            }
-            return (None, false);
-        }
-        self.failed.remove(&key);
-        self.in_flight.insert(key);
-        // Push to front so most recently visible tiles load first.
-        self.queue.push_front(key);
-        if self.queue.len() > TILE_QUEUE_MAX {
-            if let Some(dropped) = self.queue.pop_back() {
-                self.in_flight.remove(&dropped);
-            }
-        }
-        (None, true)
-    }
-
-    fn get_cached(&mut self, key: TileKey) -> Option<Arc<DecodedTile>> {
-        let entry = self.cache.get_mut(&key)?;
-        self.lru_clock += 1;
-        entry.0 = self.lru_clock;
-        Some(Arc::clone(&entry.1))
-    }
-}
-
 /// Batched access to the tile cache under a single lock acquisition for one frame.
 pub struct TileBatch<'a> {
     st: &'a mut SharedState,
@@ -149,15 +104,48 @@ pub struct TileBatch<'a> {
 
 impl TileBatch<'_> {
     pub fn get_or_request(&mut self, key: TileKey) -> Option<Arc<DecodedTile>> {
-        let (tile, added) = self.st.get_or_request(key);
-        if added {
-            self.enqueued += 1;
+        if let Some(entry) = self.st.cache.get_mut(&key) {
+            self.st.lru_clock += 1;
+            entry.0 = self.st.lru_clock;
+            return Some(Arc::clone(&entry.1));
         }
-        tile
+        let failed_recently = self
+            .st
+            .failed
+            .get(&key)
+            .is_some_and(|t| t.elapsed() < RETRY_COOLDOWN);
+        if failed_recently {
+            return None;
+        }
+        if self.st.in_flight.contains(&key) {
+            // Bump re-requested queued tile to front so panning back loads it first.
+            if let Some(pos) = self.st.queue.iter().position(|k| *k == key) {
+                if pos > 0 {
+                    if let Some(k) = self.st.queue.remove(pos) {
+                        self.st.queue.push_front(k);
+                    }
+                }
+            }
+            return None;
+        }
+        self.st.failed.remove(&key);
+        self.st.in_flight.insert(key);
+        // Push to front so most recently visible tiles load first.
+        self.st.queue.push_front(key);
+        if self.st.queue.len() > TILE_QUEUE_MAX {
+            if let Some(dropped) = self.st.queue.pop_back() {
+                self.st.in_flight.remove(&dropped);
+            }
+        }
+        self.enqueued += 1;
+        None
     }
 
     pub fn get_cached(&mut self, key: TileKey) -> Option<Arc<DecodedTile>> {
-        self.st.get_cached(key)
+        let entry = self.st.cache.get_mut(&key)?;
+        self.st.lru_clock += 1;
+        entry.0 = self.st.lru_clock;
+        Some(Arc::clone(&entry.1))
     }
 }
 

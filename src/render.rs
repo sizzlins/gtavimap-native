@@ -195,7 +195,7 @@ impl PixelCanvas {
         let mut plan = std::mem::take(&mut self.tile_plan);
         plan.clear();
         tiles.with_batch(visible, |batch| {
-            let mut warmed_base = false;
+            let mut need_base = false;
             for ly in ly_min..=ly_max {
                 for lx in lx_min..=lx_max {
                     if let Some(clip) = rotated_clip {
@@ -247,21 +247,23 @@ impl PixelCanvas {
                                 break;
                             }
                         }
-                        // Also warm the single base zoom-8 overview tile on first launch.
-                        if parent.is_none() && tz > BASE_ZOOM && !warmed_base {
-                            warmed_base = true;
-                            let (btx, bty) = local_to_tile(BASE_ZOOM, 0, 0);
-                            let _ = batch.get_or_request(TileKey {
-                                night,
-                                z: BASE_ZOOM,
-                                x: btx,
-                                y: bty,
-                            });
+                        if parent.is_none() && tz > BASE_ZOOM {
+                            need_base = true;
                         }
                         parent
                     };
                     plan.push(PlannedTile { lx, ly, blit });
                 }
+            }
+            // Queue the zoom-8 overview tile last so it lands at the front of the LIFO fetch queue.
+            if need_base {
+                let (btx, bty) = local_to_tile(BASE_ZOOM, 0, 0);
+                let _ = batch.get_or_request(TileKey {
+                    night,
+                    z: BASE_ZOOM,
+                    x: btx,
+                    y: bty,
+                });
             }
         });
 
