@@ -2,7 +2,7 @@
 
 <h1 align="center">GTAVIMap Native</h1>
 
-<p align="center">Native Windows companion map for GTA VI on LarpCity and VODKA. One 2.3 MB Rust <code>.exe</code> rendered on the CPU: 0 MB GPU VRAM, about 17 to 30 MB RAM, and about 1% of one CPU core idle. Safe to <code>Alt+Tab</code> on 8 GB GPUs.</p>
+<p align="center">Native Windows companion map for GTA VI on VODKA, VODKA Continued, and LarpCity. One 2.3 MB Rust <code>.exe</code> rendered on the CPU: 0 MB GPU VRAM, about 17 to 30 MB RAM, and about 1% of one CPU core idle. Safe to <code>Alt+Tab</code> on 8 GB GPUs.</p>
 
 <p align="center">
   <a href="https://github.com/sizzlins/gtavimap-native/releases/latest"><img src="https://img.shields.io/github/v/release/sizzlins/gtavimap-native?style=for-the-badge&logo=github&label=release&color=B7410E" alt="Latest release"></a>
@@ -31,8 +31,8 @@ On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 M
 ## Start in 20 seconds
 
 1. Download and run `GTAVIMap.exe`.
-2. Click `Yes, Install` on the bottom-left prompt to add `gtavimap_sync.luau` and `gtavimap_route.asi` to VODKA or LarpCity automatically. Nothing to drag or drop. Click `No` if you only want offline save sync.
-3. Launch GTA VI through VODKA or LarpCity. `GTAVIMap.exe` attaches on its own and starts following your character.
+2. Click `Yes, Install` on the bottom-left prompt to add `gtavimap_sync.luau` and `gtavimap_route.asi` to VODKA, VODKA Continued, or LarpCity automatically. Nothing to drag or drop. Click `No` if you only want offline save sync.
+3. Launch GTA VI through VODKA, VODKA Continued, or LarpCity. `GTAVIMap.exe` attaches on its own and starts following your character.
 
 ![GTAVIMap Native live tracking and fastest route preview](assets/preview.png?v=3)
 
@@ -46,7 +46,7 @@ On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 M
 2. Press `Delete` to clear it in both. Setting a destination inside the game updates the pin here too.
 3. While you're in a vehicle, GTAVIMap draws a live route to your pin.
 4. Click `Fastest GPS` to switch between `Fastest GPS` (default) and `Fastest off`. `Fastest GPS` plans by travel time, respects one-way streets, and aims for the better side of your pin when that saves enough distance. Auto Drive and RydeMe stay on the correct side either way: Auto Drive follows the live route, and `Fastest off` leaves the game's own legal routing in place.
-5. Do not run `x3GPS.dll` alongside `gtavimap_route.asi`; both hook the same game route function.
+5. Using `x3GPS`? GTAVIMap detects it automatically, skips installing `gtavimap_route.asi`, and falls back to VISE waypoints so the two never conflict.
 
 ## Randy's Wish List live radar
 
@@ -75,7 +75,7 @@ On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 M
 | --- | --- |
 | Double-click map | Set live waypoint |
 | `Delete` | Clear waypoint |
-| `F` / `Enter` | Search / jump to first result |
+| `F` / `Up`/`Down` / `Enter` / `Esc` | Search / pick result / jump / clear |
 | Right-click category / stacked pins | Solo category / pick from stack |
 | `H` / `D` | Hide found / Day-Night map |
 | `G` / `C` / `A` | Follow / Compass / Auto-open |
@@ -83,9 +83,9 @@ On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 M
 | `N` / `R` / `Tab` | Nearest uncollected / reset view / collapse sidebar |
 | `Shift` + right-click / `X` | Drop custom pin / clear custom pins |
 
-## How the embedded mods work
+## How the companion mods work
 
-- `gtavimap_route.asi` runs inside GTA VI build `1.0.2.1` (VODKA `plugins\` or LarpCity `bin\plugins\`, or renamed to `.dll` in `%LOCALAPPDATA%\larp\mods\`). It places and clears waypoints directly, exports the live legal road path to GTAVIMap, and switches in-game slot 0 when `Fastest GPS` is on.
+- `gtavimap_route.asi` is downloaded on demand from GitHub Releases (SHA-256 verified) and runs inside GTA VI build `1.0.2.1` (VODKA / VODKA Continued `plugins\` or LarpCity `bin\plugins\`, or renamed to `.dll` in `%LOCALAPPDATA%\larp\mods\`). It places and clears waypoints directly, exports the live legal road path to GTAVIMap, and switches in-game slot 0 when `Fastest GPS` is on.
 - `gtavimap_sync.luau` runs in VISE `scripts\` to report live robbery/stunt/gang stats, owned unique weapons, fallback camera yaw, in-game waypoint position, and nearby Randy's Wish List cars (with in-game gold highlights) to `scripts\.data\gtavimap_sync.json`.
 - Older drag-and-drop installs of `gtavimap_waypoint.luau` stay idle once `gtavimap_route.asi` is present, so nothing double-fires. Outdated `gtavimap_sync.luau` / `gtavimap_route.asi` update in place, keeping a `.bak` copy of the previous sync script.
 
@@ -97,7 +97,7 @@ On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 M
 
 ## Linux (Wine)
 
-Start `GTAVIMap.exe` in the **same 64-bit `WINEPREFIX`** as VODKA or LarpCity. Live tracking reads the runner's process memory, save sync reads its `data` folder, and the mod installer writes to its `scripts` and `plugins` folders. A different prefix can't see the game.
+Start `GTAVIMap.exe` in the **same 64-bit `WINEPREFIX`** as VODKA, VODKA Continued, or LarpCity. Live tracking reads the runner's process memory, save sync reads its `data` folder, and the mod installer writes to its `scripts` and `plugins` folders. A different prefix can't see the game.
 
 Setup takes about 2 minutes once Wine is installed.
 
@@ -109,7 +109,7 @@ Setup takes about 2 minutes once Wine is installed.
    ```sh
    WINEPREFIX="$HOME/.wine" ./scripts/run-wine.sh /path/to/GTAVIMap.exe
    ```
-   Replace `$HOME/.wine` with the prefix containing VODKA or LarpCity.
+   Replace `$HOME/.wine` with the prefix containing VODKA, VODKA Continued, or LarpCity.
    - **Steam Proton:** run it inside the game's Proton prefix, for example `protontricks-launch --appid <game-app-id> /path/to/GTAVIMap.exe`.
    - **Lutris:** use the runner's Wine prefix.
 3. For a runner in another folder, set `LARP_DIR` to its Windows path inside the prefix:
@@ -245,12 +245,8 @@ Release binaries are unsigned and read game memory, which can trigger ML heurist
 ## Build from source
 
 1. Install Rust with rustup and put MSVC `rc.exe`, `windres`, or `llvm-rc` on `PATH` (or set `RC`).
-2. Build the route plugin: `cargo build --release -p gtavimap_route`
-3. Build `GTAVIMap.exe` with the plugin embedded:
-   ```powershell
-   $env:GTAVIMAP_ROUTE_ASI = (Resolve-Path target\release\gtavimap_route.dll).Path
-   cargo build --release -p gtavimap
-   ```
+2. Build the companion map: `cargo build --release -p gtavimap --locked`
+3. Optionally build the route plugin: `cargo build --release -p gtavimap_route --locked`
 4. Output: `target\release\GTAVIMap.exe` and `target\release\gtavimap_route.dll` (rename to `.asi` for manual install).
 
 To regenerate marker icons from LootGoblinTracker by hand, run `npm ci --prefix scripts` and `node scripts/render-icons.mjs`.
