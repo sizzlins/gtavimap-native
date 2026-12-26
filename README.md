@@ -2,7 +2,7 @@
 
 <h1 align="center">GTAVIMap Native</h1>
 
-<p align="center">Native Windows companion map for GTA VI on VODKA, VODKA Continued, and LarpCity. One 2.3 MB Rust <code>.exe</code> rendered on the CPU: 0 MB GPU VRAM, about 17 to 30 MB RAM, and about 1% of one CPU core idle. Safe to <code>Alt+Tab</code> on 8 GB GPUs.</p>
+<p align="center">Native Windows companion map for GTA VI on VODKA, VODKA Continued, LarpCity, and Tequila. One 2.3 MB Rust <code>.exe</code> rendered on the CPU: 0 MB GPU VRAM, about 17 to 30 MB RAM, and about 1% of one CPU core idle. Safe to <code>Alt+Tab</code> on 8 GB GPUs.</p>
 
 <p align="center">
   <a href="https://github.com/sizzlins/gtavimap-native/releases/latest"><img src="https://img.shields.io/github/v/release/sizzlins/gtavimap-native?style=for-the-badge&logo=github&label=release&color=B7410E" alt="Latest release"></a>
@@ -31,8 +31,8 @@ On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 M
 ## Start in 20 seconds
 
 1. Download and run `GTAVIMap.exe`.
-2. Click `Yes, Install` on the bottom-left prompt to add `gtavimap_sync.luau` and `gtavimap_route.asi` to VODKA, VODKA Continued, or LarpCity automatically. Nothing to drag or drop. Click `No` if you only want offline save sync.
-3. Launch GTA VI through VODKA, VODKA Continued, or LarpCity. `GTAVIMap.exe` attaches on its own and starts following your character.
+2. Click `Yes, Install` on the bottom-left prompt to add `gtavimap_sync.luau` and `gtavimap_route.asi` to VODKA, VODKA Continued, LarpCity, or Tequila automatically. Nothing to drag or drop. Click `No` if you only want offline save sync.
+3. Launch GTA VI through VODKA, VODKA Continued, LarpCity, or Tequila. `GTAVIMap.exe` attaches on its own and starts following your character.
 
 ![GTAVIMap Native live tracking and fastest route preview](assets/preview.png?v=3)
 
@@ -63,8 +63,8 @@ On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 M
 
 - Click a pin to mark it found. Progress saves to `progress.json` next to `GTAVIMap.exe`. Permanent places (safehouses, shops, ATMs, hospitals) stay visible with Hide Found on.
 - Offline `ASAV` save sync plus live read-only RAM tracking cover collectibles, watches, completion %, discovered locations, gang operations, and vehicles. With `gtavimap_sync.luau`, robberies, stunts, gang ops, and owned unique weapons update live.
-- Forked launcher? Add `"watch_exe": "yourgame.exe"` to `progress.json` next to `GTAVIMap.exe` so live tracking watches your runner's process name instead of only `vodka.exe` / `vodka-continued.exe` / `larp.exe`. Using several? List them with commas, preferred first: `"watch_exe": "vodka.exe, yourgame.exe"`.
-- Runner installed anywhere? The map finds it from the running game, from VODKA's `launcher-config.json`, and from Desktop, Start Menu, taskbar and Recent shortcuts (whatever the folder or shortcut is called). The folder is remembered as `"runner_dir"` in `progress.json` so offline save sync, scripts and mod prompts work there next time; you can also set `"runner_dir"` or `LARP_DIR` by hand. Without any of those, startup checks `C:\Games\Vodka`, `D:\Games\Vodka`, `C:\Games\Larp`, `D:\Games\Larp`, `%LOCALAPPDATA%\vodka` and `%LOCALAPPDATA%\larp`.
+- Forked launcher? Add `"watch_exe": "yourgame.exe"` to `progress.json` next to `GTAVIMap.exe` so live tracking watches your runner's process name instead of only `vodka.exe` / `vodka-continued.exe` / `larp.exe` / `tequila.exe`. Using several? List them with commas, preferred first: `"watch_exe": "vodka.exe, yourgame.exe"`.
+- Runner installed anywhere? The map finds it from the running game, from VODKA's or Tequila's `launcher-config.json`, and from Desktop, Start Menu, taskbar and Recent shortcuts (whatever the folder or shortcut is called). The folder is remembered as `"runner_dir"` in `progress.json` so offline save sync, scripts and mod prompts work there next time; you can also set `"runner_dir"` or `LARP_DIR` by hand. Without any of those, startup checks `C:\Games\Vodka`, `D:\Games\Vodka`, `C:\Games\Tequila`, `D:\Games\Tequila`, `C:\Games\Larp`, `D:\Games\Larp`, `%LOCALAPPDATA%\vodka` and `%LOCALAPPDATA%\larp`.
 - Live `Follow (G)` and `Compass (C)` follow direct camera memory (falling back to the sync mod yaw), capped at 60 Hz focused / 30 Hz unfocused and paused while covered by the game so they don't compete with GTA VI on high-refresh monitors. `A` auto-opens the marker ahead of where you aim.
 - Day and Night tiles render on the CPU up to zoom 20 (upscaling zoom-17 tiles smoothly past 17). Hover any pin for its description, screenshot, cash (`$`), or lock (`!`) note.
 - Sidebar text slider scales the UI from 75% to 250% for TV distance.
@@ -97,7 +97,7 @@ On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 M
 
 ## Linux (Wine)
 
-Start `GTAVIMap.exe` in the **same 64-bit `WINEPREFIX`** as VODKA, VODKA Continued, or LarpCity. Live tracking reads the runner's process memory, save sync reads its `data` folder, and the mod installer writes to its `scripts` and `plugins` folders. A different prefix can't see the game.
+Start `GTAVIMap.exe` in the **same 64-bit `WINEPREFIX`** as VODKA, VODKA Continued, LarpCity, or Tequila. Live tracking reads the runner's process memory, save sync reads its `data` folder, and the mod installer writes to its `scripts` and `plugins` folders. A different prefix can't see the game.
 
 Setup takes about 2 minutes once Wine is installed.
 
@@ -109,14 +109,14 @@ Setup takes about 2 minutes once Wine is installed.
    ```sh
    WINEPREFIX="$HOME/.wine" ./scripts/run-wine.sh /path/to/GTAVIMap.exe
    ```
-   Replace `$HOME/.wine` with the prefix containing VODKA, VODKA Continued, or LarpCity.
+   Replace `$HOME/.wine` with the prefix containing VODKA, VODKA Continued, LarpCity, or Tequila.
    - **Steam Proton:** run it inside the game's Proton prefix, for example `protontricks-launch --appid <game-app-id> /path/to/GTAVIMap.exe`.
    - **Lutris:** use the runner's Wine prefix.
 3. For a runner in another folder, set `LARP_DIR` to its Windows path inside the prefix:
    ```sh
    LARP_DIR='Z:\home\me\Games\Larp' WINEPREFIX="$HOME/.wine" ./scripts/run-wine.sh /path/to/GTAVIMap.exe
    ```
-   Wine's `C:` and `D:` map to the prefix's drives, and `Z:` maps to `/`. GTAVIMap checks `C:\Games\Vodka`, `D:\Games\Vodka`, `C:\Games\Larp`, `D:\Games\Larp`, `%LOCALAPPDATA%\vodka`, and `%LOCALAPPDATA%\larp`. If the runner is already running, GTAVIMap also finds it from the live process.
+   Wine's `C:` and `D:` map to the prefix's drives, and `Z:` maps to `/`. GTAVIMap checks `C:\Games\Vodka`, `D:\Games\Vodka`, `C:\Games\Tequila`, `D:\Games\Tequila`, `C:\Games\Larp`, `D:\Games\Larp`, `%LOCALAPPDATA%\vodka`, `%LOCALAPPDATA%\tequila`, and `%LOCALAPPDATA%\larp`. If the runner is already running, GTAVIMap also finds it from the live process.
 4. Update GTAVIMap by replacing `GTAVIMap.exe` with the new release. `scripts/run-wine.sh` sets `GTAVIMAP_NO_UPDATE=1` because the in-app update needs `powershell.exe`, which stock Wine doesn't have. If your prefix provides PowerShell, set `GTAVIMAP_NO_UPDATE=0`.
 
 The in-game `gtavimap_route.asi` and `gtavimap_sync.luau` need the game to load VISE/ASI mods under Wine or Proton. The map's one-click installer writes them to the same runner folders it detects on Windows.
