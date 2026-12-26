@@ -30,10 +30,10 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::runner::{self, RunnerLayout, TargetReport};
 
-/// Supported runner executables (VODKA, VODKA Continued, upstream LarpCity and
-/// Tequila), most preferred first.
+/// Supported runner executables (VODKA, VODKA Continued, LarpCity, Tequila,
+/// and Darner), most preferred first.
 pub(crate) const TARGET_EXES: &[&str] =
-    &["vodka.exe", "vodka-continued.exe", "larp.exe", "tequila.exe"];
+    &["vodka.exe", "vodka-continued.exe", "larp.exe", "tequila.exe", "darner.exe"];
 /// GTA VI Xbox Series build 1.0.2.1 BLAKE3 prefix & PE header fingerprints.
 const BUILD_1_0_2_1_PREFIX: &str = "b99f876b74d4a77f";
 const BUILD_1_0_2_1_COFF_TIMESTAMP: u32 = 0x6AF7_83D4;
@@ -2150,6 +2150,8 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert_eq!(matched_process_exe("larp.exe", None).unwrap().0, 2);
         assert_eq!(matched_process_exe("tequila.exe", None).unwrap().0, 3);
         assert_eq!(matched_process_exe("TEQUILA.EXE", None), Some((3, "tequila.exe".into())));
+        assert_eq!(matched_process_exe("darner.exe", None).unwrap().0, 4);
+        assert_eq!(matched_process_exe("DARNER.EXE", None), Some((4, "darner.exe".into())));
         let tracker = LiveTracker::with_config(Some("MyGame".into()), None);
         assert_eq!(tracker.watch_exe.as_deref(), Some("MyGame.exe"));
     }

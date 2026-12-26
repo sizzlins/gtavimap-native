@@ -219,6 +219,12 @@ pub(crate) fn supported_pe_header(buf: &[u8]) -> bool {
         && size_of_image == K_IMAGE_SIZE
 }
 
+pub(crate) fn supported_module_size(size: u32) -> bool {
+    // Darner Native appends .pcdata/.pctext sections (larger LDR SizeOfImage)
+    // while restoring the in-memory PE header SizeOfImage back to K_IMAGE_SIZE.
+    size >= K_IMAGE_SIZE
+}
+
 pub(crate) unsafe fn title_base() -> usize {
     let mut modules = [ptr::null_mut(); 1024];
     let mut bytes = 0u32;
@@ -241,7 +247,7 @@ pub(crate) unsafe fn title_base() -> usize {
             &mut info,
             std::mem::size_of::<MODULEINFO>() as u32,
         ) != 0
-            && info.SizeOfImage == K_IMAGE_SIZE
+            && supported_module_size(info.SizeOfImage)
             && !info.lpBaseOfDll.is_null()
             && supported_pe_header(std::slice::from_raw_parts(info.lpBaseOfDll as *const u8, 0x1000))
         {
@@ -419,6 +425,14 @@ mod tests {
         assert!(caller_starts_tick(false, false, false, true));
         // A mod calling a tick native from its own script or thread is not a script tick.
         assert!(!caller_starts_tick(false, false, false, false));
+    }
+
+    #[test]
+    fn module_size_accepts_exact_and_darner_native_extended_image() {
+        assert!(supported_module_size(K_IMAGE_SIZE));
+        assert!(supported_module_size(K_IMAGE_SIZE + 0x20_000));
+        assert!(!supported_module_size(K_IMAGE_SIZE - 0x1000));
+        assert!(!supported_module_size(0));
     }
 
     #[test]

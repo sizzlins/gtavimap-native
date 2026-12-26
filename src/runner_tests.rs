@@ -159,10 +159,16 @@
         for want in [
             r"C:\Games\Vodka",
             r"D:\Games\Vodka",
+            r"C:\Games\Tequila",
+            r"D:\Games\Tequila",
             r"D:\Games\Larp",
             r"C:\Games\Larp",
+            r"C:\Games\Darner",
+            r"D:\Games\Darner",
             r"L:\LocalAppData\larp",
             r"L:\LocalAppData\vodka",
+            r"L:\LocalAppData\tequila",
+            r"L:\LocalAppData\darner",
         ] {
             assert!(roots.contains(&PathBuf::from(want)), "missing {want}");
         }
@@ -411,5 +417,74 @@
             roots_from_config_json(tequila_cfg.to_string().as_bytes()),
             (Some(tequila_data), Some(tequila_install))
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn darner_native_layout_data_resolution_and_mods_install_work() {
+        let base = std::env::temp_dir().join(format!("gtavimap_darner_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let darner = base.join("Darner");
+        let native_dir = darner.join("native");
+        let local_app = base.join("LocalAppData");
+        let darner_data = local_app.join("darner");
+        fs::create_dir_all(&native_dir).unwrap();
+        fs::write(darner.join("darner.exe"), b"x").unwrap();
+        fs::write(native_dir.join("darner.exe"), b"x").unwrap();
+        fs::create_dir_all(darner_data.join("data").join("7952987A")).unwrap();
+
+        assert!(is_runner_root(&darner));
+        assert_eq!(resolve_runner_from_exe(&native_dir.join("darner.exe")), Some(darner.clone()));
+        assert_eq!(resolve_runner_from_exe(&darner.join("darner.exe")), Some(darner.clone()));
+
+        // A Darner exe inside a game folder with a parent `Data\` folder stays in the game folder.
+        let game_root = base.join("Grand Theft Auto VI");
+        let game_dir = game_root.join("game");
+        fs::create_dir_all(game_root.join("Data")).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(game_dir.join("darner.exe"), b"x").unwrap();
+        assert_eq!(resolve_runner_from_exe(&game_dir.join("darner.exe")), Some(game_dir.clone()));
+
+        // Data root resolution follows DARNER_DATA_DIR > DARNER_HOME > %LOCALAPPDATA%\darner.
+        assert_eq!(
+            darner_data_root_from(None, None, Some(&local_app)),
+            Some(darner_data.clone())
+        );
+        let custom_home = base.join("CustomDarnerHome");
+        fs::create_dir_all(custom_home.join("data").join("7952987A")).unwrap();
+        assert_eq!(
+            darner_data_root_from(None, Some(&custom_home), Some(&local_app)),
+            Some(custom_home.clone())
+        );
+        let custom_data_parent = base.join("CustomDataParent");
+        fs::create_dir_all(custom_data_parent.join("data").join("7952987A")).unwrap();
+        assert_eq!(
+            darner_data_root_from(
+                Some(&custom_data_parent.join("data")),
+                Some(&custom_home),
+                Some(&local_app),
+            ),
+            Some(custom_data_parent.clone())
+        );
+
+        // One-click install targets `<darner_dir>\mods\gtavimap_route.asi` without needing VISE `scripts\`.
+        let layout = RunnerLayout::new(Some(darner_data.clone()), darner.clone());
+        let asi_sha = format!("{:x}", sha2::Sha256::digest(b"ASI_DARNER"));
+        let report = target_report(&[layout.clone()], b"--sync", Some(&asi_sha));
+        assert!(!report.need_sync() && report.need_asi());
+        assert_eq!(report.places(), vec![darner.display().to_string()]);
+        assert_eq!(report.install(b"--sync", b"ASI_DARNER").unwrap(), (1, 1));
+        assert!(darner.join("mods").join("gtavimap_route.asi").is_file());
+        assert!(!darner.join("scripts").exists());
+        assert!(layout.route_plugin_installed());
+        assert!(target_report(&[layout.clone()], b"--sync", Some(&asi_sha)).is_empty());
+
+        // x3GPS in %LOCALAPPDATA%\darner\mods\ suppresses gtavimap_route.asi installation.
+        fs::remove_file(darner.join("mods").join("gtavimap_route.asi")).unwrap();
+        fs::create_dir_all(darner_data.join("mods")).unwrap();
+        fs::write(darner_data.join("mods").join("x3GPS.asi"), b"X3").unwrap();
+        assert!(layout.has_x3gps());
+        assert!(target_report(&[layout], b"--sync", Some(&asi_sha)).is_empty());
+
         let _ = fs::remove_dir_all(&base);
     }

@@ -249,7 +249,7 @@ fn tip_content(step: u8) -> (&'static str, &'static str) {
     match step {
         TIP_FOLLOW => (
             "Follow (G) — Live Player Tracking (1/4)",
-            "Launch GTA via VODKA, Tequila, or LarpCity to auto-track your live position & arrow. Click card for next tip.",
+            "Launch GTA via VODKA, Tequila, LarpCity, or Darner to auto-track your live position & arrow. Click card for next tip.",
         ),
         TIP_WAYPOINT => (
             "Double-Click to Pin Live Waypoint (2/4)",
@@ -1367,7 +1367,7 @@ impl AppState {
                 "x3GPS detected: x3GPS handles in-game routing (map waypoints use VISE)".into()
             }
             Ok(()) if !self.live.route_plugin_installed() => {
-                "Fastest GPS needs gtavimap_route.asi in your runner's plugins folder".into()
+                "Fastest GPS needs gtavimap_route.asi in your runner's plugins or mods folder".into()
             }
             Ok(()) if self.progress.fastest_game_gps => {
                 "Fastest GPS on: legal route by travel time (one-way streets respected)".into()
@@ -1476,7 +1476,7 @@ impl AppState {
         let Some(target) = self.live.waypoint_target() else {
             self.waypoints.clear_pending();
             self.loading_msg =
-                "Waypoint needs gtavimap_route.asi in your runner's plugins folder".into();
+                "Waypoint needs gtavimap_route.asi in your runner's plugins or mods folder".into();
             self.invalidate();
             return false;
         };
@@ -3544,7 +3544,7 @@ impl AppState {
             let wait_for = self
                 .live
                 .watch_exe()
-                .unwrap_or("vodka.exe / vodka-continued.exe / larp.exe / tequila.exe");
+                .unwrap_or("vodka.exe / vodka-continued.exe / larp.exe / tequila.exe / darner.exe");
             (COL_MUTED, format!("Live: waiting for {wait_for}"))
         };
         let dot_d = self.scaled(8).max(6);

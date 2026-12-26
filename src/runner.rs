@@ -34,29 +34,38 @@ impl RunnerLayout {
         self.bases().map(|b| b.join("scripts"))
     }
 
+    fn mod_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = self.bases().into_iter().map(|b| b.join("mods")).collect();
+        if let Some(ref data) = self.data_root {
+            let dm = data.join("mods");
+            if !dirs.contains(&dm) {
+                dirs.push(dm);
+            }
+        }
+        dirs
+    }
+
     pub fn has_mods_route_plugin(&self) -> bool {
-        self.bases().iter().any(|b| {
-            b.join("mods").join("gtavimap_route.dll").is_file()
-                || b.join("mods").join("gtavimap_route.asi").is_file()
+        self.mod_dirs().iter().any(|m| {
+            m.join("gtavimap_route.dll").is_file() || m.join("gtavimap_route.asi").is_file()
         })
     }
 
     /// True if `x3GPS` (`.dll` or `.asi`) is installed in `plugins\` or `mods\`.
     pub fn has_x3gps(&self) -> bool {
-        self.bases().iter().any(|b| {
-            ["plugins", "mods"].iter().any(|sub| {
-                fs::read_dir(b.join(sub))
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .any(|e| {
-                        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-                        name.starts_with("x3gps")
-                            && (name.ends_with(".dll") || name.ends_with(".asi"))
-                            && e.path().is_file()
-                    })
-            })
+        let plugin_dirs = self.bases().into_iter().map(|b| b.join("plugins"));
+        plugin_dirs.chain(self.mod_dirs()).any(|dir| {
+            fs::read_dir(dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| {
+                    let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    name.starts_with("x3gps")
+                        && (name.ends_with(".dll") || name.ends_with(".asi"))
+                        && e.path().is_file()
+                })
         })
     }
 
@@ -180,7 +189,7 @@ impl TargetReport {
         let mut written = 0usize;
         let mut asi_written = 0usize;
         for target in &self.targets {
-            if !sync_bytes.is_empty() {
+            if target.scripts_dir.is_dir() && !sync_bytes.is_empty() {
                 let sync_dst = &target.sync_path;
                 let existing = fs::read(sync_dst).ok();
                 if existing.as_deref() != Some(sync_bytes) {
@@ -200,7 +209,14 @@ impl TargetReport {
                     written += 1;
                 }
             }
-            if !target.mod_dll_present && !asi_bytes.is_empty() && target.plugin_dir.is_dir() {
+            if !target.mod_dll_present
+                && !asi_bytes.is_empty()
+                && (target.needs_asi || target.plugin_dir.is_dir())
+            {
+                if !target.plugin_dir.is_dir() {
+                    fs::create_dir_all(&target.plugin_dir)
+                        .map_err(|e| format!("{}: {e}", target.plugin_dir.display()))?;
+                }
                 let asi_dst = &target.asi_path;
                 let up_to_date = fs::read(asi_dst).ok().as_deref() == Some(asi_bytes);
                 if !up_to_date {
@@ -227,52 +243,79 @@ pub fn target_report(
 ) -> TargetReport {
     let mut seen: HashSet<String> = HashSet::new();
     let mut targets = Vec::new();
+    let is_asi_current = |path: &Path| match expected_asi_sha256 {
+        Some(want) if !want.is_empty() => fs::read(path)
+            .ok()
+            .is_some_and(|b| format!("{:x}", Sha256::digest(&b)) == want),
+        _ => path.is_file(),
+    };
     for layout in layouts {
-        let mod_dll_present = layout.has_mods_route_plugin() || layout.has_x3gps();
+        let has_x3gps = layout.has_x3gps();
+        let mod_dll_present = layout.has_mods_route_plugin() || has_x3gps;
         for base in layout.bases() {
             let scripts = base.join("scripts");
-            if !scripts.is_dir() || !seen.insert(canonical_dir_key(&scripts)) {
-                continue;
-            }
-            let sync_path = scripts.join("gtavimap_sync.luau");
-            let needs_sync = if expected_sync.is_empty() {
-                !sync_path.is_file()
-            } else {
-                fs::read(&sync_path).ok().as_deref() != Some(expected_sync)
-            };
-            let plugin_dir = base.join("plugins");
-            let asi_path = plugin_dir.join("gtavimap_route.asi");
-            let asi_up_to_date = match expected_asi_sha256 {
-                Some(want) if !want.is_empty() => fs::read(&asi_path)
-                    .ok()
-                    .is_some_and(|b| format!("{:x}", Sha256::digest(&b)) == want),
-                _ => asi_path.is_file(),
-            };
-            let needs_asi = plugin_dir.is_dir() && !mod_dll_present && !asi_up_to_date;
-            if needs_sync || needs_asi {
-                targets.push(InstallTarget {
-                    scripts_dir: scripts,
-                    sync_path,
-                    plugin_dir,
-                    asi_path,
-                    needs_sync,
-                    needs_asi,
-                    mod_dll_present,
-                });
+            if scripts.is_dir() {
+                if !seen.insert(canonical_dir_key(&scripts)) {
+                    continue;
+                }
+                let sync_path = scripts.join("gtavimap_sync.luau");
+                let needs_sync = if expected_sync.is_empty() {
+                    !sync_path.is_file()
+                } else {
+                    fs::read(&sync_path).ok().as_deref() != Some(expected_sync)
+                };
+                let plugin_dir = base.join("plugins");
+                let asi_path = plugin_dir.join("gtavimap_route.asi");
+                let needs_asi =
+                    plugin_dir.is_dir() && !mod_dll_present && !is_asi_current(&asi_path);
+                if needs_sync || needs_asi {
+                    targets.push(InstallTarget {
+                        scripts_dir: scripts,
+                        sync_path,
+                        plugin_dir,
+                        asi_path,
+                        needs_sync,
+                        needs_asi,
+                        mod_dll_present,
+                    });
+                }
+            } else if base.join("darner.exe").is_file() {
+                // Darner loads .asi/.dll mods natively from <darner_dir>\mods\ without VISE.
+                let mods_dir = base.join("mods");
+                if !seen.insert(canonical_dir_key(&base))
+                    || has_x3gps
+                    || mods_dir.join("gtavimap_route.dll").is_file()
+                {
+                    continue;
+                }
+                let asi_path = mods_dir.join("gtavimap_route.asi");
+                if !is_asi_current(&asi_path) {
+                    targets.push(InstallTarget {
+                        scripts_dir: scripts,
+                        sync_path: base.join("scripts").join("gtavimap_sync.luau"),
+                        plugin_dir: mods_dir,
+                        asi_path,
+                        needs_sync: false,
+                        needs_asi: true,
+                        mod_dll_present: false,
+                    });
+                }
             }
         }
     }
     TargetReport { targets }
 }
 
-/// Runner folders checked for VODKA / Tequila / LarpCity installs (data, scripts, plugins).
-const COMMON_RUNNER_ROOTS: [&str; 6] = [
+/// Runner folders checked for VODKA / Tequila / LarpCity / Darner installs.
+const COMMON_RUNNER_ROOTS: [&str; 8] = [
     r"C:\Games\Vodka",
     r"D:\Games\Vodka",
     r"C:\Games\Tequila",
     r"D:\Games\Tequila",
     r"D:\Games\Larp",
     r"C:\Games\Larp",
+    r"C:\Games\Darner",
+    r"D:\Games\Darner",
 ];
 
 /// Launcher AppData folders that store `launcher-config.json` with `paths.larpExe` / `paths.dataDir`.
@@ -284,6 +327,7 @@ fn default_runner_roots(local: Option<&Path>) -> Vec<PathBuf> {
         roots.push(l.join("larp"));
         roots.push(l.join("vodka"));
         roots.push(l.join("tequila"));
+        roots.push(l.join("darner"));
     }
     roots
 }
@@ -305,7 +349,18 @@ pub(crate) fn is_runner_root(root: &Path) -> bool {
 }
 
 fn normalize_runner_dir(dir: &Path) -> PathBuf {
-    let has_launcher_exe = ["vodka.exe", "vodka-continued.exe", "tequila.exe"]
+    // Darner Native runs its rebuilt title executable from `<darner_dir>\native\darner.exe`.
+    if dir
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("native"))
+    {
+        if let Some(parent) = dir.parent() {
+            if parent.join("darner.exe").is_file() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    let has_launcher_exe = ["vodka.exe", "vodka-continued.exe", "tequila.exe", "darner.exe"]
         .iter()
         .any(|exe| dir.join(exe).is_file());
     if !has_launcher_exe && !has_game_data(dir) {
@@ -444,7 +499,40 @@ pub(crate) fn resolve_data_root_from_configs_for_exe(
     })
 }
 
+pub(crate) fn darner_data_root_from(
+    darner_data_dir: Option<&Path>,
+    darner_home: Option<&Path>,
+    local: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(data_dir) = darner_data_dir.filter(|p| !p.as_os_str().is_empty()) {
+        if let Some(root) = runner_root_from_path(data_dir) {
+            return Some(root);
+        }
+    }
+    if let Some(home) = darner_home.filter(|p| has_game_data(p)) {
+        return Some(home.to_path_buf());
+    }
+    local
+        .map(|l| l.join("darner"))
+        .filter(|p| has_game_data(p))
+}
+
+fn resolve_darner_data_root() -> Option<PathBuf> {
+    let data_dir = std::env::var_os("DARNER_DATA_DIR").map(PathBuf::from);
+    let home = std::env::var_os("DARNER_HOME").map(PathBuf::from);
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    darner_data_root_from(data_dir.as_deref(), home.as_deref(), local.as_deref())
+}
+
 pub(crate) fn resolve_data_root_for_exe(exe_path: &Path) -> Option<PathBuf> {
+    if exe_path
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("darner.exe"))
+    {
+        return resolve_runner_from_exe(exe_path)
+            .filter(|r| has_game_data(r))
+            .or_else(resolve_darner_data_root);
+    }
     let appdata = std::env::var_os("APPDATA").map(PathBuf::from)?;
     let configs = read_launcher_configs(&appdata);
     resolve_data_root_from_configs_for_exe(&configs, exe_path)
@@ -466,6 +554,9 @@ pub(crate) fn resolve_data_root_from_configs_for_runner(
 }
 
 pub(crate) fn resolve_data_root_for_runner(runner_root: &Path) -> Option<PathBuf> {
+    if runner_root.join("darner.exe").is_file() {
+        return resolve_darner_data_root();
+    }
     let appdata = std::env::var_os("APPDATA").map(PathBuf::from)?;
     let configs = read_launcher_configs(&appdata);
     resolve_data_root_from_configs_for_runner(&configs, runner_root)
