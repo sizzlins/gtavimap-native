@@ -338,3 +338,78 @@
         assert!(target_report(&mod_layouts, b"V2", Some(&asi_v1_sha)).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn tequila_layout_and_launcher_config_resolution_are_isolated_from_vodka() {
+        let base = std::env::temp_dir().join(format!("gtavimap_tequila_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let tequila_install = base.join("tequila-win64");
+        let tequila_data = base.join("app.tequila.launcher");
+        let vodka_install = base.join("vodka-win64");
+        let vodka_data = base.join("app.skuza.vodka");
+        fs::create_dir_all(tequila_install.join("plugins")).unwrap();
+        fs::create_dir_all(tequila_install.join("scripts")).unwrap();
+        fs::write(tequila_install.join("tequila.exe"), b"x").unwrap();
+        fs::create_dir_all(tequila_data.join("data").join("7952987A")).unwrap();
+        fs::create_dir_all(vodka_install.join("plugins")).unwrap();
+        fs::create_dir_all(vodka_install.join("scripts")).unwrap();
+        fs::write(vodka_install.join("vodka.exe"), b"x").unwrap();
+        fs::create_dir_all(vodka_data.join("data").join("7952987A")).unwrap();
+
+        assert!(is_runner_root(&tequila_install));
+        assert_eq!(
+            resolve_runner_from_exe(&tequila_install.join("tequila.exe")),
+            Some(tequila_install.clone())
+        );
+
+        let vodka_cfg = serde_json::json!({
+            "paths": {
+                "larpExe": vodka_install.join("vodka.exe"),
+                "dataDir": vodka_data.join("data")
+            }
+        });
+        let tequila_cfg = serde_json::json!({
+            "paths": {
+                "larpExe": tequila_install.join("tequila.exe"),
+                "dataDir": tequila_data.join("data")
+            }
+        });
+        let configs = vec![
+            ("app.skuza.vodka", vodka_cfg.to_string().into_bytes()),
+            ("app.tequila.launcher", tequila_cfg.to_string().into_bytes()),
+        ];
+
+        assert_eq!(
+            resolve_data_root_from_configs_for_exe(&configs, &tequila_install.join("tequila.exe")),
+            Some(tequila_data.clone())
+        );
+        assert_eq!(
+            resolve_data_root_from_configs_for_exe(&configs, &vodka_install.join("vodka.exe")),
+            Some(vodka_data.clone())
+        );
+        assert_eq!(
+            resolve_data_root_from_configs_for_runner(&configs, &tequila_install),
+            Some(tequila_data.clone())
+        );
+        assert_eq!(
+            resolve_data_root_from_configs_for_runner(&configs, &vodka_install),
+            Some(vodka_data.clone())
+        );
+
+        // Even if tequila.exe runs from another folder, filename fallback still picks Tequila's data dir.
+        let moved_tequila = base.join("other-tequila").join("tequila.exe");
+        fs::create_dir_all(moved_tequila.parent().unwrap()).unwrap();
+        fs::write(&moved_tequila, b"x").unwrap();
+        assert_eq!(
+            resolve_data_root_from_configs_for_exe(&configs, &moved_tequila),
+            Some(tequila_data.clone())
+        );
+
+        // Explicit dataDir in launcher-config.json wins over a stale parent `data\7952987A` folder.
+        fs::create_dir_all(base.join("data").join("7952987A")).unwrap();
+        assert_eq!(
+            roots_from_config_json(tequila_cfg.to_string().as_bytes()),
+            (Some(tequila_data), Some(tequila_install))
+        );
+        let _ = fs::remove_dir_all(&base);
+    }

@@ -30,9 +30,10 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::runner::{self, RunnerLayout, TargetReport};
 
-/// Supported runner executables (VODKA, VODKA Continued and upstream LarpCity),
-/// most preferred first.
-pub(crate) const TARGET_EXES: &[&str] = &["vodka.exe", "vodka-continued.exe", "larp.exe"];
+/// Supported runner executables (VODKA, VODKA Continued, upstream LarpCity and
+/// Tequila), most preferred first.
+pub(crate) const TARGET_EXES: &[&str] =
+    &["vodka.exe", "vodka-continued.exe", "larp.exe", "tequila.exe"];
 /// GTA VI Xbox Series build 1.0.2.1 BLAKE3 prefix & PE header fingerprints.
 const BUILD_1_0_2_1_PREFIX: &str = "b99f876b74d4a77f";
 const BUILD_1_0_2_1_COFF_TIMESTAMP: u32 = 0x6AF7_83D4;
@@ -303,7 +304,8 @@ impl LiveTracker {
         let data_root = if runner::has_game_data(&root) {
             Some(root.clone())
         } else {
-            self.layout.as_ref().and_then(|l| l.data_root.clone())
+            runner::resolve_data_root_for_runner(&root)
+                .or_else(|| self.layout.as_ref().and_then(|l| l.data_root.clone()))
         };
         self.layout = Some(RunnerLayout::new(data_root, root));
     }
@@ -1092,14 +1094,20 @@ fn attach_game(watch_exe: Option<&str>, larp_root: Option<&Path>) -> AttachOutco
         // Owns the handle from here on; early continues below close it.
         let handle = Arc::new(ProcessHandle(handle));
         let exe_path = query_process_path(handle.0);
+        let exe_dir_data = exe_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|d| runner::has_game_data(d))
+            .map(Path::to_path_buf);
         let exe_data_root = exe_path.as_deref().and_then(runner::resolve_root_from_exe);
+        let cfg_data_root = exe_path.as_deref().and_then(runner::resolve_data_root_for_exe);
         let runner_root = exe_path.as_deref().and_then(runner::resolve_runner_from_exe);
-        // Prefer the running runner's data tree when it has one; non-portable VODKA
-        // keeps saves elsewhere, so keep the detected data root for it.
-        let root = exe_data_root
-            .as_ref()
-            .filter(|r| runner::has_game_data(r))
-            .cloned()
+        // Prefer portable data beside the exe, then the matching launcher-config.json's
+        // dataDir (so non-portable VODKA/Tequila ignore stale parent `data\` folders),
+        // then LarpCity's parent `data\` tree, then the previously discovered data root.
+        let root = exe_dir_data
+            .or(cfg_data_root)
+            .or_else(|| exe_data_root.as_ref().filter(|r| runner::has_game_data(r)).cloned())
             .or_else(|| larp_root.map(Path::to_path_buf))
             .or(exe_data_root);
 
@@ -2140,6 +2148,8 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert_eq!(matched_process_exe("vodka.exe", None).unwrap().0, 0);
         assert_eq!(matched_process_exe("VODKA-Continued.exe", None).unwrap().0, 1);
         assert_eq!(matched_process_exe("larp.exe", None).unwrap().0, 2);
+        assert_eq!(matched_process_exe("tequila.exe", None).unwrap().0, 3);
+        assert_eq!(matched_process_exe("TEQUILA.EXE", None), Some((3, "tequila.exe".into())));
         let tracker = LiveTracker::with_config(Some("MyGame".into()), None);
         assert_eq!(tracker.watch_exe.as_deref(), Some("MyGame.exe"));
     }

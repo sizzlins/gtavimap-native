@@ -265,19 +265,25 @@ pub fn target_report(
     TargetReport { targets }
 }
 
-/// Runner folders checked for VODKA / LarpCity installs (data, scripts, plugins).
-const COMMON_RUNNER_ROOTS: [&str; 4] = [
+/// Runner folders checked for VODKA / Tequila / LarpCity installs (data, scripts, plugins).
+const COMMON_RUNNER_ROOTS: [&str; 6] = [
     r"C:\Games\Vodka",
     r"D:\Games\Vodka",
+    r"C:\Games\Tequila",
+    r"D:\Games\Tequila",
     r"D:\Games\Larp",
     r"C:\Games\Larp",
 ];
+
+/// Launcher AppData folders that store `launcher-config.json` with `paths.larpExe` / `paths.dataDir`.
+const LAUNCHER_CONFIG_DIRS: [&str; 2] = ["app.skuza.vodka", "app.tequila.launcher"];
 
 fn default_runner_roots(local: Option<&Path>) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = COMMON_RUNNER_ROOTS.iter().map(PathBuf::from).collect();
     if let Some(l) = local {
         roots.push(l.join("larp"));
         roots.push(l.join("vodka"));
+        roots.push(l.join("tequila"));
     }
     roots
 }
@@ -299,8 +305,10 @@ pub(crate) fn is_runner_root(root: &Path) -> bool {
 }
 
 fn normalize_runner_dir(dir: &Path) -> PathBuf {
-    let has_vodka_exe = ["vodka.exe", "vodka-continued.exe"].iter().any(|exe| dir.join(exe).is_file());
-    if !has_vodka_exe && !has_game_data(dir) {
+    let has_launcher_exe = ["vodka.exe", "vodka-continued.exe", "tequila.exe"]
+        .iter()
+        .any(|exe| dir.join(exe).is_file());
+    if !has_launcher_exe && !has_game_data(dir) {
         if let Some(parent) = dir.parent() {
             if parent.join("data").exists() || parent.join("logs").exists() {
                 return parent.to_path_buf();
@@ -353,14 +361,114 @@ fn runner_root_from_path(path: &Path) -> Option<PathBuf> {
     walk_up_4(path, has_game_data).map(|d| strip_verbatim_prefix(&d))
 }
 
-fn roots_from_vodka_launcher_config() -> (Option<PathBuf>, Option<PathBuf>) {
+fn paths_eq_ci(a: &Path, b: &Path) -> bool {
+    strip_verbatim_prefix(a)
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .eq_ignore_ascii_case(
+            strip_verbatim_prefix(b)
+                .to_string_lossy()
+                .trim_end_matches(['\\', '/']),
+        )
+}
+
+fn launcher_config_dir_for_exe_name(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("tequila.exe") {
+        Some("app.tequila.launcher")
+    } else if name.eq_ignore_ascii_case("vodka.exe") {
+        Some("app.skuza.vodka")
+    } else {
+        None
+    }
+}
+
+fn read_launcher_configs(appdata: &Path) -> Vec<(&'static str, Vec<u8>)> {
+    let mut entries: Vec<(Option<std::time::SystemTime>, &'static str, Vec<u8>)> = Vec::new();
+    for app_dir in LAUNCHER_CONFIG_DIRS {
+        let cfg_path = appdata.join(app_dir).join("launcher-config.json");
+        let Ok(bytes) = fs::read(&cfg_path) else {
+            continue;
+        };
+        let mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+        entries.push((mtime, app_dir, bytes));
+    }
+    // Prefer the most recently modified launcher config when multiple runners are installed.
+    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    entries.into_iter().map(|(_, dir, bytes)| (dir, bytes)).collect()
+}
+
+fn roots_from_launcher_configs() -> (Option<PathBuf>, Option<PathBuf>) {
     let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) else {
         return (None, None);
     };
-    let Ok(bytes) = fs::read(appdata.join("app.skuza.vodka").join("launcher-config.json")) else {
-        return (None, None);
-    };
-    roots_from_config_json(&bytes)
+    let configs = read_launcher_configs(&appdata);
+    let mut data = None;
+    let mut runner = None;
+    for (_, bytes) in &configs {
+        let (d, r) = roots_from_config_json(bytes);
+        if data.is_none() {
+            data = d;
+        }
+        if runner.is_none() {
+            runner = r;
+        }
+        if data.is_some() && runner.is_some() {
+            break;
+        }
+    }
+    (data, runner)
+}
+
+pub(crate) fn resolve_data_root_from_configs_for_exe(
+    configs: &[(&str, Vec<u8>)],
+    exe_path: &Path,
+) -> Option<PathBuf> {
+    let exe_runner = resolve_runner_from_exe(exe_path);
+    for (_, bytes) in configs {
+        let (data, runner) = roots_from_config_json(bytes);
+        if let Some(data) = data.filter(|d| has_game_data(d)) {
+            if let (Some(r), Some(er)) = (runner.as_deref(), exe_runner.as_deref()) {
+                if paths_eq_ci(r, er) {
+                    return Some(data);
+                }
+            }
+        }
+    }
+    let exe_name = exe_path.file_name().and_then(|n| n.to_str())?;
+    let want_dir = launcher_config_dir_for_exe_name(exe_name)?;
+    configs.iter().find_map(|(dir, bytes)| {
+        dir.eq_ignore_ascii_case(want_dir)
+            .then(|| roots_from_config_json(bytes).0)
+            .flatten()
+            .filter(|d| has_game_data(d))
+    })
+}
+
+pub(crate) fn resolve_data_root_for_exe(exe_path: &Path) -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from)?;
+    let configs = read_launcher_configs(&appdata);
+    resolve_data_root_from_configs_for_exe(&configs, exe_path)
+}
+
+pub(crate) fn resolve_data_root_from_configs_for_runner(
+    configs: &[(&str, Vec<u8>)],
+    runner_root: &Path,
+) -> Option<PathBuf> {
+    for (_, bytes) in configs {
+        let (data, runner) = roots_from_config_json(bytes);
+        if let (Some(data), Some(runner)) = (data.filter(|d| has_game_data(d)), runner) {
+            if paths_eq_ci(&runner, runner_root) {
+                return Some(data);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_data_root_for_runner(runner_root: &Path) -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from)?;
+    let configs = read_launcher_configs(&appdata);
+    resolve_data_root_from_configs_for_runner(&configs, runner_root)
 }
 
 pub(crate) fn roots_from_config_json(bytes: &[u8]) -> (Option<PathBuf>, Option<PathBuf>) {
@@ -379,17 +487,19 @@ pub(crate) fn roots_from_config_json(bytes: &[u8]) -> (Option<PathBuf>, Option<P
     };
     let mut data = None;
     let mut runner = None;
+    for key in ["dataDir", "cacheDir"] {
+        if data.is_none() {
+            data = path_for(key).and_then(runner_root_from_path);
+        }
+    }
     if let Some(exe) = path_for("larpExe") {
         if let Some(dir) = exe.parent().filter(|d| d.is_dir()) {
             if exe.is_file() || is_runner_root(dir) {
                 runner = Some(normalize_runner_dir(dir));
             }
         }
-        data = runner_root_from_path(exe);
-    }
-    for key in ["dataDir", "cacheDir"] {
         if data.is_none() {
-            data = path_for(key).and_then(runner_root_from_path);
+            data = runner_root_from_path(exe);
         }
     }
     (data, runner)
@@ -716,7 +826,7 @@ pub fn discover_layout() -> Option<RunnerLayout> {
         }
     }
     if larp_root.is_none() || runner_root.is_none() {
-        let (cfg_data, cfg_runner) = roots_from_vodka_launcher_config();
+        let (cfg_data, cfg_runner) = roots_from_launcher_configs();
         if larp_root.is_none() {
             larp_root = cfg_data;
         }

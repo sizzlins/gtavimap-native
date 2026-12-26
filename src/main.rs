@@ -249,7 +249,7 @@ fn tip_content(step: u8) -> (&'static str, &'static str) {
     match step {
         TIP_FOLLOW => (
             "Follow (G) — Live Player Tracking (1/4)",
-            "Launch GTA via VODKA or LarpCity to auto-track your live position & arrow. Click card for next tip.",
+            "Launch GTA via VODKA, Tequila, or LarpCity to auto-track your live position & arrow. Click card for next tip.",
         ),
         TIP_WAYPOINT => (
             "Double-Click to Pin Live Waypoint (2/4)",
@@ -3541,7 +3541,10 @@ impl AppState {
         } else if self.live.access_denied {
             (COL_AMBER, "Live: run map as Admin (game elevated)".into())
         } else {
-            let wait_for = self.live.watch_exe().unwrap_or("vodka.exe / vodka-continued.exe / larp.exe");
+            let wait_for = self
+                .live
+                .watch_exe()
+                .unwrap_or("vodka.exe / vodka-continued.exe / larp.exe / tequila.exe");
             (COL_MUTED, format!("Live: waiting for {wait_for}"))
         };
         let dot_d = self.scaled(8).max(6);
