@@ -550,13 +550,14 @@ fn resolve_larp_local_data_root() -> Option<PathBuf> {
 }
 
 pub(crate) fn resolve_data_root_for_exe(exe_path: &Path) -> Option<PathBuf> {
+    if let Some(root) = resolve_runner_from_exe(exe_path).filter(|r| has_game_data(r)) {
+        return Some(root);
+    }
     if exe_path
         .file_name()
         .is_some_and(|n| n.eq_ignore_ascii_case("darner.exe"))
     {
-        return resolve_runner_from_exe(exe_path)
-            .filter(|r| has_game_data(r))
-            .or_else(resolve_darner_data_root);
+        return resolve_darner_data_root();
     }
     let from_cfg = std::env::var_os("APPDATA")
         .map(PathBuf::from)

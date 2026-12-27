@@ -1094,19 +1094,14 @@ fn attach_game(watch_exe: Option<&str>, larp_root: Option<&Path>) -> AttachOutco
         // Owns the handle from here on; early continues below close it.
         let handle = Arc::new(ProcessHandle(handle));
         let exe_path = query_process_path(handle.0);
-        let exe_dir_data = exe_path
-            .as_deref()
-            .and_then(Path::parent)
-            .filter(|d| runner::has_game_data(d))
-            .map(Path::to_path_buf);
         let exe_data_root = exe_path.as_deref().and_then(runner::resolve_root_from_exe);
         let cfg_data_root = exe_path.as_deref().and_then(runner::resolve_data_root_for_exe);
         let runner_root = exe_path.as_deref().and_then(runner::resolve_runner_from_exe);
-        // Prefer portable data beside the exe, then the matching launcher-config.json's
-        // dataDir (so non-portable VODKA/Tequila ignore stale parent `data\` folders),
-        // then LarpCity's parent `data\` tree, then the previously discovered data root.
-        let root = exe_dir_data
-            .or(cfg_data_root)
+        // Prefer portable data in the normalized runner dir, then the matching
+        // launcher-config.json's dataDir (so non-portable VODKA/Tequila ignore stale
+        // parent `data\` folders), then LarpCity's parent `data\` tree, then the
+        // previously discovered data root.
+        let root = cfg_data_root
             .or_else(|| exe_data_root.as_ref().filter(|r| runner::has_game_data(r)).cloned())
             .or_else(|| larp_root.map(Path::to_path_buf))
             .or(exe_data_root);
