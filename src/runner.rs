@@ -189,7 +189,7 @@ impl TargetReport {
         let mut written = 0usize;
         let mut asi_written = 0usize;
         for target in &self.targets {
-            if target.scripts_dir.is_dir() && !sync_bytes.is_empty() {
+            if target.needs_sync && target.scripts_dir.is_dir() && !sync_bytes.is_empty() {
                 let sync_dst = &target.sync_path;
                 let existing = fs::read(sync_dst).ok();
                 if existing.as_deref() != Some(sync_bytes) {
@@ -236,6 +236,25 @@ impl TargetReport {
     }
 }
 
+fn is_vise_scripts_dir(base: &Path) -> bool {
+    if !base.join("scripts").is_dir() {
+        return false;
+    }
+    // Tequila bundles `scripts\get-runtimes.ps1` without VISE; only treat its
+    // `scripts\` folder as VISE when VISE itself (`vise_core.dll` or `plugins\`) is present.
+    if base.join("tequila.exe").is_file()
+        && !base.join("vise_core.dll").is_file()
+        && !base.join("plugins").is_dir()
+    {
+        return false;
+    }
+    true
+}
+
+fn is_native_mods_runner(base: &Path) -> bool {
+    base.join("darner.exe").is_file() || base.join("tequila.exe").is_file()
+}
+
 pub fn target_report(
     layouts: &[RunnerLayout],
     expected_sync: &[u8],
@@ -254,7 +273,7 @@ pub fn target_report(
         let mod_dll_present = layout.has_mods_route_plugin() || has_x3gps;
         for base in layout.bases() {
             let scripts = base.join("scripts");
-            if scripts.is_dir() {
+            if is_vise_scripts_dir(&base) {
                 if !seen.insert(canonical_dir_key(&scripts)) {
                     continue;
                 }
@@ -279,8 +298,8 @@ pub fn target_report(
                         mod_dll_present,
                     });
                 }
-            } else if base.join("darner.exe").is_file() {
-                // Darner loads .asi/.dll mods natively from <darner_dir>\mods\ without VISE.
+            } else if is_native_mods_runner(&base) {
+                // Darner and Tequila load .asi/.dll mods natively from `<runner_dir>\mods\` without VISE.
                 let mods_dir = base.join("mods");
                 if !seen.insert(canonical_dir_key(&base))
                     || has_x3gps
@@ -524,6 +543,12 @@ fn resolve_darner_data_root() -> Option<PathBuf> {
     darner_data_root_from(data_dir.as_deref(), home.as_deref(), local.as_deref())
 }
 
+fn resolve_larp_local_data_root() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|l| PathBuf::from(l).join("larp"))
+        .filter(|p| has_game_data(p))
+}
+
 pub(crate) fn resolve_data_root_for_exe(exe_path: &Path) -> Option<PathBuf> {
     if exe_path
         .file_name()
@@ -533,9 +558,13 @@ pub(crate) fn resolve_data_root_for_exe(exe_path: &Path) -> Option<PathBuf> {
             .filter(|r| has_game_data(r))
             .or_else(resolve_darner_data_root);
     }
-    let appdata = std::env::var_os("APPDATA").map(PathBuf::from)?;
-    let configs = read_launcher_configs(&appdata);
-    resolve_data_root_from_configs_for_exe(&configs, exe_path)
+    let from_cfg = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .and_then(|appdata| {
+            let configs = read_launcher_configs(&appdata);
+            resolve_data_root_from_configs_for_exe(&configs, exe_path)
+        });
+    from_cfg.or_else(resolve_larp_local_data_root)
 }
 
 pub(crate) fn resolve_data_root_from_configs_for_runner(
@@ -560,6 +589,40 @@ pub(crate) fn resolve_data_root_for_runner(runner_root: &Path) -> Option<PathBuf
     let appdata = std::env::var_os("APPDATA").map(PathBuf::from)?;
     let configs = read_launcher_configs(&appdata);
     resolve_data_root_from_configs_for_runner(&configs, runner_root)
+}
+
+pub(crate) fn runner_from_vicelauncher_json(bytes: &[u8]) -> Option<PathBuf> {
+    let doc: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let ws = doc
+        .get("workspaceRoot")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(Path::new)?;
+    let mut ports: Vec<&str> = Vec::new();
+    if let Some(sel) = doc.get("selectedPort").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        ports.push(sel);
+    }
+    if let Some(recent) = doc.get("recentPorts").and_then(|v| v.as_array()) {
+        for p in recent.iter().filter_map(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            if !ports.contains(&p) {
+                ports.push(p);
+            }
+        }
+    }
+    for port in ports {
+        let port_dir = ws.join(port);
+        for candidate in [port_dir.join("app"), port_dir] {
+            if is_runner_root(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn runner_from_vicelauncher(local: Option<&Path>) -> Option<PathBuf> {
+    let bytes = fs::read(local?.join("ViceLauncher").join("settings.json")).ok()?;
+    runner_from_vicelauncher_json(&bytes)
 }
 
 pub(crate) fn roots_from_config_json(bytes: &[u8]) -> (Option<PathBuf>, Option<PathBuf>) {
@@ -857,11 +920,11 @@ fn roots_from_shortcuts(dirs: &[PathBuf]) -> (Option<PathBuf>, Option<PathBuf>) 
 
 pub(crate) fn resolve_root_from_exe(exe_path: &Path) -> Option<PathBuf> {
     let exe_dir = exe_path.parent()?;
-    if exe_dir.join("data").exists() || exe_dir.join("logs").exists() {
+    if exe_dir.join("data").exists() || exe_dir.join("logs").join("play.log").exists() {
         return Some(exe_dir.to_path_buf());
     }
     if let Some(parent) = exe_dir.parent() {
-        if parent.join("data").exists() || parent.join("logs").exists() {
+        if parent.join("data").exists() || parent.join("logs").join("play.log").exists() {
             return Some(parent.to_path_buf());
         }
     }
@@ -924,6 +987,9 @@ pub fn discover_layout() -> Option<RunnerLayout> {
         if runner_root.is_none() {
             runner_root = cfg_runner;
         }
+    }
+    if runner_root.is_none() {
+        runner_root = runner_from_vicelauncher(local.as_deref());
     }
     if larp_root.is_none() || runner_root.is_none() {
         let (sc_data, sc_runner) = roots_from_shortcuts(&shortcut_folders());

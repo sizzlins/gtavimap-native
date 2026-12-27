@@ -3797,6 +3797,10 @@ impl AppState {
             ""
         };
         let mut note_parts: Vec<&str> = Vec::new();
+        let mode_note = m.spawn_mode.note();
+        if !mode_note.is_empty() {
+            note_parts.push(mode_note);
+        }
         if m.rng_warning {
             note_parts.push("RNG loot container — card drop not guaranteed");
         }
@@ -4019,7 +4023,12 @@ impl AppState {
             let m = &self.data.markers[mi];
             let c = &self.data.categories[m.cat_idx];
             let st = if self.progress.found.contains(&m.key) { "FOUND" } else { "NOT FOUND" };
-            format!("[{st}] {} — {} ({:.0}, {:.0})", m.name, c.name, m.game_x, m.game_y)
+            let mode = m.spawn_mode.short_tag();
+            if mode.is_empty() {
+                format!("[{st}] {} — {} ({:.0}, {:.0})", m.name, c.name, m.game_x, m.game_y)
+            } else {
+                format!("[{st}] [{mode}] {} — {} ({:.0}, {:.0})", m.name, c.name, m.game_x, m.game_y)
+            }
         } else {
             self.loading_msg.clone()
         };
@@ -6816,6 +6825,7 @@ mod state_tests {
             screenshot: String::new(),
             rng_warning: false,
             pays_money: false,
+            spawn_mode: data::SpawnMode::Any,
             game_x: 0.0,
             game_y: 0.0,
             u,

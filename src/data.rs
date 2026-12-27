@@ -63,6 +63,54 @@ const RPF_SNAP_SOURCES: &[(&str, &[(&str, &[&str])], f64)] = &[
     ("gang", &[("native-operation-regions.json", &[])], RPF_SNAP_MAX_M),
 ];
 
+/// Solo / duo / character spawn requirement verified from GTA VI's story ECS (`T1506`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpawnMode {
+    #[default]
+    Any,
+    SoloOnly,
+    JasonSolo,
+    LuciaSolo,
+    JasonOnly,
+    DuoOnly,
+}
+
+impl SpawnMode {
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::Any => "",
+            Self::SoloOnly => "Solo only — won't spawn with your partner",
+            Self::JasonSolo => "Jason solo only — switch to Jason without Lucia",
+            Self::LuciaSolo => "Lucia solo only — switch to Lucia without Jason",
+            Self::JasonOnly => "Jason only — switch to Jason",
+            Self::DuoOnly => "Requires partner (Duo only) — bring Jason & Lucia together",
+        }
+    }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            Self::Any => "",
+            Self::SoloOnly => "Solo",
+            Self::JasonSolo => "Jason solo",
+            Self::LuciaSolo => "Lucia solo",
+            Self::JasonOnly => "Jason",
+            Self::DuoOnly => "Duo",
+        }
+    }
+
+    /// Clean tokens matched by sidebar search (avoids matching "partner" on Solo-only pins).
+    pub fn search_text(self) -> &'static str {
+        match self {
+            Self::Any => "",
+            Self::SoloOnly => "solo only",
+            Self::JasonSolo => "jason solo only",
+            Self::LuciaSolo => "lucia solo only",
+            Self::JasonOnly => "jason only",
+            Self::DuoOnly => "duo only requires partner",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Marker {
     pub key: String,
@@ -73,6 +121,7 @@ pub struct Marker {
     pub screenshot: String,
     pub rng_warning: bool,
     pub pays_money: bool,
+    pub spawn_mode: SpawnMode,
     pub game_x: f64,
     pub game_y: f64,
     pub u: f64,
@@ -762,6 +811,76 @@ fn mentions_cash_or_drugs(name: &str, desc: &str) -> bool {
         || hay
             .split(|c: char| !c.is_alphanumeric())
             .any(|t| matches!(t, "cash" | "money" | "cocaine" | "weed" | "drugs" | "meth" | "pills"))
+}
+
+/// Tag pins with verified solo/duo/character spawn locks from GTA VI's story ECS (`T1506`).
+fn detect_spawn_mode(id: &str, kind: &str, name: &str, desc: &str) -> SpawnMode {
+    match id {
+        "easter-egg-005"
+        | "side-mission-039"
+        | "easter-egg-085"
+        | "vice-city-portal-014"
+        | "easter-egg-038"
+        | "easter-egg-123"
+        | "easter-egg-223"
+        | "random-event-105"
+        | "random-event-340"
+        | "random-event-823"
+        | "random-event-1204" => return SpawnMode::SoloOnly,
+        "random-event-052"
+        | "random-event-053"
+        | "random-event-088"
+        | "random-event-708"
+        | "random-event-1021"
+        | "random-event-1202" => return SpawnMode::JasonSolo,
+        "easter-egg-008" => return SpawnMode::JasonOnly,
+        "random-event-611"
+        | "random-event-849"
+        | "random-event-1009"
+        | "random-event-1197" => return SpawnMode::LuciaSolo,
+        _ => {}
+    }
+    if kind != "event" && kind != "other" {
+        return SpawnMode::Any;
+    }
+    let n = name.to_lowercase();
+    if n.contains("bridge jump")
+        || n.contains("jump together")
+        || n.contains("people jumping in the water")
+        || n.contains("pill dealers in a van")
+        || n.contains("pill dealers van pursuit")
+    {
+        return SpawnMode::DuoOnly;
+    }
+    if n.contains("celine") || n.contains("woman at the gym") {
+        return SpawnMode::JasonSolo;
+    }
+    if n.contains("couch trap")
+        || n.contains("sofa trap")
+        || n.contains("woman with a couch")
+        || n.contains("girl with a sofa")
+        || n.contains("loading a couch")
+        || n.contains("lady with a couch")
+        || n.contains("sofa help")
+        || n.contains("package delivery")
+        || n.contains("delivery van crash")
+        || n.contains("delivery help")
+        || n.contains("sahara delivery")
+        || (n.contains("sahara truck crash") && desc.to_lowercase().contains("deliver"))
+        || n.contains("iguana shooting")
+        || n.contains("shooting contest (ecologists)")
+        || n.contains("target practice with rednecks")
+        || n.contains("earnings interview")
+        || n.contains("influencer interview")
+        || n.contains("livestreamer interview")
+        || n.contains("revenge on kolt")
+        || n.contains("sal, shooting victim")
+        || n.contains("saving the wounded")
+        || n.contains("scarlet sun")
+    {
+        return SpawnMode::SoloOnly;
+    }
+    SpawnMode::Any
 }
 
 /// Load Open GTA 6 Map categories and locations (using disk cache unless `force_refresh` is true).
@@ -1893,6 +2012,7 @@ fn build_map_data(kinds: Vec<RawKind>, locations: Vec<RawLocation>) -> MapData {
         }
         let rng_warning = loc.kind == "card" && is_rng_container_desc(&desc);
         let pays_money = data.categories[cat_idx].pays_money || mentions_cash_or_drugs(&name, &desc);
+        let spawn_mode = detect_spawn_mode(&loc.id, &loc.kind, &name, &desc);
 
         let marker_idx = data.markers.len();
         data.markers.push(Marker {
@@ -1904,6 +2024,7 @@ fn build_map_data(kinds: Vec<RawKind>, locations: Vec<RawLocation>) -> MapData {
             screenshot,
             rng_warning,
             pays_money,
+            spawn_mode,
             game_x: gx,
             game_y: gy,
             u,
@@ -2312,6 +2433,7 @@ mod tests {
                 screenshot: String::new(),
                 rng_warning: false,
                 pays_money: false,
+                spawn_mode: SpawnMode::Any,
                 game_x: gx,
                 game_y: gy,
                 u,
@@ -2345,6 +2467,7 @@ mod tests {
                 screenshot: String::new(),
                 rng_warning: rng,
                 pays_money: false,
+                spawn_mode: SpawnMode::Any,
                 game_x: gx,
                 game_y: gy,
                 u,
@@ -2389,6 +2512,7 @@ mod tests {
                 screenshot: String::new(),
                 rng_warning: false,
                 pays_money: false,
+                spawn_mode: SpawnMode::Any,
                 game_x: gx,
                 game_y: gy,
                 u,
@@ -2523,6 +2647,7 @@ mod tests {
                 screenshot: String::new(),
                 rng_warning: false,
                 pays_money: false,
+                spawn_mode: SpawnMode::Any,
                 game_x: -2741.0,
                 game_y: 4088.0,
                 u,
@@ -3259,6 +3384,7 @@ mod tests {
             screenshot: String::new(),
             rng_warning: false,
             pays_money: false,
+            spawn_mode: SpawnMode::Any,
             game_x: 10.0,
             game_y: 20.0,
             u: 0.5,
@@ -3270,5 +3396,23 @@ mod tests {
         let pts = vec![NativePoint { x: 10.0, y: 20.0, key: String::new() }];
         assert_eq!(snap_category_1to1(&mut markers, &[0, 1], &pts, 25.0), 1);
         assert!(!apply_snap(&mut [m][..], 0, &NativePoint { x: f64::NAN, y: 0.0, key: String::new() }));
+    }
+
+    #[test]
+    fn detect_spawn_mode_tags_verified_solo_duo_and_character_pins() {
+        assert_eq!(detect_spawn_mode("random-event-161", "event", "Couch Trap", ""), SpawnMode::SoloOnly);
+        assert_eq!(detect_spawn_mode("side-mission-044", "other", "Manhunt (woman with a couch)", ""), SpawnMode::SoloOnly);
+        assert_eq!(detect_spawn_mode("random-event-1057", "event", "Iguana Shooting Contest", ""), SpawnMode::SoloOnly);
+        assert_eq!(detect_spawn_mode("random-event-547", "event", "Sahara Truck Crash", "Help the driver deliver the goods."), SpawnMode::SoloOnly);
+        // Burning-car Sahara Truck Crash has no delivery and is unrestricted.
+        assert_eq!(detect_spawn_mode("random-event-237", "event", "Sahara Truck Crash", "A Sahara work truck hits a car."), SpawnMode::Any);
+        assert_eq!(detect_spawn_mode("random-event-102", "event", "Bridge Jumpers", ""), SpawnMode::DuoOnly);
+        assert_eq!(detect_spawn_mode("random-event-985", "event", "Pill Dealers in a Van", ""), SpawnMode::DuoOnly);
+        assert_eq!(detect_spawn_mode("random-event-1188", "event", "Celine's Workout", ""), SpawnMode::JasonSolo);
+        assert_eq!(detect_spawn_mode("random-event-1009", "event", "Creepy Tourist at the Y Hotel", ""), SpawnMode::LuciaSolo);
+        assert_eq!(detect_spawn_mode("easter-egg-005", "easteregg", "Easter Egg: Satan", ""), SpawnMode::SoloOnly);
+        assert_eq!(detect_spawn_mode("vice-city-portal-014", "other", "Reactor 2", ""), SpawnMode::SoloOnly);
+        assert_eq!(detect_spawn_mode("easter-egg-008", "easteregg", "Easter Egg: Sex Doll Warehouse", ""), SpawnMode::JasonOnly);
+        assert_eq!(detect_spawn_mode("flamingo-001", "flamingo", "Cocaine Flamingo", ""), SpawnMode::Any);
     }
 }

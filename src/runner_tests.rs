@@ -488,3 +488,55 @@
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn tequila_without_vise_installs_route_mod_into_mods_and_ignores_vicelauncher_logs() {
+        let base = std::env::temp_dir().join(format!("gtavimap_tequila_vl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("Ports");
+        let port = ws.join("recompdev-tequila");
+        let app = port.join("app");
+        let larp_data = base.join("LocalLarp");
+        fs::create_dir_all(app.join("scripts")).unwrap();
+        fs::create_dir_all(app.join("mods")).unwrap();
+        fs::create_dir_all(port.join("logs")).unwrap();
+        fs::create_dir_all(larp_data.join("data").join("7952987A")).unwrap();
+        fs::write(app.join("tequila.exe"), b"x").unwrap();
+        fs::write(app.join("scripts").join("get-runtimes.ps1"), b"# ps1").unwrap();
+        fs::write(port.join("logs").join("launch.log"), b"log").unwrap();
+
+        // ViceLauncher's `logs\launch.log` parent folder is not a portable game data root.
+        assert_eq!(resolve_root_from_exe(&app.join("tequila.exe")), None);
+        assert_eq!(resolve_runner_from_exe(&app.join("tequila.exe")), Some(app.clone()));
+
+        // ViceLauncher settings.json resolves `<workspaceRoot>\<selectedPort>\app`.
+        let vl_cfg = serde_json::json!({
+            "workspaceRoot": ws,
+            "selectedPort": "recompdev-tequila",
+            "recentPorts": ["recompdev-tequila"]
+        });
+        assert_eq!(
+            runner_from_vicelauncher_json(vl_cfg.to_string().as_bytes()),
+            Some(app.clone())
+        );
+
+        // Tequila ships `scripts\get-runtimes.ps1` without VISE: install `mods\gtavimap_route.asi`,
+        // do not drop `gtavimap_sync.luau` into the PowerShell scripts folder.
+        let layout = RunnerLayout::new(Some(larp_data), app.clone());
+        let asi_sha = format!("{:x}", sha2::Sha256::digest(b"ASI_TEQUILA"));
+        let report = target_report(&[layout.clone()], b"--sync", Some(&asi_sha));
+        assert!(!report.need_sync() && report.need_asi());
+        assert_eq!(report.places(), vec![app.display().to_string()]);
+        assert_eq!(report.install(b"--sync", b"ASI_TEQUILA").unwrap(), (1, 1));
+        assert!(app.join("mods").join("gtavimap_route.asi").is_file());
+        assert!(!app.join("scripts").join("gtavimap_sync.luau").exists());
+        assert!(layout.route_plugin_installed());
+        assert!(target_report(&[layout.clone()], b"--sync", Some(&asi_sha)).is_empty());
+
+        // Once VISE (`plugins\`) is added to Tequila, sync script installs normally without duplicating ASI.
+        fs::create_dir_all(app.join("plugins")).unwrap();
+        let report = target_report(&[layout], b"--sync", Some(&asi_sha));
+        assert!(report.need_sync() && !report.need_asi());
+
+        let _ = fs::remove_dir_all(&base);
+    }

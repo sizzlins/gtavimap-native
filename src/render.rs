@@ -3,7 +3,7 @@
 
 use crate::coords::{game_to_uv, local_to_tile, Camera, BASE_ZOOM, MAX_TILE_ZOOM, TILE_SIZE};
 use crate::coords::PlayerTrail;
-use crate::data::{is_permanent_category, CustomPin, MapData};
+use crate::data::{is_permanent_category, CustomPin, MapData, SpawnMode};
 use crate::icons::{self, icon_row};
 use crate::live::LivePlayer;
 use crate::tiles::{DecodedTile, TileKey, TileManager};
@@ -51,7 +51,7 @@ pub struct PixelCanvas {
     sx_w_lut: Vec<u32>,
     row_tmp: Vec<u32>,
     tile_plan: Vec<PlannedTile>,
-    unfound_buf: Vec<(i32, i32, usize, bool)>,
+    unfound_buf: Vec<(i32, i32, usize, bool, SpawnMode)>,
     /// North-up oversized tile buffer used only while compass rotation is on.
     rot_canvas: Option<Box<PixelCanvas>>,
 }
@@ -543,12 +543,12 @@ impl PixelCanvas {
                         }
                     }
                 } else {
-                    unfound.push((cx, cy, row, m.pays_money));
+                    unfound.push((cx, cy, row, m.pays_money, m.spawn_mode));
                 }
             }
         }
-        for &(cx, cy, row, pays_money) in &unfound {
-            self.draw_pin(cx, cy, icon_size, row, pays_money);
+        for &(cx, cy, row, pays_money, spawn_mode) in &unfound {
+            self.draw_pin(cx, cy, icon_size, row, pays_money, spawn_mode);
         }
         self.unfound_buf = unfound;
 
@@ -584,7 +584,7 @@ impl PixelCanvas {
                                 FOUND_OUTLINE_COLOR,
                             );
                         } else {
-                            self.draw_pin(cx, cy, 2, icon_row(&cat.key), m.pays_money);
+                            self.draw_pin(cx, cy, 2, icon_row(&cat.key), m.pays_money, m.spawn_mode);
                         }
                     }
                 }
@@ -613,23 +613,11 @@ impl PixelCanvas {
         self.pixels[idx] = (r << 16) | (g << 8) | b;
     }
 
-    fn draw_pin(&mut self, cx: i32, cy: i32, size: usize, row: usize, pays_money: bool) {
+    fn draw_pin(&mut self, cx: i32, cy: i32, size: usize, row: usize, pays_money: bool, spawn_mode: SpawnMode) {
         icons::blit(&mut self.pixels, self.width, self.height, row, size, cx, cy);
+        let half = icons::SIZES[size] as i32 / 2;
         if pays_money {
             // Green '$' badge on the icon's bottom-right corner.
-            let half = icons::SIZES[size] as i32 / 2;
-            let (cx, cy) = (cx + half - 2, cy + half - 2);
-            for dy in -5i32..=5 {
-                for dx in -5i32..=5 {
-                    let d2 = dx * dx + dy * dy;
-                    if d2 <= 16 {
-                        self.set_px(cx + dx, cy + dy, 0x0021_9653);
-                    } else if d2 <= 25 {
-                        self.set_px(cx + dx, cy + dy, 0x0008_0A0F);
-                    }
-                }
-            }
-            let fg = 0x00FF_FFFF;
             const DOLLAR: [u8; 7] = [
                 0b00100, // ..#..
                 0b01111, // .####
@@ -639,12 +627,41 @@ impl PixelCanvas {
                 0b11110, // ####.
                 0b00100, // ..#..
             ];
-            for (row, &bits) in DOLLAR.iter().enumerate() {
-                let dy = row as i32 - 3;
-                for col in 0..5 {
-                    if (bits & (1 << (4 - col))) != 0 {
-                        self.set_px(cx + col - 2, cy + dy, fg);
-                    }
+            self.draw_corner_badge(cx + half - 2, cy + half - 2, 0x0021_9653, &DOLLAR);
+        }
+        if spawn_mode != SpawnMode::Any {
+            // Top-right corner badge so it never collides with bottom-right '$'.
+            const GLYPH_S: [u8; 7] = [0b01110, 0b10001, 0b10000, 0b01110, 0b00001, 0b10001, 0b01110];
+            const GLYPH_J: [u8; 7] = [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100];
+            const GLYPH_L: [u8; 7] = [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111];
+            const GLYPH_D: [u8; 7] = [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100];
+            let (bg, glyph) = match spawn_mode {
+                SpawnMode::SoloOnly => (0x00D9_7706, &GLYPH_S),
+                SpawnMode::JasonSolo | SpawnMode::JasonOnly => (0x00D9_7706, &GLYPH_J),
+                SpawnMode::LuciaSolo => (0x00C0_26D3, &GLYPH_L),
+                SpawnMode::DuoOnly => (0x0002_84C7, &GLYPH_D),
+                SpawnMode::Any => unreachable!(),
+            };
+            self.draw_corner_badge(cx + half - 2, cy - half + 2, bg, glyph);
+        }
+    }
+
+    fn draw_corner_badge(&mut self, cx: i32, cy: i32, bg: u32, glyph: &[u8; 7]) {
+        for dy in -5i32..=5 {
+            for dx in -5i32..=5 {
+                let d2 = dx * dx + dy * dy;
+                if d2 <= 16 {
+                    self.set_px(cx + dx, cy + dy, bg);
+                } else if d2 <= 25 {
+                    self.set_px(cx + dx, cy + dy, 0x0008_0A0F);
+                }
+            }
+        }
+        for (row, &bits) in glyph.iter().enumerate() {
+            let dy = row as i32 - 3;
+            for col in 0..5 {
+                if (bits & (1 << (4 - col))) != 0 {
+                    self.set_px(cx + col - 2, cy + dy, 0x00FF_FFFF);
                 }
             }
         }
@@ -1420,10 +1437,15 @@ mod tests {
         let mut c = PixelCanvas::new();
         c.resize(40, 40);
         // 24px icon at (16,16): badge centred at (26,26), '$' centre pixel is white.
-        c.draw_pin(16, 16, 2, icon_row("bank"), true);
+        c.draw_pin(16, 16, 2, icon_row("bank"), true, SpawnMode::Any);
         assert_eq!(c.pixels[26 * 40 + 26], 0x00FF_FFFF);
         c.pixels.fill(0);
-        c.draw_pin(16, 16, 2, icon_row("bank"), false);
+        c.draw_pin(16, 16, 2, icon_row("bank"), false, SpawnMode::Any);
+        assert_eq!(c.pixels[26 * 40 + 26], 0);
+        // Solo-only pin draws top-right 'S' badge at (26,6) without touching bottom-right (26,26).
+        c.pixels.fill(0);
+        c.draw_pin(16, 16, 2, icon_row("event"), false, SpawnMode::SoloOnly);
+        assert_eq!(c.pixels[6 * 40 + 26], 0x00FF_FFFF);
         assert_eq!(c.pixels[26 * 40 + 26], 0);
     }
 
@@ -1450,6 +1472,7 @@ mod tests {
                 screenshot: String::new(),
                 rng_warning: false,
                 pays_money: false,
+                spawn_mode: SpawnMode::Any,
                 game_x: 0.0,
                 game_y: 0.0,
                 u: 0.5,
@@ -1747,6 +1770,7 @@ mod tests {
             screenshot: String::new(),
             rng_warning: false,
             pays_money: false,
+            spawn_mode: SpawnMode::Any,
             game_x: 0.0,
             game_y: 0.0,
             u: 0.5,
@@ -1779,7 +1803,7 @@ mod tests {
 
         let mut unfound_only = PixelCanvas::new();
         unfound_only.resize(64, 64);
-        unfound_only.draw_pin(32, 32, 2, icon_row("card"), false);
+        unfound_only.draw_pin(32, 32, 2, icon_row("card"), false, SpawnMode::Any);
         assert_eq!(both.pixels[32 * 64 + 32], unfound_only.pixels[32 * 64 + 32]);
     }
 
@@ -1857,6 +1881,7 @@ mod tests {
                         screenshot: String::new(),
                         rng_warning: false,
                         pays_money: false,
+                        spawn_mode: SpawnMode::Any,
                         game_x: 0.0,
                         game_y: 0.0,
                         u,
@@ -1871,6 +1896,7 @@ mod tests {
                         screenshot: String::new(),
                         rng_warning: false,
                         pays_money: false,
+                        spawn_mode: SpawnMode::Any,
                         game_x: 0.0,
                         game_y: 0.0,
                         u: cam.viewport_to_uv(1.0, 1.0, w as f64, h as f64).0,

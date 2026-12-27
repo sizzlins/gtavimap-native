@@ -2275,6 +2275,7 @@ mod tests {
             screenshot: String::new(),
             rng_warning: false,
             pays_money: false,
+            spawn_mode: crate::data::SpawnMode::Any,
             game_x: gx,
             game_y: gy,
             u: 0.0,

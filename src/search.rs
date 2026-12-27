@@ -18,6 +18,7 @@ pub enum MatchSource {
     Area,
     Desc,
     Money,
+    SpawnMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -286,6 +287,8 @@ fn score_marker<'a>(
             Some((5, MatchSource::Category))
         } else if m.pays_money && is_money_token(tok) {
             Some((5, MatchSource::Money))
+        } else if field_match_tier(m.spawn_mode.search_text(), tok).is_some() {
+            Some((5, MatchSource::SpawnMode))
         } else if field_match_tier(&m.desc, tok).is_some() {
             if desc_tok.is_none() {
                 desc_tok = Some(tok);
@@ -469,6 +472,7 @@ pub fn run_search(
             let m = &data.markers[s.idx];
             let hint = match s.source {
                 MatchSource::Area if !m.area.is_empty() => m.area.clone(),
+                MatchSource::SpawnMode => m.spawn_mode.short_tag().to_string(),
                 MatchSource::Desc => {
                     if let Some(tok) = s.desc_tok {
                         desc_snippet(&m.desc, &[tok], 42)
@@ -476,7 +480,7 @@ pub fn run_search(
                         desc_snippet(&m.desc, &tokens, 42)
                     }
                 }
-                _ => String::new(),
+                _ => m.spawn_mode.short_tag().to_string(),
             };
             MarkerHit {
                 idx: s.idx,
@@ -529,7 +533,31 @@ mod tests {
             screenshot: String::new(),
             pays_money: false,
             rng_warning: false,
+            spawn_mode: crate::data::SpawnMode::Any,
         }
+    }
+
+    #[test]
+    fn search_matches_solo_and_duo_spawn_modes_without_cross_matching() {
+        let mut solo = mk("s1", "Couch Trap", 0, "", "", 0.0, 0.0);
+        solo.spawn_mode = crate::data::SpawnMode::SoloOnly;
+        let mut duo = mk("d1", "Bridge Jumpers", 0, "", "", 10.0, 0.0);
+        duo.spawn_mode = crate::data::SpawnMode::DuoOnly;
+        let data = MapData {
+            categories: vec![cat("event", "Random events", "Activities", false)],
+            markers: vec![solo, duo],
+            ..Default::default()
+        };
+        let empty = HashSet::new();
+        let res_solo = run_search(&data, "solo", &empty, false, (0.0, 0.0));
+        assert_eq!(res_solo.markers.len(), 1);
+        assert_eq!(res_solo.markers[0].idx, 0);
+        assert_eq!(res_solo.markers[0].hint, "Solo");
+        // "partner" must only match DuoOnly, never SoloOnly.
+        let res_partner = run_search(&data, "partner", &empty, false, (0.0, 0.0));
+        assert_eq!(res_partner.markers.len(), 1);
+        assert_eq!(res_partner.markers[0].idx, 1);
+        assert_eq!(res_partner.markers[0].hint, "Duo");
     }
 
     #[test]

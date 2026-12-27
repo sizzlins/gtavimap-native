@@ -31,7 +31,7 @@ On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 M
 ## Start in 20 seconds
 
 1. Download and run `GTAVIMap.exe`.
-2. Click `Yes, Install` on the bottom-left prompt to add `gtavimap_sync.luau` and `gtavimap_route.asi` to VODKA, VODKA Continued, LarpCity, Tequila, or Darner (`mods\gtavimap_route.asi`) automatically. Nothing to drag or drop. Click `No` if you only want offline save sync.
+2. Click `Yes, Install` on the bottom-left prompt to add `gtavimap_sync.luau` and `gtavimap_route.asi` to VODKA, VODKA Continued, LarpCity, Tequila (`mods\gtavimap_route.asi`), or Darner (`mods\gtavimap_route.asi`) automatically. Nothing to drag or drop. Click `No` if you only want offline save sync.
 3. Launch GTA VI through VODKA, VODKA Continued, LarpCity, Tequila, or Darner. `GTAVIMap.exe` attaches on its own and starts following your character.
 
 ![GTAVIMap Native live tracking and fastest route preview](assets/preview.png?v=3)
@@ -64,9 +64,9 @@ On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 M
 - Click a pin to mark it found. Progress saves to `progress.json` next to `GTAVIMap.exe`. Permanent places (safehouses, shops, ATMs, hospitals) stay visible with Hide Found on.
 - Offline `ASAV` save sync plus live read-only RAM tracking cover collectibles, watches, completion %, discovered locations, gang operations, and vehicles. With `gtavimap_sync.luau`, robberies, stunts, gang ops, and owned unique weapons update live.
 - Forked launcher? Add `"watch_exe": "yourgame.exe"` to `progress.json` next to `GTAVIMap.exe` so live tracking watches your runner's process name instead of only `vodka.exe` / `vodka-continued.exe` / `larp.exe` / `tequila.exe` / `darner.exe`. Using several? List them with commas, preferred first: `"watch_exe": "vodka.exe, yourgame.exe"`.
-- Runner installed anywhere? The map finds it from the running game, from VODKA's or Tequila's `launcher-config.json`, from Darner's `DARNER_DATA_DIR` / `DARNER_HOME` / `%LOCALAPPDATA%\darner`, and from Desktop, Start Menu, taskbar and Recent shortcuts (whatever the folder or shortcut is called). The folder is remembered as `"runner_dir"` in `progress.json` so offline save sync, scripts and mod prompts work there next time; you can also set `"runner_dir"` or `LARP_DIR` by hand. Without any of those, startup checks `C:\Games\Vodka`, `D:\Games\Vodka`, `C:\Games\Tequila`, `D:\Games\Tequila`, `C:\Games\Larp`, `D:\Games\Larp`, `C:\Games\Darner`, `D:\Games\Darner`, `%LOCALAPPDATA%\vodka`, `%LOCALAPPDATA%\tequila`, `%LOCALAPPDATA%\larp`, and `%LOCALAPPDATA%\darner`.
+- Runner installed anywhere? The map finds it from the running game, from VODKA's or Tequila's `launcher-config.json`, from ViceLauncher's `%LOCALAPPDATA%\ViceLauncher\settings.json`, from Darner's `DARNER_DATA_DIR` / `DARNER_HOME` / `%LOCALAPPDATA%\darner`, and from Desktop, Start Menu, taskbar and Recent shortcuts (whatever the folder or shortcut is called). The folder is remembered as `"runner_dir"` in `progress.json` so offline save sync, scripts and mod prompts work there next time; you can also set `"runner_dir"` or `LARP_DIR` by hand. Without any of those, startup checks `C:\Games\Vodka`, `D:\Games\Vodka`, `C:\Games\Tequila`, `D:\Games\Tequila`, `C:\Games\Larp`, `D:\Games\Larp`, `C:\Games\Darner`, `D:\Games\Darner`, `%LOCALAPPDATA%\vodka`, `%LOCALAPPDATA%\tequila`, `%LOCALAPPDATA%\larp`, and `%LOCALAPPDATA%\darner`.
 - Live `Follow (G)` and `Compass (C)` follow direct camera memory (falling back to the sync mod yaw), capped at 60 Hz focused / 30 Hz unfocused and paused while covered by the game so they don't compete with GTA VI on high-refresh monitors. `A` auto-opens the marker ahead of where you aim.
-- Day and Night tiles render on the CPU up to zoom 20 (upscaling zoom-17 tiles smoothly past 17). Hover any pin for its description, screenshot, cash (`$`), or lock (`!`) note.
+- Day and Night tiles render on the CPU up to zoom 20 (upscaling zoom-17 tiles smoothly past 17). Hover any pin for its description, screenshot, cash (`$`), solo/duo/character (`S`/`J`/`L`/`D`), or lock (`!`) note — or search `solo`, `duo`, `jason`, or `lucia` in the sidebar.
 - Sidebar text slider scales the UI from 75% to 250% for TV distance.
 
 ## Hotkeys
@@ -85,7 +85,7 @@ On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 M
 
 ## How the companion mods work
 
-- `gtavimap_route.asi` is downloaded on demand from GitHub Releases (SHA-256 verified) and runs inside GTA VI build `1.0.2.1` (VODKA / VODKA Continued / Tequila `plugins\`, LarpCity `bin\plugins\`, Darner `mods\`, or renamed to `.dll` in `%LOCALAPPDATA%\larp\mods\`). It places and clears waypoints directly, exports the live legal road path to GTAVIMap, and switches in-game slot 0 when `Fastest GPS` is on.
+- `gtavimap_route.asi` is downloaded on demand from GitHub Releases (SHA-256 verified) and runs inside GTA VI build `1.0.2.1` (VODKA / VODKA Continued `plugins\`, LarpCity `bin\plugins\`, Tequila / Darner `mods\`, or renamed to `.dll` in `%LOCALAPPDATA%\larp\mods\`). It places and clears waypoints directly, exports the live legal road path to GTAVIMap, and switches in-game slot 0 when `Fastest GPS` is on.
 - `gtavimap_sync.luau` runs in VISE `scripts\` to report live robbery/stunt/gang stats, owned unique weapons, fallback camera yaw, in-game waypoint position, and nearby Randy's Wish List cars (with in-game gold highlights) to `scripts\.data\gtavimap_sync.json`.
 - Older drag-and-drop installs of `gtavimap_waypoint.luau` stay idle once `gtavimap_route.asi` is present, so nothing double-fires. Outdated `gtavimap_sync.luau` / `gtavimap_route.asi` update in place, keeping a `.bak` copy of the previous sync script.
 
