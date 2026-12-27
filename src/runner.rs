@@ -368,13 +368,13 @@ pub(crate) fn is_runner_root(root: &Path) -> bool {
 }
 
 fn normalize_runner_dir(dir: &Path) -> PathBuf {
-    // Darner Native runs its rebuilt title executable from `<darner_dir>\native\darner.exe`.
+    // Darner and Tequila Native run the rebuilt title from `<runner_dir>\native\<runner>.exe`.
     if dir
         .file_name()
         .is_some_and(|n| n.eq_ignore_ascii_case("native"))
     {
         if let Some(parent) = dir.parent() {
-            if parent.join("darner.exe").is_file() {
+            if ["darner.exe", "tequila.exe"].iter().any(|exe| parent.join(exe).is_file()) {
                 return parent.to_path_buf();
             }
         }
@@ -550,13 +550,14 @@ fn resolve_larp_local_data_root() -> Option<PathBuf> {
 }
 
 pub(crate) fn resolve_data_root_for_exe(exe_path: &Path) -> Option<PathBuf> {
+    if let Some(root) = resolve_runner_from_exe(exe_path).filter(|r| has_game_data(r)) {
+        return Some(root);
+    }
     if exe_path
         .file_name()
         .is_some_and(|n| n.eq_ignore_ascii_case("darner.exe"))
     {
-        return resolve_runner_from_exe(exe_path)
-            .filter(|r| has_game_data(r))
-            .or_else(resolve_darner_data_root);
+        return resolve_darner_data_root();
     }
     let from_cfg = std::env::var_os("APPDATA")
         .map(PathBuf::from)

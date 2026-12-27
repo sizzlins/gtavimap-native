@@ -437,6 +437,14 @@
         assert_eq!(resolve_runner_from_exe(&native_dir.join("darner.exe")), Some(darner.clone()));
         assert_eq!(resolve_runner_from_exe(&darner.join("darner.exe")), Some(darner.clone()));
 
+        let tequila = base.join("Tequila");
+        fs::create_dir_all(tequila.join("native")).unwrap();
+        fs::write(tequila.join("tequila.exe"), b"x").unwrap();
+        fs::write(tequila.join("native").join("tequila.exe"), b"x").unwrap();
+        assert_eq!(resolve_runner_from_exe(&tequila.join("native").join("tequila.exe")), Some(tequila.clone()));
+        fs::create_dir_all(tequila.join("data").join("7952987A")).unwrap();
+        assert_eq!(resolve_data_root_for_exe(&tequila.join("native").join("tequila.exe")), Some(tequila));
+
         // A Darner exe inside a game folder with a parent `Data\` folder stays in the game folder.
         let game_root = base.join("Grand Theft Auto VI");
         let game_dir = game_root.join("game");

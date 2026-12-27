@@ -1094,19 +1094,14 @@ fn attach_game(watch_exe: Option<&str>, larp_root: Option<&Path>) -> AttachOutco
         // Owns the handle from here on; early continues below close it.
         let handle = Arc::new(ProcessHandle(handle));
         let exe_path = query_process_path(handle.0);
-        let exe_dir_data = exe_path
-            .as_deref()
-            .and_then(Path::parent)
-            .filter(|d| runner::has_game_data(d))
-            .map(Path::to_path_buf);
         let exe_data_root = exe_path.as_deref().and_then(runner::resolve_root_from_exe);
         let cfg_data_root = exe_path.as_deref().and_then(runner::resolve_data_root_for_exe);
         let runner_root = exe_path.as_deref().and_then(runner::resolve_runner_from_exe);
-        // Prefer portable data beside the exe, then the matching launcher-config.json's
-        // dataDir (so non-portable VODKA/Tequila ignore stale parent `data\` folders),
-        // then LarpCity's parent `data\` tree, then the previously discovered data root.
-        let root = exe_dir_data
-            .or(cfg_data_root)
+        // Prefer portable data in the normalized runner dir, then the matching
+        // launcher-config.json's dataDir (so non-portable VODKA/Tequila ignore stale
+        // parent `data\` folders), then LarpCity's parent `data\` tree, then the
+        // previously discovered data root.
+        let root = cfg_data_root
             .or_else(|| exe_data_root.as_ref().filter(|r| runner::has_game_data(r)).cloned())
             .or_else(|| larp_root.map(Path::to_path_buf))
             .or(exe_data_root);
@@ -1710,7 +1705,8 @@ fn is_gta_vi_1_0_2_1_pe_header(buf: &[u8]) -> bool {
     machine == 0x8664
         && opt_magic == 0x020B
         && coff_ts == BUILD_1_0_2_1_COFF_TIMESTAMP
-        && size_of_image == BUILD_1_0_2_1_PE_IMAGE_SIZE
+        // Tequila Native keeps its appended .pcdata/.pctext sections in the header's size.
+        && size_of_image >= BUILD_1_0_2_1_PE_IMAGE_SIZE
 }
 
 /// Scan the target process's virtual memory for the mapped GTA VI 1.0.2.1 PE image.
@@ -2124,6 +2120,10 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         buf[lfanew + 24..lfanew + 26].copy_from_slice(&0x020Bu16.to_le_bytes());
         buf[lfanew + 0x50..lfanew + 0x54]
             .copy_from_slice(&BUILD_1_0_2_1_PE_IMAGE_SIZE.to_le_bytes());
+        assert!(is_gta_vi_1_0_2_1_pe_header(&buf));
+
+        // Tequila Native's image is larger (0x0B07_3000)
+        buf[lfanew + 0x50..lfanew + 0x54].copy_from_slice(&0x0B07_3000u32.to_le_bytes());
         assert!(is_gta_vi_1_0_2_1_pe_header(&buf));
 
         // Wrong image size must not match
