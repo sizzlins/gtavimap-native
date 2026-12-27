@@ -1710,7 +1710,8 @@ fn is_gta_vi_1_0_2_1_pe_header(buf: &[u8]) -> bool {
     machine == 0x8664
         && opt_magic == 0x020B
         && coff_ts == BUILD_1_0_2_1_COFF_TIMESTAMP
-        && size_of_image == BUILD_1_0_2_1_PE_IMAGE_SIZE
+        // Tequila Native keeps its appended .pcdata/.pctext sections in the header's size.
+        && size_of_image >= BUILD_1_0_2_1_PE_IMAGE_SIZE
 }
 
 /// Scan the target process's virtual memory for the mapped GTA VI 1.0.2.1 PE image.
@@ -2124,6 +2125,10 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         buf[lfanew + 24..lfanew + 26].copy_from_slice(&0x020Bu16.to_le_bytes());
         buf[lfanew + 0x50..lfanew + 0x54]
             .copy_from_slice(&BUILD_1_0_2_1_PE_IMAGE_SIZE.to_le_bytes());
+        assert!(is_gta_vi_1_0_2_1_pe_header(&buf));
+
+        // Tequila Native's image is larger (0x0B07_3000)
+        buf[lfanew + 0x50..lfanew + 0x54].copy_from_slice(&0x0B07_3000u32.to_le_bytes());
         assert!(is_gta_vi_1_0_2_1_pe_header(&buf));
 
         // Wrong image size must not match

@@ -216,12 +216,13 @@ pub(crate) fn supported_pe_header(buf: &[u8]) -> bool {
     machine == 0x8664
         && opt_magic == 0x020B
         && coff_ts == K_COFF_TIMESTAMP
-        && size_of_image == K_IMAGE_SIZE
+        && supported_module_size(size_of_image)
 }
 
 pub(crate) fn supported_module_size(size: u32) -> bool {
     // Darner Native appends .pcdata/.pctext sections (larger LDR SizeOfImage)
     // while restoring the in-memory PE header SizeOfImage back to K_IMAGE_SIZE.
+    // Tequila Native appends them too and keeps the larger size in the header.
     size >= K_IMAGE_SIZE
 }
 
@@ -389,8 +390,11 @@ mod tests {
         wrong_ts[0x88] ^= 1;
         assert!(!supported_pe_header(&wrong_ts));
         let mut wrong_size = header.clone();
-        wrong_size[0x80 + 0x50] ^= 1;
+        wrong_size[0x80 + 0x50..0x80 + 0x54].copy_from_slice(&(K_IMAGE_SIZE - 0x1000).to_le_bytes());
         assert!(!supported_pe_header(&wrong_size));
+        let mut tequila_native = header.clone();
+        tequila_native[0x80 + 0x50..0x80 + 0x54].copy_from_slice(&0x0B07_3000u32.to_le_bytes());
+        assert!(supported_pe_header(&tequila_native));
         assert!(!supported_pe_header(&header[..0xC0]));
     }
 

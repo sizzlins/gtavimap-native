@@ -368,13 +368,13 @@ pub(crate) fn is_runner_root(root: &Path) -> bool {
 }
 
 fn normalize_runner_dir(dir: &Path) -> PathBuf {
-    // Darner Native runs its rebuilt title executable from `<darner_dir>\native\darner.exe`.
+    // Darner and Tequila Native run the rebuilt title from `<runner_dir>\native\<runner>.exe`.
     if dir
         .file_name()
         .is_some_and(|n| n.eq_ignore_ascii_case("native"))
     {
         if let Some(parent) = dir.parent() {
-            if parent.join("darner.exe").is_file() {
+            if ["darner.exe", "tequila.exe"].iter().any(|exe| parent.join(exe).is_file()) {
                 return parent.to_path_buf();
             }
         }
