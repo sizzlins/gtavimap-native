@@ -1633,16 +1633,6 @@ impl AppState {
             || self.live.mod_wishlist.as_ref().is_some_and(|w| w.completed)
     }
 
-    fn wishlist_delivered_models(&self) -> Vec<String> {
-        let mut set: HashSet<String> = self.wishlist_save.delivered_models.clone();
-        if let Some(ref w) = self.live.mod_wishlist {
-            set.extend(w.delivered_models.iter().cloned());
-        }
-        let mut v: Vec<String> = set.into_iter().collect();
-        v.sort_unstable();
-        v
-    }
-
     fn prompt_toolbar_bottom(&self) -> i32 {
         self.map_buttons()
             .iter()
@@ -1721,11 +1711,13 @@ impl AppState {
     }
 
     fn push_wishlist_cfg(&self) {
-        let delivered = self.wishlist_delivered_models();
+        let mut delivered: Vec<String> =
+            self.wishlist_save.delivered_models.iter().cloned().collect();
+        delivered.sort_unstable();
         self.live.write_wishlist_cfg(
             self.progress.wishlist_radar_enabled,
-            self.wishlist_unlocked(),
-            self.wishlist_completed(),
+            self.wishlist_save.unlocked,
+            self.wishlist_save.completed,
             self.progress.wishlist_snooze_seq,
             &delivered,
         );
@@ -2451,6 +2443,7 @@ impl AppState {
         let Some(outcome) = self.pending_save_sync.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
+        let first_wishlist_save = !self.wishlist_save_ready;
         if !self.wishlist_save_ready {
             self.wishlist_save_ready = true;
             self.invalidate();
@@ -2479,17 +2472,68 @@ impl AppState {
                 self.progress.wishlist_radar_prompted = true;
                 self.save_progress();
             }
-            if changed_wl {
+            if first_wishlist_save || changed_wl {
                 self.push_wishlist_cfg();
                 self.sync_wishlist_window();
             }
         }
         let synced = outcome.synced.is_some();
-        let (added, removed) = if synced {
+        let mut stale_save_not_in_live = false;
+        let (added, mut removed) = if synced {
+            let live_keys: HashSet<String> =
+                if self.live.game_running && !self.live.live_found_counts.is_empty() {
+                    self.save_bridge
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map(|b| {
+                            b.match_hashes(self.live.live_found_counts.keys())
+                                .into_iter()
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    HashSet::new()
+                };
+            stale_save_not_in_live = self
+                .progress
+                .found
+                .save_synced()
+                .iter()
+                .any(|k| !outcome.matched.contains(k) && !live_keys.contains(k));
             self.progress.found.apply_save_snapshot(&outcome.matched)
         } else {
             (0, 0)
         };
+        let mut save_pct_changed = false;
+        if synced {
+            let new_pct = self
+                .save_summary
+                .map(|s| s.completion_pct)
+                .filter(|p| p.is_finite());
+            let pct_dropped = match (self.progress.last_save_pct, new_pct) {
+                (Some(prev), Some(curr)) => prev > curr + 0.5,
+                _ => false,
+            };
+            if let Some(curr) = new_pct {
+                if self
+                    .progress
+                    .last_save_pct
+                    .map_or(true, |prev| (prev - curr).abs() > 0.05)
+                {
+                    self.progress.last_save_pct = Some(curr);
+                    save_pct_changed = true;
+                }
+            }
+            if pct_dropped || stale_save_not_in_live {
+                removed += self.progress.found.clear_live_synced();
+                if pct_dropped && !self.live.game_running {
+                    removed += self.progress.found.clear_mod_synced();
+                    // Keep stale Playthrough 1 gtavimap_sync.json from immediately re-importing offline.
+                    self.live.mod_done_dirty = false;
+                }
+            }
+        }
         if added > 0 || removed > 0 {
             self.recompute_found_counts();
             let change = match (added, removed) {
@@ -2503,11 +2547,16 @@ impl AppState {
             };
             self.save_progress();
             self.invalidate();
-        } else if had_summary {
-            if let Some(s) = self.save_summary {
-                self.loading_msg = format!("Save synced · {}", save_summary_text(&s));
+        } else {
+            if save_pct_changed {
+                self.save_progress();
             }
-            self.invalidate();
+            if had_summary {
+                if let Some(s) = self.save_summary {
+                    self.loading_msg = format!("Save synced · {}", save_summary_text(&s));
+                }
+                self.invalidate();
+            }
         }
         // Re-check live RAM hashes in case they arrived before SaveBridge finished loading.
         if !self.live.live_found_counts.is_empty() {
@@ -2516,20 +2565,25 @@ impl AppState {
         }
     }
 
-    /// Mark pins for the ids the `gtavimap_sync.luau` mod reports done (exact, via SaveBridge).
+    /// Reconcile pins for the ids `gtavimap_sync.luau` reports done (exact, via SaveBridge).
     fn sync_mod_done(&mut self) {
         if !self.live.mod_done_dirty {
             return;
         }
         let Some(bridge) = self.save_bridge.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
         self.live.mod_done_dirty = false;
-        let added = self
-            .progress
-            .found
-            .extend_found(bridge.match_hashes(self.live.mod_done.iter()));
-        if added > 0 {
+        let matched: HashSet<String> = bridge
+            .match_hashes(self.live.mod_done.iter())
+            .into_iter()
+            .collect();
+        let (added, removed) = self.progress.found.apply_mod_snapshot(&matched);
+        if added > 0 || removed > 0 {
             self.recompute_found_counts();
-            self.loading_msg = format!("Mod synced +{added} robbery/stunt/gang/weapon item(s)");
+            self.loading_msg = match (added, removed) {
+                (a, 0) => format!("Mod synced +{a} robbery/stunt/gang/weapon item(s)"),
+                (0, r) => format!("Mod cleared -{r} stale robbery/stunt/gang/weapon item(s)"),
+                (a, r) => format!("Mod synced +{a} / -{r} robbery/stunt/gang/weapon item(s)"),
+            };
             self.save_progress();
             self.invalidate();
         }
@@ -2551,7 +2605,7 @@ impl AppState {
                 self.live.live_found_dirty = false;
                 for &h in self.live.live_found_counts.keys() {
                     for key in b.match_hashes(std::iter::once(&h)) {
-                        if self.progress.found.mark_found(&key) {
+                        if self.progress.found.mark_save_synced(&key) {
                             added += 1;
                         }
                     }
@@ -2592,7 +2646,7 @@ impl AppState {
                 }
                 let Some((mi, _)) = best.filter(|_| candidates == 1) else { continue };
                 let m = &self.data.markers[mi];
-                if self.progress.found.mark_found(&m.key) {
+                if self.progress.found.mark_live_synced(&m.key) {
                     added += 1;
                     last_name = Some(m.name.clone());
                 }
@@ -8226,6 +8280,75 @@ mod state_tests {
         st.live.save.as_mut().unwrap().modified = SystemTime::UNIX_EPOCH + Duration::from_secs(300);
         st.maybe_start_save_sync();
         assert!(st.save_sync_in_flight, "new save stamp bypasses the failed-stamp guard");
+
+        // Playthrough switch: live RAM exact hash, proximity pickup, and mod sync from
+        // Playthrough 1 all clear when Playthrough 2 saves, while manual pins remain.
+        clear_found(&mut st);
+        st.progress.last_save_pct = Some(77.5);
+        st.live.game_running = true;
+        st.live.live_found_counts = HashMap::from([(0x1234, 1)]);
+        st.live.live_found_dirty = true;
+        st.live.pending_pickups = vec![
+            LivePickup { hash: 0, meta_30: 0, meta_38: 0x68DF_C7F8, x: 201.0, y: 200.0 },
+        ];
+        st.live.mod_done = HashSet::from([0x5678]);
+        st.live.mod_done_dirty = true;
+        st.sync_live_collectibles();
+        mark_found(&mut st, "manual");
+        assert_eq!(
+            found_keys(&st),
+            HashSet::from([
+                "near".to_string(),
+                "second".to_string(),
+                "manual".to_string(),
+            ])
+        );
+
+        // Same-playthrough save race (old save missing just-picked RAM hash "near") must
+        // keep the proximity pickup ("second") while "near" is still in live RAM.
+        let p1_race_stamp = (save_path.clone(), SystemTime::UNIX_EPOCH + Duration::from_secs(350));
+        *st.pending_save_sync.lock().unwrap() = Some(PendingSaveSync {
+            matched: HashSet::new(),
+            summary: Some(SaveSummary {
+                completion_pct: 77.5,
+                discovery_count: 10,
+                gang_cleared_count: 1,
+                discovered_vehicles_count: 2,
+                matched_pins: 0,
+            }),
+            wishlist: None,
+            synced: Some(p1_race_stamp),
+            failed: None,
+        });
+        st.apply_save_sync();
+        assert!(st.progress.found.contains("near"));
+        assert!(st.progress.found.contains("second"));
+
+        // New playthrough (9.9% save, empty live RAM + empty mod sweep) clears all
+        // Playthrough 1 auto-synced pins and keeps manual pins.
+        st.live.live_found_counts.clear();
+        let p2_stamp = (save_path.clone(), SystemTime::UNIX_EPOCH + Duration::from_secs(400));
+        *st.pending_save_sync.lock().unwrap() = Some(PendingSaveSync {
+            matched: HashSet::new(),
+            summary: Some(SaveSummary {
+                completion_pct: 9.9,
+                discovery_count: 1,
+                gang_cleared_count: 0,
+                discovered_vehicles_count: 0,
+                matched_pins: 0,
+            }),
+            wishlist: Some(crate::save::WishlistSaveState::default()),
+            synced: Some(p2_stamp),
+            failed: None,
+        });
+        st.apply_save_sync();
+        st.live.mod_done.clear();
+        st.live.mod_done_dirty = true;
+        st.sync_mod_done();
+        assert_eq!(found_keys(&st), HashSet::from(["manual".to_string()]));
+        assert_eq!(st.progress.last_save_pct, Some(9.9));
+        assert!(st.loading_msg.contains("Mod cleared -1 stale"));
+
         st.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&st.exe_dir);
     }

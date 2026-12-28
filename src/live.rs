@@ -237,6 +237,7 @@ pub struct LiveTracker {
     /// Ids the `gtavimap_sync.luau` VISE mod reports as done (robberies, stunts, gang ops, owned unique weapons).
     pub mod_done: HashSet<u32>,
     pub mod_done_dirty: bool,
+    mod_done_loaded: bool,
     /// Randy's Wish List live status and currently loaded cars reported by `gtavimap_sync.luau`.
     pub mod_wishlist: Option<LiveWishlistState>,
     route_file: PathBuf,
@@ -360,6 +361,7 @@ impl LiveTracker {
             mod_waypoint_mtime: None,
             mod_done: HashSet::new(),
             mod_done_dirty: false,
+            mod_done_loaded: false,
             mod_wishlist: None,
             route_file: std::env::temp_dir().join("gtavimap_route_path.txt"),
             route_file_mtime: None,
@@ -405,6 +407,7 @@ impl LiveTracker {
         self.mod_waypoint = None;
         self.mod_waypoint_mtime = None;
         self.mod_done.clear();
+        self.mod_done_loaded = false;
         self.mod_wishlist = None;
         self.mod_file_mtime = None;
         self.route_observation = Some(RouteUpdate::Cleared);
@@ -633,7 +636,8 @@ impl LiveTracker {
                         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                             self.mod_file_mtime = Some(mtime);
                             if let Some(done) = parse_mod_storage_value(&v) {
-                                if done != self.mod_done {
+                                if !self.mod_done_loaded || done != self.mod_done {
+                                    self.mod_done_loaded = true;
                                     self.mod_done = done;
                                     self.mod_done_dirty = true;
                                 }
@@ -2549,6 +2553,16 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert_eq!(t.mod_done, HashSet::new());
         assert_eq!(t.mod_waypoint, Some(None));
         assert!(t.mod_waypoint_mtime.is_some());
+
+        // A fresh tracker reading an empty done_json ("[]") still marks mod_done_dirty
+        // once so stale Playthrough 1 mod_synced pins are reconciled away.
+        let mut fresh_t = LiveTracker::new();
+        fresh_t.last_proc_scan = Some(Instant::now());
+        fresh_t.last_save_scan = Some(Instant::now());
+        fresh_t.mod_file = Some(path.clone());
+        fresh_t.poll();
+        assert!(fresh_t.mod_done.is_empty());
+        assert!(fresh_t.mod_done_dirty);
         let _ = fs::remove_dir_all(&dir);
     }
 
