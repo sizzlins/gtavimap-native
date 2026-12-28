@@ -344,6 +344,12 @@ pub struct UserProgress {
     /// Update tag the user clicked Skip on; the updater stays quiet until a newer tag appears.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_update: Option<String>,
+    /// Completion % of the last synced save, used to detect a new playthrough / rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_save_pct: Option<f32>,
+    /// Unix-ms cutoff for ignoring an untouched pre-rollback `gtavimap_sync.json` offline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mod_done_ignore_before_ms: Option<u64>,
 }
 
 /// Canonical Randy's Wish List vehicle table: `(model_name, display_name, mm3_64_hash)`.
@@ -432,6 +438,8 @@ impl Default for UserProgress {
             watch_exe: None,
             runner_dir: None,
             skipped_update: None,
+            last_save_pct: None,
+            mod_done_ignore_before_ms: None,
         }
     }
 }

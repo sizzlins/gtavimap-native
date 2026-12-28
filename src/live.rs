@@ -237,6 +237,8 @@ pub struct LiveTracker {
     /// Ids the `gtavimap_sync.luau` VISE mod reports as done (robberies, stunts, gang ops, owned unique weapons).
     pub mod_done: HashSet<u32>,
     pub mod_done_dirty: bool,
+    mod_done_loaded: bool,
+    mod_done_ignore_before_ms: Option<u64>,
     /// Randy's Wish List live status and currently loaded cars reported by `gtavimap_sync.luau`.
     pub mod_wishlist: Option<LiveWishlistState>,
     route_file: PathBuf,
@@ -291,6 +293,29 @@ impl LiveTracker {
 
     pub fn watch_exe(&self) -> Option<&str> {
         self.watch_exe.as_deref()
+    }
+
+    pub fn set_mod_done_ignore_before_ms(&mut self, ms: Option<u64>) {
+        self.mod_done_ignore_before_ms = ms;
+        if ms.is_some() {
+            self.mod_done.clear();
+            self.mod_done_loaded = false;
+            self.mod_done_dirty = false;
+        }
+    }
+
+    pub fn mod_done_ignore_before_ms(&self) -> Option<u64> {
+        self.mod_done_ignore_before_ms
+    }
+
+    pub fn mod_file_mtime_ms(&self) -> Option<u64> {
+        self.mod_file_mtime
+            .or_else(|| {
+                self.mod_file
+                    .as_ref()
+                    .and_then(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
+            })
+            .and_then(system_time_ms)
     }
 
     /// Override the runner root (folder holding `data\7952987A`, or the runner
@@ -360,6 +385,8 @@ impl LiveTracker {
             mod_waypoint_mtime: None,
             mod_done: HashSet::new(),
             mod_done_dirty: false,
+            mod_done_loaded: false,
+            mod_done_ignore_before_ms: None,
             mod_wishlist: None,
             route_file: std::env::temp_dir().join("gtavimap_route_path.txt"),
             route_file_mtime: None,
@@ -405,6 +432,7 @@ impl LiveTracker {
         self.mod_waypoint = None;
         self.mod_waypoint_mtime = None;
         self.mod_done.clear();
+        self.mod_done_loaded = false;
         self.mod_wishlist = None;
         self.mod_file_mtime = None;
         self.route_observation = Some(RouteUpdate::Cleared);
@@ -592,9 +620,15 @@ impl LiveTracker {
                     }
                 }
                 ReadStatus::NotInPlay => {
-                    // Loading screen or save reload: re-seed baseline on return so loading a save
-                    // never triggers mass false 30 m proximity pickups at spawn.
+                    // Loading screen or save reload: clear cached RAM collectibles and bump
+                    // scan_gen so an in-flight scan from an earlier playthrough cannot refill them.
                     self.collectibles_seeded = false;
+                    self.live_found_counts.clear();
+                    self.pending_pickups.clear();
+                    self.live_found_dirty = false;
+                    self.last_collectible_scan_player = None;
+                    self.scan_gen = self.scan_gen.wrapping_add(1).max(1);
+                    self.collectible_scan_in_flight = 0;
                     if self.player.take().is_some() {
                         changed = true;
                     }
@@ -632,13 +666,21 @@ impl LiveTracker {
                     if let Ok(bytes) = fs::read(path) {
                         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                             self.mod_file_mtime = Some(mtime);
-                            if let Some(done) = parse_mod_storage_value(&v) {
-                                if done != self.mod_done {
-                                    self.mod_done = done;
-                                    self.mod_done_dirty = true;
+                            let fresh = self.session_started_at.is_some_and(|a| mtime >= a);
+                            let mod_done_stale = !fresh
+                                && self.mod_done_ignore_before_ms.is_some_and(|cut| {
+                                    system_time_ms(mtime).is_some_and(|m| m <= cut)
+                                });
+                            if !mod_done_stale {
+                                if let Some(done) = parse_mod_storage_value(&v) {
+                                    self.mod_done_ignore_before_ms = None;
+                                    if !self.mod_done_loaded || done != self.mod_done {
+                                        self.mod_done_loaded = true;
+                                        self.mod_done = done;
+                                        self.mod_done_dirty = true;
+                                    }
                                 }
                             }
-                            let fresh = self.session_started_at.is_some_and(|a| mtime >= a);
                             let cam_fwd = parse_mod_cam_yaw_value(&v).filter(|_| fresh).map(yaw_to_fwd);
                             if !self.cam_fwd_direct && cam_fwd != self.cam_fwd {
                                 self.cam_fwd = cam_fwd;
@@ -1148,6 +1190,12 @@ fn attach_game(watch_exe: Option<&str>, larp_root: Option<&Path>) -> AttachOutco
     }
 }
 
+fn system_time_ms(t: SystemTime) -> Option<u64> {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as u64)
+}
+
 /// Apply a live RAM collectible snapshot, returning only individual pickup keys
 /// that incremented during normal play. Initial loads, empty snapshots, and large
 /// bulk jumps (> 8 items in 1.5 s, e.g. save load) re-seed without proximity spam.
@@ -1159,6 +1207,7 @@ fn apply_collectible_snapshot(
 ) -> Vec<u32> {
     if !*seeded {
         if next.is_empty() {
+            prev.clear();
             return Vec::new();
         }
         *seeded = true;
@@ -2278,6 +2327,12 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         }
         assert!(apply_collectible_snapshot(&mut seeded, &mut prev, &mut dirty, bulk).is_empty());
         assert_eq!(prev.len(), 18);
+
+        // Unseeded empty scan (e.g. Chapter 1 after switching playthroughs in-session)
+        // clears stale previous-playthrough hashes without marking seeded.
+        seeded = false;
+        assert!(apply_collectible_snapshot(&mut seeded, &mut prev, &mut dirty, HashMap::new()).is_empty());
+        assert!(!seeded && prev.is_empty());
     }
 
     #[test]
@@ -2549,6 +2604,58 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert_eq!(t.mod_done, HashSet::new());
         assert_eq!(t.mod_waypoint, Some(None));
         assert!(t.mod_waypoint_mtime.is_some());
+
+        // A fresh tracker reading an empty done_json ("[]") still marks mod_done_dirty
+        // once so stale Playthrough 1 mod_synced pins are reconciled away.
+        let mut fresh_t = LiveTracker::new();
+        fresh_t.last_proc_scan = Some(Instant::now());
+        fresh_t.last_save_scan = Some(Instant::now());
+        fresh_t.mod_file = Some(path.clone());
+        fresh_t.poll();
+        assert!(fresh_t.mod_done.is_empty());
+        assert!(fresh_t.mod_done_dirty);
+
+        // Offline cutoff skips untouched pre-rollback gtavimap_sync.json across restarts,
+        // then resumes once a newer write lands (or during a live game session).
+        fs::write(&path, br#"{"done_json":"[\"0179139d\"]"}"#).unwrap();
+        let cutoff = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(system_time_ms)
+            .unwrap();
+        let mut offline_t = LiveTracker::new();
+        offline_t.last_proc_scan = Some(Instant::now());
+        offline_t.last_save_scan = Some(Instant::now());
+        offline_t.mod_file = Some(path.clone());
+        offline_t.set_mod_done_ignore_before_ms(Some(cutoff));
+        offline_t.poll();
+        assert!(offline_t.mod_done.is_empty());
+        assert!(!offline_t.mod_done_dirty);
+        assert_eq!(offline_t.mod_done_ignore_before_ms(), Some(cutoff));
+
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&path, br#"{"done_json":"[\"9164bfef\"]"}"#).unwrap();
+        offline_t.poll();
+        assert_eq!(offline_t.mod_done, HashSet::from([0x9164_BFEF]));
+        assert!(offline_t.mod_done_dirty);
+        assert_eq!(offline_t.mod_done_ignore_before_ms(), None);
+
+        // Setting a cutoff after mod_done was already loaded clears cached mod_done so
+        // a later fresh write with the exact same IDs still re-syncs and clears the cutoff.
+        offline_t.mod_done_dirty = false;
+        let cutoff2 = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(system_time_ms)
+            .unwrap();
+        offline_t.set_mod_done_ignore_before_ms(Some(cutoff2));
+        assert!(offline_t.mod_done.is_empty() && !offline_t.mod_done_dirty);
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&path, br#"{"done_json":"[\"9164bfef\"]"}"#).unwrap();
+        offline_t.poll();
+        assert_eq!(offline_t.mod_done, HashSet::from([0x9164_BFEF]));
+        assert!(offline_t.mod_done_dirty);
+        assert_eq!(offline_t.mod_done_ignore_before_ms(), None);
         let _ = fs::remove_dir_all(&dir);
     }
 

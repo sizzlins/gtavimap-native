@@ -167,8 +167,12 @@ local function read_stat_int(base: number, item: number, scope: number): number?
     buffer.writeu32(sid, 8, scope)
     buffer.writeu32(out, 0, 0)
     local ok, got = pcall(vise.native.call, "STATS::STAT_ID_GET_INT", "buf,buf->b", sid, out)
-    if not ok or got ~= true then
+    if not ok then
         return nil
+    end
+    -- STAT_ID_GET_INT returns false when a stat has never been written in this save (e.g. Chapter 1).
+    if got ~= true then
+        return 0
     end
     return buffer.readi32(out, 0)
 end
@@ -429,6 +433,10 @@ local function apply_wl_cfg(payload: any)
     if type(payload.unlocked) == "boolean" then
         wl_cfg_unlocked = payload.unlocked
         vise.storage.set("wl_unlocked", if wl_cfg_unlocked then "1" else "0")
+        if not wl_cfg_unlocked then
+            wl_live_delivered = {}
+            wl_last_randy_fenced = nil
+        end
     end
     if type(payload.completed) == "boolean" then
         wl_cfg_completed = payload.completed
