@@ -1711,7 +1711,9 @@ impl AppState {
     }
 
     fn push_wishlist_cfg(&self) {
-        if !self.wishlist_save_ready {
+        if !self.wishlist_save_ready
+            || (self.live.save.is_some() && self.last_synced_save.is_none())
+        {
             return;
         }
         let mut delivered: Vec<String> =
@@ -2449,7 +2451,7 @@ impl AppState {
         let Some(outcome) = self.pending_save_sync.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
-        let first_wishlist_save = !self.wishlist_save_ready;
+        let first_wishlist_save = self.last_synced_save.is_none();
         if !self.wishlist_save_ready {
             self.wishlist_save_ready = true;
             self.invalidate();
@@ -8435,8 +8437,29 @@ mod state_tests {
         st.wishlist_save_ready = false;
         st.push_wishlist_cfg();
         assert_eq!(std::fs::read_to_string(&wl_cfg_path).unwrap(), "--keep-me");
+        // Even after wishlist_save_ready flips true (e.g. failed first read), an
+        // undecoded save on disk still blocks empty default writes until decoded.
         st.wishlist_save_ready = true;
+        st.last_synced_save = None;
         st.push_wishlist_cfg();
+        assert_eq!(std::fs::read_to_string(&wl_cfg_path).unwrap(), "--keep-me");
+        // Once the first Playthrough 2 save decodes (even with default wishlist state),
+        // first_wishlist_save pushes and overwrites the stale Playthrough 1 config.
+        let wl_sync_stamp = (save_path.clone(), SystemTime::UNIX_EPOCH + Duration::from_secs(600));
+        *st.pending_save_sync.lock().unwrap() = Some(PendingSaveSync {
+            matched: HashSet::new(),
+            summary: Some(SaveSummary {
+                completion_pct: 9.9,
+                discovery_count: 1,
+                gang_cleared_count: 0,
+                discovered_vehicles_count: 0,
+                matched_pins: 0,
+            }),
+            wishlist: Some(crate::save::WishlistSaveState::default()),
+            synced: Some(wl_sync_stamp),
+            failed: None,
+        });
+        st.apply_save_sync();
         assert!(std::fs::read_to_string(&wl_cfg_path).unwrap().contains("unlocked = false"));
 
         st.tiles.shutdown();

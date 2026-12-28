@@ -297,6 +297,11 @@ impl LiveTracker {
 
     pub fn set_mod_done_ignore_before_ms(&mut self, ms: Option<u64>) {
         self.mod_done_ignore_before_ms = ms;
+        if ms.is_some() {
+            self.mod_done.clear();
+            self.mod_done_loaded = false;
+            self.mod_done_dirty = false;
+        }
     }
 
     pub fn mod_done_ignore_before_ms(&self) -> Option<u64> {
@@ -2628,6 +2633,23 @@ title          7952987A, storage D:\\Games\\Larp\\data\\7952987A/storage (2048 M
         assert!(!offline_t.mod_done_dirty);
         assert_eq!(offline_t.mod_done_ignore_before_ms(), Some(cutoff));
 
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&path, br#"{"done_json":"[\"9164bfef\"]"}"#).unwrap();
+        offline_t.poll();
+        assert_eq!(offline_t.mod_done, HashSet::from([0x9164_BFEF]));
+        assert!(offline_t.mod_done_dirty);
+        assert_eq!(offline_t.mod_done_ignore_before_ms(), None);
+
+        // Setting a cutoff after mod_done was already loaded clears cached mod_done so
+        // a later fresh write with the exact same IDs still re-syncs and clears the cutoff.
+        offline_t.mod_done_dirty = false;
+        let cutoff2 = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(system_time_ms)
+            .unwrap();
+        offline_t.set_mod_done_ignore_before_ms(Some(cutoff2));
+        assert!(offline_t.mod_done.is_empty() && !offline_t.mod_done_dirty);
         std::thread::sleep(Duration::from_millis(20));
         fs::write(&path, br#"{"done_json":"[\"9164bfef\"]"}"#).unwrap();
         offline_t.poll();
