@@ -45,7 +45,7 @@ On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 M
 1. Double-click anywhere on the map to drop a waypoint in both GTAVIMap and the live game.
 2. Press `Delete` to clear it in both. Setting a destination inside the game updates the pin here too.
 3. While you're in a vehicle, GTAVIMap draws a live route to your pin.
-4. Click `Fastest GPS` to switch between `Fastest GPS` (default) and `Fastest off`. `Fastest GPS` plans by travel time, respects one-way streets, and aims for the better side of your pin when that saves enough distance. Auto Drive and RydeMe stay on the correct side either way: Auto Drive follows the live route, and `Fastest off` leaves the game's own legal routing in place.
+4. Click `Fastest GPS` to switch between `Fastest GPS` (default) and `Fastest off`. `Fastest GPS` plans by travel time (with shortest-distance fallback on short <1 km trips), allows one-way shortcuts, and probes perpendicular sides of your pin when that saves enough distance. RydeMe stays completely untouched on its own GPS slot either way; click `Fastest off` if you want vanilla legal routing for Auto Drive.
 5. Using `x3GPS`? GTAVIMap detects it automatically, skips installing `gtavimap_route.asi`, and falls back to VISE waypoints so the two never conflict.
 
 ## Randy's Wish List live radar
@@ -85,7 +85,7 @@ On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 M
 
 ## How the companion mods work
 
-- `gtavimap_route.asi` is downloaded on demand from GitHub Releases (SHA-256 verified) and runs inside GTA VI build `1.0.2.1` (VODKA / VODKA Continued `plugins\`, LarpCity `bin\plugins\`, Tequila / Darner `mods\`, or renamed to `.dll` in `%LOCALAPPDATA%\larp\mods\`). It places and clears waypoints directly, exports the live legal road path to GTAVIMap, and switches in-game slot 0 when `Fastest GPS` is on.
+- `gtavimap_route.asi` is downloaded on demand from GitHub Releases (SHA-256 verified) and runs inside GTA VI build `1.0.2.1` (VODKA / VODKA Continued `plugins\`, LarpCity `bin\plugins\`, Tequila / Darner `mods\`, or renamed to `.dll` in `%LOCALAPPDATA%\larp\mods\`). It places and clears waypoints directly, exports the live fastest road path to GTAVIMap, and switches in-game slot 0 when `Fastest GPS` is on.
 - `gtavimap_sync.luau` runs in VISE `scripts\` to report live robbery/stunt/gang stats, owned unique weapons, fallback camera yaw, in-game waypoint position, and nearby Randy's Wish List cars (with in-game gold highlights) to `scripts\.data\gtavimap_sync.json`.
 - Older drag-and-drop installs of `gtavimap_waypoint.luau` stay idle once `gtavimap_route.asi` is present, so nothing double-fires. Outdated `gtavimap_sync.luau` / `gtavimap_route.asi` update in place, keeping a `.bak` copy of the previous sync script.
 

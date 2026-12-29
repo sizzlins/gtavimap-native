@@ -123,9 +123,15 @@ impl Call {
     }
 }
 
-/// Correct-side routing: keep/force one-way streets and plan by the game's travel-time cost.
-pub(crate) fn apply_legal_rules(rules: u32) -> u32 {
-    (rules | K_ONE_WAY) & !K_BY_DISTANCE
+/// Fastest routing: allow wrong-way shortcuts, using travel-time cost by default
+/// or shortest distance when `by_distance` is true (short trips < 1 km).
+pub(crate) fn apply_fastest_rules(rules: u32, by_distance: bool) -> u32 {
+    let base = rules & !K_ONE_WAY;
+    if by_distance {
+        base | K_BY_DISTANCE
+    } else {
+        base & !K_BY_DISTANCE
+    }
 }
 
 pub(crate) fn sample_step(count: usize, max_points: usize) -> usize {
@@ -297,14 +303,15 @@ pub(crate) unsafe fn create_hidden_helper(at: Point) -> i32 {
     helper
 }
 
-pub(crate) unsafe fn ask(from: &Seen, slot: i32, to: i32, fastest: bool) {
+pub(crate) unsafe fn ask(from: &Seen, slot: i32, to: i32, fastest: bool, by_distance: bool) {
     let mut request = from.request;
     let mut destination = from.destination;
     destination[0x10..0x14].copy_from_slice(&to.to_le_bytes());
     request[K_SLOT] = slot as u8;
     if fastest {
-        let rules = apply_legal_rules(
+        let rules = apply_fastest_rules(
             u32::from_le_bytes(request[K_RULES..K_RULES + 4].try_into().unwrap()),
+            by_distance,
         );
         request[K_RULES..K_RULES + 4].copy_from_slice(&rules.to_le_bytes());
     }
@@ -338,12 +345,16 @@ mod tests {
     }
 
     #[test]
-    fn legal_rules_keep_one_way_and_clear_distance() {
+    fn fastest_rules_clear_one_way_and_toggle_distance() {
         let base = 0x1000 | K_ONE_WAY;
-        let legal = apply_legal_rules(base);
-        assert_ne!(legal & K_ONE_WAY, 0);
-        assert_eq!(legal & K_BY_DISTANCE, 0);
-        assert_eq!(legal & 0x1000, 0x1000);
-        assert_eq!(apply_legal_rules(base | K_BY_DISTANCE) & K_BY_DISTANCE, 0);
+        let by_time = apply_fastest_rules(base | K_BY_DISTANCE, false);
+        assert_eq!(by_time & K_ONE_WAY, 0);
+        assert_eq!(by_time & K_BY_DISTANCE, 0);
+        assert_eq!(by_time & 0x1000, 0x1000);
+
+        let by_dist = apply_fastest_rules(base, true);
+        assert_eq!(by_dist & K_ONE_WAY, 0);
+        assert_ne!(by_dist & K_BY_DISTANCE, 0);
+        assert_eq!(by_dist & 0x1000, 0x1000);
     }
 }

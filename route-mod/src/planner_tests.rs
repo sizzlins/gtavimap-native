@@ -35,7 +35,8 @@ struct FakeHost {
     allow_helper: bool,
     helper_pos: Option<Point>,
     answered: bool,
-    asks: Vec<(Slot, bool, bool)>,
+    answered_by_distance: bool,
+    asks: Vec<(Slot, bool, bool, bool)>,
     stops: usize,
     exports: Vec<(f32, bool)>,
     clears: usize,
@@ -58,6 +59,7 @@ impl FakeHost {
             allow_helper: true,
             helper_pos: None,
             answered: false,
+            answered_by_distance: false,
             asks: Vec::new(),
             stops: 0,
             exports: Vec::new(),
@@ -85,7 +87,7 @@ impl FakeHost {
         p.step(self);
         // Synchronous RouteHost creates helper and begins trial 0 on the same tick.
         assert!(self.helper_pos.is_some());
-        assert_eq!(self.asks, vec![(Slot::Trial, true, true)]);
+        assert_eq!(self.asks, vec![(Slot::Trial, true, true, false)]);
         self.trial_busy = true;
         self.reset_events();
     }
@@ -128,8 +130,8 @@ impl RouteHost for FakeHost {
     fn trial_busy(&self) -> bool { self.trial_busy }
     fn trial_preempted(&self) -> bool { self.trial_preempted }
     fn clear_preempted(&mut self) { self.trial_preempted = false; }
-    fn ask(&mut self, slot: Slot, use_helper: bool, fastest: bool) {
-        self.asks.push((slot, use_helper, fastest));
+    fn ask(&mut self, slot: Slot, use_helper: bool, fastest: bool, by_distance: bool) {
+        self.asks.push((slot, use_helper, fastest, by_distance));
         if slot == Slot::Trial {
             self.trial = None;
             self.trial_busy = true;
@@ -140,8 +142,14 @@ impl RouteHost for FakeHost {
         self.trial = None;
         self.trial_busy = false;
     }
-    fn set_answered(&mut self) { self.answered = true; }
-    fn clear_answered(&mut self) { self.answered = false; }
+    fn set_answered(&mut self, by_distance: bool) {
+        self.answered = true;
+        self.answered_by_distance = by_distance;
+    }
+    fn clear_answered(&mut self) {
+        self.answered = false;
+        self.answered_by_distance = false;
+    }
     fn create_helper(&mut self, at: Point) -> bool {
         if self.allow_helper {
             self.helper_pos = Some(at);
@@ -171,7 +179,7 @@ fn clear_gain_early_stop_exports_winner() {
 
     assert!(h.answered);
     assert!(h.helper_pos.is_some());
-    assert_eq!(h.asks, vec![(Slot::Waypoint, true, true)]);
+    assert_eq!(h.asks, vec![(Slot::Waypoint, true, true, false)]);
     assert_eq!(h.exports, vec![(700.0, true)]);
     assert_eq!(h.stops, 1);
     assert!(h.logs.iter().any(|l| l.contains("improved route 1000 m -> 700 m")));
@@ -188,7 +196,7 @@ fn improvement_accepted_stops_after_first_ring() {
     h.trial = Some(route(850.0, pt(5.0, 0.0)));
     p.step(&mut h);
     assert!(!h.answered, "continues scanning ring 1");
-    assert_eq!(h.asks, vec![(Slot::Trial, true, true)]);
+    assert_eq!(h.asks, vec![(Slot::Trial, true, true, false)]);
 
     for i in 1..K_DIRECTIONS {
         h.reset_events();
@@ -197,7 +205,7 @@ fn improvement_accepted_stops_after_first_ring() {
         p.step(&mut h);
     }
     assert!(h.answered, "stops after ring 1 once meaningful gain found");
-    assert_eq!(h.asks, vec![(Slot::Waypoint, true, true)]);
+    assert_eq!(h.asks, vec![(Slot::Waypoint, true, true, false)]);
     assert_eq!(h.exports, vec![(850.0, true)]);
 }
 
@@ -249,7 +257,7 @@ fn trial_timeout_advances_to_next_trial() {
 
     h.now_ms = 3600;
     p.step(&mut h);
-    assert_eq!(h.asks, vec![(Slot::Trial, true, true)]);
+    assert_eq!(h.asks, vec![(Slot::Trial, true, true, false)]);
 }
 
 #[test]
@@ -303,7 +311,7 @@ fn orphan_trial_slot_is_reclaimed() {
     h.slot0 = Some(route(1000.0, pt(0.0, 0.0)));
     h.reset_events();
     p.step(&mut h);
-    assert_eq!(h.asks, vec![(Slot::Trial, false, true)]);
+    assert_eq!(h.asks, vec![(Slot::Trial, false, true, false)]);
 
     // AppBaseline times out; slot 3 stops and stays owned-idle so it can be reclaimed even if busy.
     h.now_ms = 3600;
@@ -319,7 +327,7 @@ fn orphan_trial_slot_is_reclaimed() {
     h.reset_events();
     p.step(&mut h);
     assert_eq!(h.stops, 1);
-    assert_eq!(h.asks, vec![(Slot::Trial, false, true)]);
+    assert_eq!(h.asks, vec![(Slot::Trial, false, true, false)]);
 }
 
 #[test]
@@ -334,7 +342,7 @@ fn fastest_off_short_baseline_stops_trial_slot() {
     h.slot0 = Some(route(100.0, pt(0.0, 0.0)));
     h.reset_events();
     p.step(&mut h);
-    assert_eq!(h.asks, vec![(Slot::Trial, false, true)]);
+    assert_eq!(h.asks, vec![(Slot::Trial, false, true, false)]);
 
     h.now_ms = 1200;
     h.trial = Some(route(100.0, pt(0.0, 0.0)));
@@ -357,7 +365,7 @@ fn fastest_off_baseline_and_idle_refresh() {
     h.slot0 = Some(route(1000.0, pt(0.0, 0.0)));
     h.reset_events();
     p.step(&mut h);
-    assert_eq!(h.asks, vec![(Slot::Trial, false, true)]);
+    assert_eq!(h.asks, vec![(Slot::Trial, false, true, false)]);
 
     h.now_ms = 1200;
     h.trial = Some(route(950.0, pt(0.0, 0.0)));
@@ -380,7 +388,7 @@ fn fastest_off_baseline_and_idle_refresh() {
     h.slot0 = Some(route(900.0, pt(0.0, 0.0)));
     h.reset_events();
     p.step(&mut h);
-    assert_eq!(h.asks, vec![(Slot::Trial, true, true)]);
+    assert_eq!(h.asks, vec![(Slot::Trial, true, true, false)]);
 
     h.now_ms = 2200;
     h.trial = Some(route(550.0, pt(10.0, 0.0)));
@@ -439,7 +447,7 @@ fn pin_moved_over_ten_metres_refreshes_slot0() {
     }
     assert!(!h.answered);
     assert_eq!(h.clears, 1);
-    assert_eq!(h.asks, vec![(Slot::Waypoint, false, true)]);
+    assert_eq!(h.asks, vec![(Slot::Waypoint, false, true, false)]);
 }
 
 #[test]
@@ -454,7 +462,7 @@ fn clear_gain_does_not_abort_below_min_gain_on_short_route() {
     h.trial = Some(route(145.0, pt(0.0, 0.0)));
     p.step(&mut h);
     assert!(!h.answered, "must not abort early below K_MIN_GAIN");
-    assert_eq!(h.asks, vec![(Slot::Trial, true, true)]);
+    assert_eq!(h.asks, vec![(Slot::Trial, true, true, false)]);
 
     // Trial 1 saves 80 m (>= K_MIN_GAIN and > 25%) — early stop and adopt it.
     h.reset_events();
@@ -476,8 +484,8 @@ fn config_toggled_mid_trial_restarts_baseline() {
     p.step(&mut h);
     assert!(h.helper_pos.is_none());
     assert_eq!(h.stops, 1);
-    assert_eq!(h.asks, vec![(Slot::Waypoint, false, false)]);
-    assert!(h.logs.iter().any(|l| l.contains("in-game route cfg -> off (legal)")));
+    assert_eq!(h.asks, vec![(Slot::Waypoint, false, false, false)]);
+    assert!(h.logs.iter().any(|l| l.contains("in-game route cfg -> off (fastest)")));
 }
 
 #[test]
@@ -512,17 +520,157 @@ fn fresh_job_during_trial_switches_job() {
 
 #[test]
 fn helper_math_covers_rings_gain_and_driving_compensation() {
-    let (x0, y0) = trial_offset(0);
-    let (x1, y1) = trial_offset(1);
-    assert!((x0 + x1).abs() < 1e-4 && (y0 + y1).abs() < 1e-4, "opposite first");
-    let (x8, y8) = trial_offset(8);
-    assert!((x8.hypot(y8) - 28.0).abs() < 1e-4, "second ring is 28 m");
+    // Eastbound road -> perpendicular probes are north (+Y) and south (-Y).
+    let perp = end_perp_dir(&[(0.0, 0.0), (100.0, 0.0)]);
+    assert!(perp.0.abs() < 1e-4 && (perp.1 - 1.0).abs() < 1e-4);
+
+    // Tiny end stub (< 5 m) is skipped in favor of the main approach segment.
+    let perp_stub = end_perp_dir(&[(0.0, 0.0), (100.0, 0.0), (100.0, 1.0)]);
+    assert!(perp_stub.0.abs() < 0.05 && perp_stub.1 > 0.99);
+
+    // Degenerate/empty polylines fall back cleanly to +X/-X.
+    assert_eq!(end_perp_dir(&[]), (1.0, 0.0));
+    assert_eq!(end_perp_dir(&[(5.0, 5.0), (5.0, 5.0)]), (1.0, 0.0));
+
+    let (x0, y0) = trial_offset(0, perp);
+    let (x1, y1) = trial_offset(1, perp);
+    assert!((x0 + x1).abs() < 1e-4 && (y0 + y1).abs() < 1e-4, "opposite sides first");
+    assert!((x0.hypot(y0) - 16.0).abs() < 1e-4, "first ring is 16 m");
+    let (x2, y2) = trial_offset(2, perp);
+    assert!((x2.hypot(y2) - 30.0).abs() < 1e-4, "second ring is 30 m");
 
     assert!(is_meaningful_gain(600.0, 60.0));
     assert!(!is_meaningful_gain(600.0, 59.0));
     assert!(!is_meaningful_gain(1000.0, 99.0));
     assert!(is_meaningful_gain(1000.0, 100.0));
+    // Long routes cap the required gain at K_MAX_MIN_GAIN (180 m).
+    assert!(!is_meaningful_gain(5000.0, 179.0));
+    assert!(is_meaningful_gain(5000.0, 180.0));
+    assert!(!is_meaningful_gain(f32::NAN, 200.0));
+    assert!(!is_meaningful_gain(1000.0, f32::NAN));
 
     assert_eq!(effective_trial_baseline(true, 1000.0, 1000.0, 820.0), 820.0);
     assert_eq!(effective_trial_baseline(false, 950.0, 1000.0, 900.0), 850.0);
+}
+
+#[test]
+fn perpendicular_probes_orient_across_baseline_end_heading() {
+    let mut p = Planner::new();
+    let mut h = FakeHost::new();
+    h.now_ms = 1000;
+    h.cfg = Some(true);
+    h.fresh_job = Some("job_dir".into());
+    p.step(&mut h);
+
+    // Approach heading east along +X to pin at (100, 0) -> trial 0 probes +16 Y, trial 1 probes -16 Y.
+    h.now_ms = 1100;
+    h.pin = Some(pt(100.0, 0.0));
+    h.slot0 = Some(FakeRoute {
+        len: 1000.0,
+        count: 2,
+        end: pt(100.0, 0.0),
+        points: vec![(0.0, 0.0), (100.0, 0.0)],
+    });
+    h.reset_events();
+    p.step(&mut h);
+    let pos0 = h.helper_pos.expect("trial 0 helper");
+    assert!((pos0.x - 100.0).abs() < 1e-3 && (pos0.y - 16.0).abs() < 1e-3);
+
+    h.now_ms = 1200;
+    h.trial = Some(route(990.0, pt(100.0, 0.0)));
+    p.step(&mut h);
+    let pos1 = h.helper_pos.expect("trial 1 helper");
+    assert!((pos1.x - 100.0).abs() < 1e-3 && (pos1.y + 16.0).abs() < 1e-3);
+}
+
+#[test]
+fn short_trip_adopts_distance_probe_and_drops_helper() {
+    let mut p = Planner::new();
+    let mut h = FakeHost::new();
+    h.start_fastest_on(&mut p, 754.0);
+
+    // Trials 0 and 1 (+16 m, -16 m perp) yield no gain -> trial 2 probes ShortAtPin.
+    h.now_ms = 1200;
+    h.trial = Some(route(754.0, pt(0.0, 0.0)));
+    p.step(&mut h);
+    assert_eq!(h.asks, vec![(Slot::Trial, true, true, false)]);
+
+    h.reset_events();
+    h.now_ms = 1300;
+    h.trial = Some(route(754.0, pt(0.0, 0.0)));
+    p.step(&mut h);
+    assert_eq!(h.asks, vec![(Slot::Trial, false, true, true)]);
+
+    // ShortAtPin saves 118 m (>= 75.4 m) -> stops after ring 1, drops helper, applies by_distance.
+    h.reset_events();
+    h.now_ms = 1400;
+    h.trial = Some(route(636.0, pt(0.0, 0.0)));
+    p.step(&mut h);
+    assert!(h.answered);
+    assert!(h.answered_by_distance);
+    assert!(h.helper_pos.is_none(), "ShortAtPin winner drops unused helper blip");
+    assert_eq!(h.asks, vec![(Slot::Waypoint, false, true, true)]);
+    assert_eq!(h.exports, vec![(636.0, true)]);
+    assert!(h.logs.iter().any(|l| l.contains("short-trip distance")));
+}
+
+#[test]
+fn short_trip_fastest_off_refreshes_with_by_distance() {
+    let mut p = Planner::new();
+    let mut h = FakeHost::new();
+    h.cfg = Some(false);
+    h.fresh_job = Some("j_short".into());
+    p.step(&mut h);
+
+    h.now_ms = 1100;
+    h.slot0 = Some(route(754.0, pt(0.0, 0.0)));
+    p.step(&mut h);
+
+    // AppBaseline ready at 754 m -> starts trial 0 (perp +16 m).
+    h.now_ms = 1200;
+    h.trial = Some(route(754.0, pt(0.0, 0.0)));
+    p.step(&mut h);
+
+    // Trials 0 and 1 find no gain -> trial 2 probes ShortAtPin.
+    h.now_ms = 1300;
+    h.trial = Some(route(754.0, pt(0.0, 0.0)));
+    p.step(&mut h);
+    h.now_ms = 1400;
+    h.trial = Some(route(754.0, pt(0.0, 0.0)));
+    p.step(&mut h);
+
+    h.reset_events();
+    h.now_ms = 1500;
+    h.trial = Some(route(636.0, pt(0.0, 0.0)));
+    p.step(&mut h);
+    assert!(h.answered && h.answered_by_distance);
+    assert!(h.asks.is_empty(), "fastest=off must not touch slot 0");
+    assert!(h.helper_pos.is_none());
+
+    // Idle refresh after 600 ms preserves by_distance = true without helper.
+    h.now_ms = 2200;
+    h.slot0 = Some(route(700.0, pt(0.0, 0.0)));
+    h.reset_events();
+    p.step(&mut h);
+    assert_eq!(h.asks, vec![(Slot::Trial, false, true, true)]);
+}
+
+#[test]
+fn long_trip_skips_distance_probe() {
+    let mut p = Planner::new();
+    let mut h = FakeHost::new();
+    h.start_fastest_on(&mut p, 1500.0);
+
+    let mut asked_distance = false;
+    for i in 0..K_TRIALS {
+        h.reset_events();
+        h.now_ms = 1200 + (i as u64) * 100;
+        h.trial = Some(route(1490.0, pt(0.0, 0.0)));
+        p.step(&mut h);
+        if h.asks.iter().any(|&(_, _, _, by_dist)| by_dist) {
+            asked_distance = true;
+        }
+    }
+    assert!(h.answered);
+    assert!(!asked_distance, "trips >= 1000 m must not probe K_BY_DISTANCE");
 }

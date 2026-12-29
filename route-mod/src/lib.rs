@@ -4,9 +4,10 @@
 //! from Alexr03/x3GPS (MIT License).
 //!
 //! Behaviour:
-//! - Always computes the fastest legal road route (one-way streets respected +
-//!   better side of the road near the pin, planned by travel time) and exports
-//!   its polyline to `%TEMP%\gtavimap_route_path.txt` for GTAVIMap Native.
+//! - Always computes the fastest road route (one-way shortcuts allowed +
+//!   perpendicular better-side probing near the pin, planned by travel time and
+//!   testing shortest distance on short < 1 km trips) and exports its polyline
+//!   to `%TEMP%\gtavimap_route_path.txt` for GTAVIMap Native.
 //! - Reads `%TEMP%\gtavimap_route_cfg.txt` ("1" or "0"):
 //!   - "1" (default): also applies the fastest route to the in-game GPS (slot 0).
 //!   - "0": leaves slot 0 untouched while computing the app's fastest route
@@ -42,7 +43,7 @@ use ipc::{
 };
 use natives::{
     Frame, HandlerFn, K_BLIP_KIND, K_DESTINATION, K_DESTINATION_BYTES, K_REQUEST_BYTES, K_RULES,
-    K_SLOT, K_TRIAL_SLOT, K_WAYPOINT_SLOT, StartRouteFn, apply_legal_rules, ask, blip_coords,
+    K_SLOT, K_TRIAL_SLOT, K_WAYPOINT_SLOT, StartRouteFn, apply_fastest_rules, ask, blip_coords,
     clear_in_game_waypoint, create_hidden_helper, move_blip, read_route_points_into, remove_blip,
     route_end, route_length, route_point_count, route_ready, set_in_game_waypoint, slot_busy,
     stop_route, waypoint_active,
@@ -82,6 +83,7 @@ struct SharedState {
     rules_for: i32,
     game_rules: u32,
     answered_for: i32,
+    answered_by_distance: bool,
     helper: i32,
 }
 
@@ -92,6 +94,7 @@ impl SharedState {
             rules_for: 0,
             game_rules: 0,
             answered_for: 0,
+            answered_by_distance: false,
             helper: 0,
         }
     }
@@ -157,6 +160,7 @@ unsafe extern "C" fn start_route_hook(manager: *mut c_void, request: *mut u8) {
         if !request.is_null() && *request.add(K_SLOT) == K_TRIAL_SLOT as u8 {
             TRIAL_SLOT_PREEMPTED.store(true, Ordering::Release);
         }
+        let mut use_by_distance = false;
         if !destination.is_null()
             && *request.add(K_SLOT) == K_WAYPOINT_SLOT as u8
             && *destination.add(8) == K_BLIP_KIND
@@ -176,8 +180,11 @@ unsafe extern "C" fn start_route_hook(manager: *mut c_void, request: *mut u8) {
                 }
 
                 if blip == sh.answered_for {
-                    if game_fastest && sh.helper != 0 {
-                        ptr::copy_nonoverlapping(sh.helper.to_le_bytes().as_ptr(), destination.add(0x10), 4);
+                    if game_fastest {
+                        if sh.helper != 0 {
+                            ptr::copy_nonoverlapping(sh.helper.to_le_bytes().as_ptr(), destination.add(0x10), 4);
+                        }
+                        use_by_distance = sh.answered_by_distance;
                     }
                 } else if blip != sh.helper {
                     ptr::copy_nonoverlapping(request, sh.seen.request.as_mut_ptr(), K_REQUEST_BYTES);
@@ -191,7 +198,7 @@ unsafe extern "C" fn start_route_hook(manager: *mut c_void, request: *mut u8) {
         if !request.is_null() && *request.add(K_SLOT) == K_WAYPOINT_SLOT as u8 && game_fastest {
             let mut rules_bytes = [0u8; 4];
             ptr::copy_nonoverlapping(request.add(K_RULES), rules_bytes.as_mut_ptr(), 4);
-            let rules = apply_legal_rules(u32::from_le_bytes(rules_bytes));
+            let rules = apply_fastest_rules(u32::from_le_bytes(rules_bytes), use_by_distance);
             ptr::copy_nonoverlapping(rules.to_le_bytes().as_ptr(), request.add(K_RULES), 4);
         }
     }));
@@ -369,7 +376,7 @@ impl RouteHost for GameHost {
         TRIAL_SLOT_PREEMPTED.store(false, Ordering::Release);
     }
 
-    fn ask(&mut self, slot: Slot, use_helper: bool, fastest: bool) {
+    fn ask(&mut self, slot: Slot, use_helper: bool, fastest: bool, by_distance: bool) {
         let Some(seen) = self.job else { return };
         let to = if use_helper {
             let h = with_shared(|sh| sh.helper);
@@ -380,21 +387,27 @@ impl RouteHost for GameHost {
         } else {
             seen.waypoint
         };
-        unsafe { ask(&seen, slot as i32, to, fastest) };
+        unsafe { ask(&seen, slot as i32, to, fastest, by_distance) };
     }
 
     fn stop_trial(&mut self) {
         unsafe { stop_route(K_TRIAL_SLOT) };
     }
 
-    fn set_answered(&mut self) {
+    fn set_answered(&mut self, by_distance: bool) {
         if let Some(seen) = self.job {
-            with_shared(|sh| sh.answered_for = seen.waypoint);
+            with_shared(|sh| {
+                sh.answered_for = seen.waypoint;
+                sh.answered_by_distance = by_distance;
+            });
         }
     }
 
     fn clear_answered(&mut self) {
-        with_shared(|sh| sh.answered_for = 0);
+        with_shared(|sh| {
+            sh.answered_for = 0;
+            sh.answered_by_distance = false;
+        });
     }
 
     fn create_helper(&mut self, at: Point) -> bool {
@@ -580,7 +593,7 @@ unsafe fn init_thread_inner() {
     reset_log();
     let initial_cfg = read_game_fastest_cfg();
     GAME_FASTEST.store(initial_cfg, Ordering::Relaxed);
-    log_line(&format!("gtavimap_route starting (in-game route override={initial_cfg}, legal routing)"));
+    log_line(&format!("gtavimap_route starting (in-game route override={initial_cfg}, fastest routing)"));
 
     let mut base = 0usize;
     for _ in 0..12_000 {

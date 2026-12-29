@@ -2,15 +2,18 @@
 
 use crate::Point;
 
-const K_RINGS: [f32; 2] = [14.0, 28.0];
-const K_DIRECTIONS: usize = 8;
+const K_RINGS: [f32; 2] = [16.0, 30.0];
+const K_DIRECTIONS: usize = 2;
 const K_TRIALS: usize = K_DIRECTIONS * K_RINGS.len();
 const K_END_SLACK: f32 = 30.0;
 const K_MIN_GAIN: f32 = 60.0;
+const K_MAX_MIN_GAIN: f32 = 180.0;
 const K_MIN_GAIN_SHARE: f32 = 0.10;
 const K_TOO_SHORT: f32 = 150.0;
+const K_SHORT_TRIP_M: f32 = 1000.0;
 const K_CLEAR_GAIN: f32 = 0.25;
 const K_TRIAL_MS: u64 = 2500;
+const K_HEADING_LOOKBACK_M: f32 = 5.0;
 
 #[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,9 +36,9 @@ pub(crate) trait RouteHost {
     fn trial_busy(&self) -> bool;
     fn trial_preempted(&self) -> bool;
     fn clear_preempted(&mut self);
-    fn ask(&mut self, slot: Slot, use_helper: bool, fastest: bool);
+    fn ask(&mut self, slot: Slot, use_helper: bool, fastest: bool, by_distance: bool);
     fn stop_trial(&mut self);
-    fn set_answered(&mut self);
+    fn set_answered(&mut self, by_distance: bool);
     fn clear_answered(&mut self);
     fn create_helper(&mut self, at: Point) -> bool;
     fn move_helper(&mut self, to: Point);
@@ -52,8 +55,15 @@ enum TrialSlot {
     OwnedActive,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TrialKind {
+    Perp(usize),
+    ShortAtPin,
+}
+
 struct BestTrial {
-    point: Point,
+    point: Option<Point>,
+    by_distance: bool,
     len: f32,
     gain: f32,
     points: Vec<(f32, f32)>,
@@ -63,6 +73,8 @@ struct TrialSearch {
     baseline_len: f32,
     baseline_end_dist: f32,
     slot0_start: f32,
+    perp_dir: (f32, f32),
+    include_short: bool,
     best: Option<BestTrial>,
     trial: usize,
     trial_began: u64,
@@ -89,6 +101,7 @@ enum Phase {
 pub(crate) struct Planner {
     has_job: bool,
     has_helper: bool,
+    best_by_distance: bool,
     phase: Phase,
     pin: Point,
     last_export_ms: u64,
@@ -104,6 +117,7 @@ impl Planner {
         Self {
             has_job: false,
             has_helper: false,
+            best_by_distance: false,
             phase: Phase::Idle,
             pin: Point::default(),
             last_export_ms: 0,
@@ -124,7 +138,7 @@ impl Planner {
             self.game_fastest = Some(want);
             if cfg_changed {
                 host.log(&format!(
-                    "in-game route cfg -> {} (legal)",
+                    "in-game route cfg -> {} (fastest)",
                     if want { "on" } else { "off" }
                 ));
             }
@@ -172,7 +186,7 @@ impl Planner {
                 if (cur_pin.x - self.pin.x).hypot(cur_pin.y - self.pin.y) > 10.0 {
                     self.reset_active_search(host);
                     host.clear_export();
-                    host.ask(Slot::Waypoint, false, game_fastest);
+                    host.ask(Slot::Waypoint, false, game_fastest, false);
                     self.phase = Phase::WaitBaseline;
                     return;
                 }
@@ -181,7 +195,7 @@ impl Planner {
 
         if cfg_changed {
             self.reset_active_search(host);
-            host.ask(Slot::Waypoint, false, game_fastest);
+            host.ask(Slot::Waypoint, false, game_fastest, false);
             self.phase = Phase::WaitBaseline;
             return;
         }
@@ -204,9 +218,9 @@ impl Planner {
                     if let Some(end) = host.route_end(Slot::Waypoint) {
                         self.start_trials(host, s0_len, end, now, true);
                     } else {
-                        host.set_answered();
+                        host.set_answered(false);
                     }
-                } else if self.try_ask_trial(host, false) {
+                } else if self.try_ask_trial(host, false, false) {
                     self.phase = Phase::AppBaseline { began: now };
                 } else {
                     self.export_slot(host, Slot::Waypoint, s0_len, false, now);
@@ -226,7 +240,7 @@ impl Planner {
                     self.start_trials(host, len, end, now, false);
                 } else {
                     self.stop_our_trial(host);
-                    host.set_answered();
+                    host.set_answered(false);
                 }
             }
             Phase::Trial(mut s) => {
@@ -251,8 +265,15 @@ impl Planner {
                         {
                             let mut points = Vec::new();
                             host.read_route_points(Slot::Trial, &mut points);
+                            let kind = trial_kind(s.trial, s.include_short);
+                            let (point, by_distance) = match kind {
+                                Some(TrialKind::Perp(idx)) => (Some(self.trial_point(idx, s.perp_dir)), false),
+                                Some(TrialKind::ShortAtPin) => (None, true),
+                                None => (None, false),
+                            };
                             s.best = Some(BestTrial {
-                                point: self.trial_point(s.trial),
+                                point,
+                                by_distance,
                                 len,
                                 gain: trial_gain,
                                 points,
@@ -263,7 +284,11 @@ impl Planner {
                 }
                 let gain = is_meaningful_gain(cur_base, s.best.as_ref().map_or(0.0, |b| b.gain));
                 s.trial += 1;
-                if s.trial < K_TRIALS && !clear_gain && !(gain && s.trial % K_DIRECTIONS == 0) {
+                let ring1_end = if s.include_short { K_DIRECTIONS + 1 } else { K_DIRECTIONS };
+                if trial_kind(s.trial, s.include_short).is_some()
+                    && !clear_gain
+                    && !(gain && s.trial == ring1_end)
+                {
                     self.begin_trial(host, s, now, game_fastest);
                 } else {
                     self.finish_trials(host, s, now, game_fastest);
@@ -273,10 +298,10 @@ impl Planner {
                 let Some((_, len)) = host.route_meta(Slot::Trial) else {
                     if now.saturating_sub(began) < K_TRIAL_MS {
                         self.phase = Phase::AppRefresh { began };
-                        return;
+                    } else {
+                        self.stop_our_trial(host);
+                        self.last_export_ms = now;
                     }
-                    self.stop_our_trial(host);
-                    self.last_export_ms = now;
                     return;
                 };
                 self.export_slot(host, Slot::Trial, len, false, now);
@@ -290,7 +315,7 @@ impl Planner {
                     if let Some((count, len)) = host.route_meta(Slot::Waypoint) {
                         let sig = (count, len.round() as i32);
                         if sig != self.last_slot0_sig && count >= 2 {
-                            if self.try_ask_trial(host, self.has_helper) {
+                            if self.try_ask_trial(host, self.has_helper, self.best_by_distance) {
                                 self.last_slot0_sig = sig;
                                 self.phase = Phase::AppRefresh { began: now };
                                 return;
@@ -306,6 +331,7 @@ impl Planner {
     fn reset_active_search(&mut self, host: &mut dyn RouteHost) {
         self.stop_our_trial(host);
         self.drop_helper(host);
+        self.best_by_distance = false;
         host.clear_answered();
         self.last_slot0_sig = (0, 0);
     }
@@ -336,8 +362,8 @@ impl Planner {
         self.last_export_ms = now;
     }
 
-    fn trial_point(&self, trial: usize) -> Point {
-        let (dx, dy) = trial_offset(trial);
+    fn trial_point(&self, trial: usize, perp_dir: (f32, f32)) -> Point {
+        let (dx, dy) = trial_offset(trial, perp_dir);
         Point {
             x: self.pin.x + dx,
             y: self.pin.y + dy,
@@ -359,7 +385,7 @@ impl Planner {
         }
     }
 
-    fn try_ask_trial(&mut self, host: &mut dyn RouteHost, use_helper: bool) -> bool {
+    fn try_ask_trial(&mut self, host: &mut dyn RouteHost, use_helper: bool, by_distance: bool) -> bool {
         if host.trial_preempted() {
             return false;
         }
@@ -370,7 +396,7 @@ impl Planner {
         if self.trial_slot == TrialSlot::OwnedActive || busy {
             host.stop_trial();
         }
-        host.ask(Slot::Trial, use_helper, true);
+        host.ask(Slot::Trial, use_helper, true, by_distance);
         self.trial_slot = TrialSlot::OwnedActive;
         true
     }
@@ -385,12 +411,12 @@ impl Planner {
     ) {
         if baseline_len < K_TOO_SHORT {
             self.stop_our_trial(host);
-            host.set_answered();
+            host.set_answered(false);
             return;
         }
         if !host.create_helper(self.pin) {
             self.stop_our_trial(host);
-            host.set_answered();
+            host.set_answered(false);
             return;
         }
         self.has_helper = true;
@@ -401,6 +427,8 @@ impl Planner {
             baseline_len,
             baseline_end_dist: (end.x - self.pin.x).hypot(end.y - self.pin.y),
             slot0_start,
+            perp_dir: end_perp_dir(&self.scratch_pts),
+            include_short: baseline_len < K_SHORT_TRIP_M,
             best: None,
             trial: 0,
             trial_began: now,
@@ -416,8 +444,18 @@ impl Planner {
         now: u64,
         game_fastest: bool,
     ) {
-        host.move_helper(self.trial_point(s.trial));
-        if self.try_ask_trial(host, true) {
+        let Some(kind) = trial_kind(s.trial, s.include_short) else {
+            self.finish_trials(host, s, now, game_fastest);
+            return;
+        };
+        let started = match kind {
+            TrialKind::Perp(idx) => {
+                host.move_helper(self.trial_point(idx, s.perp_dir));
+                self.try_ask_trial(host, true, false)
+            }
+            TrialKind::ShortAtPin => self.try_ask_trial(host, false, true),
+        };
+        if started {
             s.trial_began = now;
             self.phase = Phase::Trial(s);
         } else {
@@ -442,34 +480,86 @@ impl Planner {
                 cur_base, best_gain, elapsed
             ));
             self.drop_helper(host);
-            host.set_answered();
+            host.set_answered(false);
             return;
         };
 
-        host.set_answered();
-        if self.has_helper {
-            host.move_helper(best.point);
-            if game_fastest {
-                host.ask(Slot::Waypoint, true, true);
+        self.best_by_distance = best.by_distance;
+        host.set_answered(best.by_distance);
+        let reason = if let Some(pt) = best.point {
+            if self.has_helper {
+                host.move_helper(pt);
+                if game_fastest {
+                    host.ask(Slot::Waypoint, true, true, best.by_distance);
+                }
             }
-        }
+            let dist = (pt.x - self.pin.x).hypot(pt.y - self.pin.y);
+            format!("aimed {dist:.0} m from pin")
+        } else {
+            self.drop_helper(host);
+            if game_fastest {
+                host.ask(Slot::Waypoint, false, true, best.by_distance);
+            }
+            "short-trip distance".to_string()
+        };
         if best.points.len() >= 2 {
             host.export_route(self.pin, best.len, game_fastest, &best.points);
             self.last_export_ms = now;
         }
-        let dist = (best.point.x - self.pin.x).hypot(best.point.y - self.pin.y);
         host.log(&format!(
-            "improved route {:.0} m -> {:.0} m (aimed {:.0} m from pin, game_fastest={}, {:.1} s)",
-            s.baseline_len, best.len, dist, game_fastest, elapsed
+            "improved route {:.0} m -> {:.0} m ({reason}, game_fastest={}, {:.1} s)",
+            s.baseline_len, best.len, game_fastest, elapsed
         ));
     }
 }
 
-fn trial_offset(trial: usize) -> (f32, f32) {
-    const ORDER: [usize; K_DIRECTIONS] = [0, 4, 2, 6, 1, 5, 3, 7];
+/// Ordered trial schedule: inner perpendicular pair, optional short-trip distance probe at pin,
+/// then outer perpendicular pair.
+fn trial_kind(trial: usize, include_short: bool) -> Option<TrialKind> {
+    if !include_short {
+        return (trial < K_TRIALS).then_some(TrialKind::Perp(trial));
+    }
+    match trial {
+        0 => Some(TrialKind::Perp(0)),
+        1 => Some(TrialKind::Perp(1)),
+        2 => Some(TrialKind::ShortAtPin),
+        3 => Some(TrialKind::Perp(2)),
+        4 => Some(TrialKind::Perp(3)),
+        _ => None,
+    }
+}
+
+/// Unit vector perpendicular (+90 deg) to the road heading at the end of `points`.
+/// Walks back until a point at least `K_HEADING_LOOKBACK_M` away avoids stub jitter;
+/// falls back to `(1.0, 0.0)` when the polyline is empty or degenerate.
+fn end_perp_dir(points: &[(f32, f32)]) -> (f32, f32) {
+    let Some(&(lx, ly)) = points.last() else {
+        return (1.0, 0.0);
+    };
+    let mut best = (0.0f32, 0.0f32, 0.0f32);
+    for &(px, py) in points[..points.len() - 1].iter().rev().take(16) {
+        let dx = lx - px;
+        let dy = ly - py;
+        let mag = dx.hypot(dy);
+        if mag.is_finite() && mag > best.2 {
+            best = (dx, dy, mag);
+            if mag >= K_HEADING_LOOKBACK_M {
+                break;
+            }
+        }
+    }
+    if best.2 > 0.5 && best.2.is_finite() {
+        (-best.1 / best.2, best.0 / best.2)
+    } else {
+        (1.0, 0.0)
+    }
+}
+
+fn trial_offset(trial: usize, perp_dir: (f32, f32)) -> (f32, f32) {
+    const SIGNS: [f32; K_DIRECTIONS] = [1.0, -1.0];
     let ring = K_RINGS[trial / K_DIRECTIONS];
-    let angle = std::f32::consts::TAU * (ORDER[trial % K_DIRECTIONS] as f32) / (K_DIRECTIONS as f32);
-    (ring * angle.cos(), ring * angle.sin())
+    let sign = SIGNS[trial % K_DIRECTIONS];
+    (perp_dir.0 * ring * sign, perp_dir.1 * ring * sign)
 }
 
 fn effective_trial_baseline(
@@ -486,7 +576,11 @@ fn effective_trial_baseline(
 }
 
 fn is_meaningful_gain(baseline_len: f32, gain: f32) -> bool {
-    baseline_len > 0.0 && gain >= K_MIN_GAIN && gain >= baseline_len * K_MIN_GAIN_SHARE
+    if !baseline_len.is_finite() || baseline_len <= 0.0 || !gain.is_finite() {
+        return false;
+    }
+    let required = (baseline_len * K_MIN_GAIN_SHARE).clamp(K_MIN_GAIN, K_MAX_MIN_GAIN);
+    gain >= required
 }
 
 #[cfg(test)]
