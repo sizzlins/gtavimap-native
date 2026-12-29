@@ -512,17 +512,65 @@ fn fresh_job_during_trial_switches_job() {
 
 #[test]
 fn helper_math_covers_rings_gain_and_driving_compensation() {
-    let (x0, y0) = trial_offset(0);
-    let (x1, y1) = trial_offset(1);
-    assert!((x0 + x1).abs() < 1e-4 && (y0 + y1).abs() < 1e-4, "opposite first");
-    let (x8, y8) = trial_offset(8);
-    assert!((x8.hypot(y8) - 28.0).abs() < 1e-4, "second ring is 28 m");
+    // Eastbound road -> perpendicular probes are north (+Y) and south (-Y).
+    let perp = end_perp_dir(&[(0.0, 0.0), (100.0, 0.0)]);
+    assert!(perp.0.abs() < 1e-4 && (perp.1 - 1.0).abs() < 1e-4);
+
+    // Tiny end stub (< 5 m) is skipped in favor of the main approach segment.
+    let perp_stub = end_perp_dir(&[(0.0, 0.0), (100.0, 0.0), (100.0, 1.0)]);
+    assert!(perp_stub.0.abs() < 0.05 && perp_stub.1 > 0.99);
+
+    // Degenerate/empty polylines fall back cleanly to +X/-X.
+    assert_eq!(end_perp_dir(&[]), (1.0, 0.0));
+    assert_eq!(end_perp_dir(&[(5.0, 5.0), (5.0, 5.0)]), (1.0, 0.0));
+
+    let (x0, y0) = trial_offset(0, perp);
+    let (x1, y1) = trial_offset(1, perp);
+    assert!((x0 + x1).abs() < 1e-4 && (y0 + y1).abs() < 1e-4, "opposite sides first");
+    assert!((x0.hypot(y0) - 16.0).abs() < 1e-4, "first ring is 16 m");
+    let (x2, y2) = trial_offset(2, perp);
+    assert!((x2.hypot(y2) - 30.0).abs() < 1e-4, "second ring is 30 m");
 
     assert!(is_meaningful_gain(600.0, 60.0));
     assert!(!is_meaningful_gain(600.0, 59.0));
     assert!(!is_meaningful_gain(1000.0, 99.0));
     assert!(is_meaningful_gain(1000.0, 100.0));
+    // Long routes cap the required gain at K_MAX_MIN_GAIN (180 m).
+    assert!(!is_meaningful_gain(5000.0, 179.0));
+    assert!(is_meaningful_gain(5000.0, 180.0));
+    assert!(!is_meaningful_gain(f32::NAN, 200.0));
+    assert!(!is_meaningful_gain(1000.0, f32::NAN));
 
     assert_eq!(effective_trial_baseline(true, 1000.0, 1000.0, 820.0), 820.0);
     assert_eq!(effective_trial_baseline(false, 950.0, 1000.0, 900.0), 850.0);
+}
+
+#[test]
+fn perpendicular_probes_orient_across_baseline_end_heading() {
+    let mut p = Planner::new();
+    let mut h = FakeHost::new();
+    h.now_ms = 1000;
+    h.cfg = Some(true);
+    h.fresh_job = Some("job_dir".into());
+    p.step(&mut h);
+
+    // Approach heading east along +X to pin at (100, 0) -> trial 0 probes +16 Y, trial 1 probes -16 Y.
+    h.now_ms = 1100;
+    h.pin = Some(pt(100.0, 0.0));
+    h.slot0 = Some(FakeRoute {
+        len: 1000.0,
+        count: 2,
+        end: pt(100.0, 0.0),
+        points: vec![(0.0, 0.0), (100.0, 0.0)],
+    });
+    h.reset_events();
+    p.step(&mut h);
+    let pos0 = h.helper_pos.expect("trial 0 helper");
+    assert!((pos0.x - 100.0).abs() < 1e-3 && (pos0.y - 16.0).abs() < 1e-3);
+
+    h.now_ms = 1200;
+    h.trial = Some(route(990.0, pt(100.0, 0.0)));
+    p.step(&mut h);
+    let pos1 = h.helper_pos.expect("trial 1 helper");
+    assert!((pos1.x - 100.0).abs() < 1e-3 && (pos1.y + 16.0).abs() < 1e-3);
 }

@@ -2,15 +2,17 @@
 
 use crate::Point;
 
-const K_RINGS: [f32; 2] = [14.0, 28.0];
-const K_DIRECTIONS: usize = 8;
+const K_RINGS: [f32; 2] = [16.0, 30.0];
+const K_DIRECTIONS: usize = 2;
 const K_TRIALS: usize = K_DIRECTIONS * K_RINGS.len();
 const K_END_SLACK: f32 = 30.0;
 const K_MIN_GAIN: f32 = 60.0;
+const K_MAX_MIN_GAIN: f32 = 180.0;
 const K_MIN_GAIN_SHARE: f32 = 0.10;
 const K_TOO_SHORT: f32 = 150.0;
 const K_CLEAR_GAIN: f32 = 0.25;
 const K_TRIAL_MS: u64 = 2500;
+const K_HEADING_LOOKBACK_M: f32 = 5.0;
 
 #[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -63,6 +65,7 @@ struct TrialSearch {
     baseline_len: f32,
     baseline_end_dist: f32,
     slot0_start: f32,
+    perp_dir: (f32, f32),
     best: Option<BestTrial>,
     trial: usize,
     trial_began: u64,
@@ -252,7 +255,7 @@ impl Planner {
                             let mut points = Vec::new();
                             host.read_route_points(Slot::Trial, &mut points);
                             s.best = Some(BestTrial {
-                                point: self.trial_point(s.trial),
+                                point: self.trial_point(s.trial, s.perp_dir),
                                 len,
                                 gain: trial_gain,
                                 points,
@@ -336,8 +339,8 @@ impl Planner {
         self.last_export_ms = now;
     }
 
-    fn trial_point(&self, trial: usize) -> Point {
-        let (dx, dy) = trial_offset(trial);
+    fn trial_point(&self, trial: usize, perp_dir: (f32, f32)) -> Point {
+        let (dx, dy) = trial_offset(trial, perp_dir);
         Point {
             x: self.pin.x + dx,
             y: self.pin.y + dy,
@@ -401,6 +404,7 @@ impl Planner {
             baseline_len,
             baseline_end_dist: (end.x - self.pin.x).hypot(end.y - self.pin.y),
             slot0_start,
+            perp_dir: end_perp_dir(&self.scratch_pts),
             best: None,
             trial: 0,
             trial_began: now,
@@ -416,7 +420,7 @@ impl Planner {
         now: u64,
         game_fastest: bool,
     ) {
-        host.move_helper(self.trial_point(s.trial));
+        host.move_helper(self.trial_point(s.trial, s.perp_dir));
         if self.try_ask_trial(host, true) {
             s.trial_began = now;
             self.phase = Phase::Trial(s);
@@ -465,11 +469,37 @@ impl Planner {
     }
 }
 
-fn trial_offset(trial: usize) -> (f32, f32) {
-    const ORDER: [usize; K_DIRECTIONS] = [0, 4, 2, 6, 1, 5, 3, 7];
+/// Unit vector perpendicular (+90 deg) to the road heading at the end of `points`.
+/// Walks back until a point at least `K_HEADING_LOOKBACK_M` away avoids stub jitter;
+/// falls back to `(1.0, 0.0)` when the polyline is empty or degenerate.
+fn end_perp_dir(points: &[(f32, f32)]) -> (f32, f32) {
+    let Some(&(lx, ly)) = points.last() else {
+        return (1.0, 0.0);
+    };
+    let mut best = (0.0f32, 0.0f32, 0.0f32);
+    for &(px, py) in points[..points.len() - 1].iter().rev().take(16) {
+        let dx = lx - px;
+        let dy = ly - py;
+        let mag = dx.hypot(dy);
+        if mag.is_finite() && mag > best.2 {
+            best = (dx, dy, mag);
+            if mag >= K_HEADING_LOOKBACK_M {
+                break;
+            }
+        }
+    }
+    if best.2 > 0.5 && best.2.is_finite() {
+        (-best.1 / best.2, best.0 / best.2)
+    } else {
+        (1.0, 0.0)
+    }
+}
+
+fn trial_offset(trial: usize, perp_dir: (f32, f32)) -> (f32, f32) {
+    const SIGNS: [f32; K_DIRECTIONS] = [1.0, -1.0];
     let ring = K_RINGS[trial / K_DIRECTIONS];
-    let angle = std::f32::consts::TAU * (ORDER[trial % K_DIRECTIONS] as f32) / (K_DIRECTIONS as f32);
-    (ring * angle.cos(), ring * angle.sin())
+    let sign = SIGNS[trial % K_DIRECTIONS];
+    (perp_dir.0 * ring * sign, perp_dir.1 * ring * sign)
 }
 
 fn effective_trial_baseline(
@@ -486,7 +516,11 @@ fn effective_trial_baseline(
 }
 
 fn is_meaningful_gain(baseline_len: f32, gain: f32) -> bool {
-    baseline_len > 0.0 && gain >= K_MIN_GAIN && gain >= baseline_len * K_MIN_GAIN_SHARE
+    if !baseline_len.is_finite() || baseline_len <= 0.0 || !gain.is_finite() {
+        return false;
+    }
+    let required = (baseline_len * K_MIN_GAIN_SHARE).clamp(K_MIN_GAIN, K_MAX_MIN_GAIN);
+    gain >= required
 }
 
 #[cfg(test)]
