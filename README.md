@@ -45,7 +45,7 @@ On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 M
 1. Double-click anywhere on the map to drop a waypoint in both GTAVIMap and the live game.
 2. Press `Delete` to clear it in both. Setting a destination inside the game updates the pin here too.
 3. While you're in a vehicle, GTAVIMap draws a live route to your pin.
-4. Click `Fastest GPS` to switch between `Fastest GPS` (default) and `Fastest off`. `Fastest GPS` plans by travel time, respects one-way streets, and aims for the better side of your pin when that saves enough distance. Auto Drive and RydeMe stay on the correct side either way: Auto Drive follows the live route, and `Fastest off` leaves the game's own legal routing in place.
+4. Click `Fastest GPS` to switch between `Fastest GPS` (default) and `Fastest off`. `Fastest GPS` plans by travel time (with shortest-distance fallback on short <1 km trips), allows one-way shortcuts, and probes perpendicular sides of your pin when that saves enough distance. RydeMe stays completely untouched on its own GPS slot either way; click `Fastest off` if you want vanilla legal routing for Auto Drive.
 5. Using `x3GPS`? GTAVIMap detects it automatically, skips installing `gtavimap_route.asi`, and falls back to VISE waypoints so the two never conflict.
 
 ## Randy's Wish List live radar

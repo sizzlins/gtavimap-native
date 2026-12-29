@@ -257,7 +257,7 @@ fn tip_content(step: u8) -> (&'static str, &'static str) {
         ),
         TIP_FASTEST_GPS => (
             "Fastest GPS — Live Game Routing (3/4)",
-            "GTAVIMap draws a live route to your pin. Click Fastest GPS to switch between the legal route (default) and the game's own routing. Auto Drive and RydeMe stay on the correct side either way. Click card for next tip.",
+            "GTAVIMap draws a live route to your pin. Click Fastest GPS to switch between fastest routing (wrong-way shortcuts + perpendicular better-side search, default) and vanilla GPS. RydeMe stays untouched either way. Click card for next tip.",
         ),
         TIP_STAR => (
             "Star GTAVIMap on GitHub (4/4)",
@@ -1357,7 +1357,7 @@ impl AppState {
         self.invalidate();
     }
 
-    /// Toggle the live legal route, writing the plugin config.
+    /// Toggle the live fastest route, writing the plugin config.
     fn toggle_fastest_game_gps(&mut self) {
         self.progress.fastest_game_gps = !self.progress.fastest_game_gps;
         let write_res = self.live.write_fastest_gps_setting(self.progress.fastest_game_gps);
@@ -1370,7 +1370,7 @@ impl AppState {
                 "Fastest GPS needs gtavimap_route.asi in your runner's plugins or mods folder".into()
             }
             Ok(()) if self.progress.fastest_game_gps => {
-                "Fastest GPS on: legal route by travel time (one-way streets respected)".into()
+                "Fastest GPS on: travel-time route with wrong-way shortcuts (RydeMe untouched)".into()
             }
             Ok(()) => {
                 "Fastest GPS off: in-game map uses vanilla routing (app keeps the route)".into()
