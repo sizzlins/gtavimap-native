@@ -2339,13 +2339,13 @@ impl AppState {
         }
         self.progress.offline_mode = offline;
         self.client.set_offline(offline);
+        self.tiles.clear_failed();
         if offline {
             if let Some(ref pc) = self.precache {
                 pc.cancel();
             }
             self.loading_msg = "Offline mode: ON (all network requests blocked)".into();
         } else {
-            self.tiles.clear_failed();
             self.screenshots.clear_failed();
             self.loading_msg = "Offline mode: OFF (network requests enabled)".into();
         }
