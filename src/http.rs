@@ -2,6 +2,8 @@
 
 use crate::to_wide;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::Mutex;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::*;
 
@@ -39,45 +41,97 @@ fn resolve_redirect(current_host: &str, location: &str) -> Option<(String, Strin
 }
 
 /// Reusable WinHTTP session (thread-safe per Microsoft WinHTTP docs).
+/// When offline mode is enabled, no WinHTTP session is opened and every request
+/// fails immediately without touching the network stack.
 pub struct HttpClient {
-    session: *mut core::ffi::c_void,
+    session: AtomicPtr<core::ffi::c_void>,
+    init_lock: Mutex<()>,
+    offline: AtomicBool,
 }
 
 unsafe impl Send for HttpClient {}
 unsafe impl Sync for HttpClient {}
 
+fn open_winhttp_session() -> Result<*mut core::ffi::c_void, String> {
+    let agent = to_wide("GTAVIMap-Native/0.1");
+    let session = unsafe {
+        WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            ptr::null(),
+            ptr::null(),
+            0,
+        )
+    };
+    if session.is_null() {
+        return Err("WinHttpOpen failed".into());
+    }
+    unsafe {
+        // Reasonable timeouts: resolve 5s, connect 6s, send 8s, receive 12s
+        WinHttpSetTimeouts(session, 5_000, 6_000, 8_000, 12_000);
+    }
+    Ok(session)
+}
+
 impl HttpClient {
+    #[cfg(test)]
     pub fn new() -> Result<Self, String> {
-        let agent = to_wide("GTAVIMap-Native/0.1");
-        let session = unsafe {
-            WinHttpOpen(
-                agent.as_ptr(),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                ptr::null(),
-                ptr::null(),
-                0,
-            )
+        Self::with_offline(false)
+    }
+
+    pub fn with_offline(offline: bool) -> Result<Self, String> {
+        let session = if offline {
+            ptr::null_mut()
+        } else {
+            open_winhttp_session()?
         };
-        if session.is_null() {
-            return Err("WinHttpOpen failed".into());
+        Ok(Self {
+            session: AtomicPtr::new(session),
+            init_lock: Mutex::new(()),
+            offline: AtomicBool::new(offline),
+        })
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.offline.load(Ordering::Acquire)
+    }
+
+    pub fn set_offline(&self, offline: bool) {
+        self.offline.store(offline, Ordering::Release);
+    }
+
+    fn ensure_session(&self) -> Result<*mut core::ffi::c_void, String> {
+        let existing = self.session.load(Ordering::Acquire);
+        if !existing.is_null() {
+            return Ok(existing);
         }
-        unsafe {
-            // Reasonable timeouts: resolve 5s, connect 6s, send 8s, receive 12s
-            WinHttpSetTimeouts(session, 5_000, 6_000, 8_000, 12_000);
+        let _guard = self.init_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let existing = self.session.load(Ordering::Acquire);
+        if !existing.is_null() {
+            return Ok(existing);
         }
-        Ok(Self { session })
+        let opened = open_winhttp_session()?;
+        self.session.store(opened, Ordering::Release);
+        Ok(opened)
     }
 
     /// Perform an HTTPS GET to `https://{host}{path}` and return the body bytes.
     pub fn get_https(&self, host: &str, path: &str) -> Result<Vec<u8>, String> {
+        if self.is_offline() {
+            return Err("offline mode".into());
+        }
+        let session = self.ensure_session()?;
         let mut host = host.to_string();
         let mut path = path.to_string();
         for hop in 0..=MAX_REDIRECTS {
+            if self.is_offline() {
+                return Err("offline mode".into());
+            }
             let host_w = to_wide(&host);
             let path_w = to_wide(&path);
             let verb_w = to_wide("GET");
 
-            let conn = unsafe { WinHttpConnect(self.session, host_w.as_ptr(), 443, 0) };
+            let conn = unsafe { WinHttpConnect(session, host_w.as_ptr(), 443, 0) };
             if conn.is_null() {
                 return Err(format!("WinHttpConnect failed for {host}"));
             }
@@ -251,8 +305,9 @@ impl HttpClient {
 
 impl Drop for HttpClient {
     fn drop(&mut self) {
-        if !self.session.is_null() {
-            unsafe { WinHttpCloseHandle(self.session) };
+        let session = *self.session.get_mut();
+        if !session.is_null() {
+            unsafe { WinHttpCloseHandle(session) };
         }
     }
 }
@@ -275,6 +330,22 @@ mod tests {
         let client = HttpClient::new().expect("WinHTTP session opens");
         let err = client.get_https("", "/").unwrap_err();
         assert!(err.contains("WinHttpConnect") || err.contains("WinHttpOpen"), "{err}");
+    }
+
+    #[test]
+    fn offline_client_skips_winhttp_and_blocks_requests() {
+        let client = HttpClient::with_offline(true).expect("offline client initializes");
+        assert!(client.is_offline());
+        assert!(client.session.load(Ordering::Acquire).is_null());
+        let err = client.get_https("example.com", "/").unwrap_err();
+        assert_eq!(err, "offline mode");
+        assert!(client.session.load(Ordering::Acquire).is_null());
+
+        client.set_offline(false);
+        assert!(!client.is_offline());
+        let err = client.get_https("", "/").unwrap_err();
+        assert!(err.contains("WinHttpConnect") || err.contains("WinHttpOpen"), "{err}");
+        assert!(!client.session.load(Ordering::Acquire).is_null());
     }
 
     #[test]

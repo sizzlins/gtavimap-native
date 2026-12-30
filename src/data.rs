@@ -350,6 +350,9 @@ pub struct UserProgress {
     /// Unix-ms cutoff for ignoring an untouched pre-rollback `gtavimap_sync.json` offline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mod_done_ignore_before_ms: Option<u64>,
+    /// Block all outbound network requests and keep cached tiles/data on disk.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub offline_mode: bool,
 }
 
 /// Canonical Randy's Wish List vehicle table: `(model_name, display_name, mm3_64_hash)`.
@@ -440,6 +443,7 @@ impl Default for UserProgress {
             skipped_update: None,
             last_save_pct: None,
             mod_done_ignore_before_ms: None,
+            offline_mode: false,
         }
     }
 }

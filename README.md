@@ -89,6 +89,14 @@ On disk, the exe is 2.3 MB. A fresh cache is 5.6 MB; a used cache measured 229 M
 - `gtavimap_sync.luau` runs in VISE `scripts\` to report live robbery/stunt/gang stats, owned unique weapons, fallback camera yaw, in-game waypoint position, and nearby Randy's Wish List cars (with in-game gold highlights) to `scripts\.data\gtavimap_sync.json`.
 - Older drag-and-drop installs of `gtavimap_waypoint.luau` stay idle once `gtavimap_route.asi` is present, so nothing double-fires. Outdated `gtavimap_sync.luau` / `gtavimap_route.asi` update in place, keeping a `.bak` copy of the previous sync script.
 
+## Offline mode
+
+GTAVIMap can run with zero outbound network connections once its cache is populated (live tracking, save sync, Fastest GPS, and waypoints are all local):
+
+1. While online, right-click `Refresh` and choose **Download Day/Night map for offline (z8-14, ~45 MB)** to pre-cache the entire map at street level into `cache\tiles\` (zooming past 14 upscales the cached `z=14` tiles automatically).
+2. Enable **Offline mode** from the `Refresh` right-click menu (persisted as `"offline_mode": true` in `progress.json`), or force it per session with `GTAVIMAP_OFFLINE=1` or `--offline`.
+3. In offline mode, GTAVIMap never opens a WinHTTP session, skips update checks and 24 h refreshes, and skips startup cache pruning so your `cache\tiles\` and `cache\screenshots\` folders stay intact.
+
 ## Updates
 
 1. On launch, GTAVIMap checks GitHub for a newer release in the background.

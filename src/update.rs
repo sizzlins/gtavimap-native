@@ -139,7 +139,7 @@ pub fn check_and_stage(
     current_version: &str,
     skipped_version: Option<&str>,
 ) -> Result<(Option<String>, Option<ReleaseAsset>), String> {
-    if updates_disabled() {
+    if updates_disabled() || http.is_offline() {
         return Ok((None, None));
     }
     discard_staged(current_exe);
