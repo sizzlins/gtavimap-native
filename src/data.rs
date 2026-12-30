@@ -350,6 +350,9 @@ pub struct UserProgress {
     /// Unix-ms cutoff for ignoring an untouched pre-rollback `gtavimap_sync.json` offline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mod_done_ignore_before_ms: Option<u64>,
+    /// Block all outbound network requests and keep cached tiles/data on disk.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub offline_mode: bool,
 }
 
 /// Canonical Randy's Wish List vehicle table: `(model_name, display_name, mm3_64_hash)`.
@@ -440,6 +443,7 @@ impl Default for UserProgress {
             skipped_update: None,
             last_save_pct: None,
             mod_done_ignore_before_ms: None,
+            offline_mode: false,
         }
     }
 }
@@ -625,18 +629,20 @@ pub(crate) fn is_own_tmp_file(path: &Path) -> bool {
         .is_some_and(|n| n.ends_with(".tmp") && n.contains(&tag))
 }
 
-pub(crate) fn write_cache_atomic(path: &Path, bytes: &[u8]) {
+pub(crate) fn write_cache_atomic(path: &Path, bytes: &[u8]) -> bool {
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
     }
     let tmp = unique_tmp_path(path);
     if fs::write(&tmp, bytes).is_ok() {
-        if fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(&tmp);
+        if fs::rename(&tmp, path).is_ok() {
+            return true;
         }
-    } else {
-        let _ = fs::remove_file(&tmp);
     }
+    let _ = fs::remove_file(&tmp);
+    false
 }
 
 fn fetch_or_cache_json<T: serde::de::DeserializeOwned>(

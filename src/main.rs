@@ -68,6 +68,7 @@ const WM_SAVE_SYNC: u32 = WM_APP + 3;
 const WM_BRIDGE_READY: u32 = WM_APP + 4;
 const WM_UPDATE_READY: u32 = WM_APP + 5;
 const WM_MOD_INSTALL_DONE: u32 = WM_APP + 6;
+const WM_PRECACHE_PROGRESS: u32 = WM_APP + 7;
 const IDT_LIVE_POLL: usize = 1;
 
 const IDC_SEARCH_EDIT: isize = 101;
@@ -205,6 +206,9 @@ const MENU_PRESET_UNDO: usize = 2;
 const MENU_PRESET_LOAD_BASE: usize = 100;
 const MENU_PRESET_OVERWRITE_BASE: usize = 200;
 const MENU_PRESET_DELETE_BASE: usize = 300;
+const MENU_REFRESH_NOW: usize = 1;
+const MENU_REFRESH_OFFLINE: usize = 2;
+const MENU_REFRESH_PRECACHE: usize = 3;
 
 /// Result handed from a background save-sync thread to the UI thread.
 struct PendingSaveSync {
@@ -374,6 +378,48 @@ enum ClickAction {
         font: HFONT,
         scale: f32,
     },
+    RefreshMenu {
+        x: i32,
+        y: i32,
+        offline: bool,
+        offline_forced: bool,
+        night_mode: bool,
+        precache: Option<tiles::PrecacheStatus>,
+    },
+}
+
+fn resolve_offline_forced(env_val: Option<&std::ffi::OsStr>, args: &[String]) -> bool {
+    env_val.is_some_and(|v| !v.is_empty() && v != "0") || args.iter().any(|a| a == "--offline")
+}
+
+fn precache_status_message(st: tiles::PrecacheStatus) -> String {
+    let style = if st.night { "Night" } else { "Day" };
+    if st.running {
+        format!(
+            "Caching {style} map (z8-{}): {}/{} ({} downloaded)...",
+            tiles::PRECACHE_MAX_ZOOM,
+            st.done,
+            st.total,
+            st.downloaded
+        )
+    } else if st.cancelled {
+        format!(
+            "Offline {style} map download cancelled ({}/{} checked, {} downloaded)",
+            st.done, st.total, st.downloaded
+        )
+    } else if st.failed == 0 {
+        format!(
+            "Offline {style} map ready (z8-{}: {} tiles cached)",
+            tiles::PRECACHE_MAX_ZOOM,
+            st.total
+        )
+    } else {
+        let ok = st.done.saturating_sub(st.failed);
+        format!(
+            "Offline {style} map cached ({ok}/{} tiles; {} failed)",
+            st.total, st.failed
+        )
+    }
 }
 
 fn compass_target(
@@ -919,8 +965,10 @@ struct AppState {
     edit_bg_brush: HBRUSH,
 
     client: Arc<HttpClient>,
+    offline_forced: bool,
     tiles: TileManager,
     screenshots: ScreenshotCache,
+    precache: Option<tiles::TilePrecache>,
     data: MapData,
     pending_data: Arc<Mutex<Option<Result<MapData, String>>>>,
     /// Whether the in-flight data load was a Refresh; the save bridge rebuild
@@ -1188,7 +1236,20 @@ impl AppState {
             BtnRect { id: BTN_PRESETS, x: x_pre, y: t.btn1_y, w: w_pre, h: t.btn_h, label: "Presets \u{25BE}" },
             BtnRect { id: BTN_HIDE_FOUND, x: pad, y: t.btn2_y, w: bw, h: t.btn_h, label: if self.progress.hide_collected { "Show Found" } else { "Hide Found" } },
             BtnRect { id: BTN_DAY_NIGHT, x: pad + bw + gap, y: t.btn2_y, w: bw, h: t.btn_h, label: if self.progress.night_mode { "Day Map" } else { "Night Map" } },
-            BtnRect { id: BTN_REFRESH, x: pad + (bw + gap) * 2, y: t.btn2_y, w: bw, h: t.btn_h, label: "Refresh" },
+            BtnRect {
+                id: BTN_REFRESH,
+                x: pad + (bw + gap) * 2,
+                y: t.btn2_y,
+                w: bw,
+                h: t.btn_h,
+                label: if self.precache_running() {
+                    "Caching..."
+                } else if self.is_offline() {
+                    "Offline \u{25BE}"
+                } else {
+                    "Refresh"
+                },
+            },
         ]
     }
 
@@ -2244,7 +2305,110 @@ impl AppState {
         (content_h - visible_h).max(0)
     }
 
+    fn is_offline(&self) -> bool {
+        self.offline_forced || self.progress.offline_mode
+    }
+
+    fn precache_status(&self) -> Option<tiles::PrecacheStatus> {
+        self.precache.as_ref().map(|p| p.status())
+    }
+
+    fn precache_running(&self) -> bool {
+        self.precache_status().is_some_and(|s| s.running)
+    }
+
+    fn refresh_menu_action(&self, b: BtnRect) -> ClickAction {
+        ClickAction::RefreshMenu {
+            x: b.x,
+            y: b.y + b.h,
+            offline: self.is_offline(),
+            offline_forced: self.offline_forced,
+            night_mode: self.progress.night_mode,
+            precache: self.precache_status().filter(|s| s.running),
+        }
+    }
+
+    fn set_offline_mode(&mut self, offline: bool) {
+        if self.offline_forced {
+            self.loading_msg = "Offline mode is forced by --offline / GTAVIMAP_OFFLINE".into();
+            self.invalidate();
+            return;
+        }
+        if self.progress.offline_mode == offline {
+            return;
+        }
+        self.progress.offline_mode = offline;
+        self.client.set_offline(offline);
+        self.tiles.clear_failed();
+        if offline {
+            if let Some(ref pc) = self.precache {
+                pc.cancel();
+            }
+            self.loading_msg = "Offline mode: ON (all network requests blocked)".into();
+        } else {
+            self.screenshots.clear_failed();
+            self.loading_msg = "Offline mode: OFF (network requests enabled)".into();
+        }
+        self.save_progress();
+        self.invalidate();
+    }
+
+    fn start_tile_precache(&mut self) {
+        if self.is_offline() {
+            self.loading_msg = "Turn off Offline mode before downloading tiles".into();
+            self.invalidate();
+            return;
+        }
+        if self.precache_running() {
+            return;
+        }
+        if self.data.markers.is_empty() && !self.data_load_in_flight {
+            self.start_data_load(false);
+        } else if !self.bridge_init_in_flight
+            && self
+                .save_crypto
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        {
+            self.start_save_bridge_init();
+        }
+        let pc = tiles::TilePrecache::start(
+            Arc::clone(&self.client),
+            self.exe_dir.join("cache").join("tiles"),
+            self.progress.night_mode,
+            self.hwnd as isize,
+            WM_PRECACHE_PROGRESS,
+        );
+        let st = pc.status();
+        self.precache = Some(pc);
+        self.loading_msg = precache_status_message(st);
+        self.invalidate();
+    }
+
+    fn cancel_tile_precache(&mut self) {
+        if let Some(ref pc) = self.precache {
+            pc.cancel();
+            self.loading_msg = "Cancelling offline map download...".into();
+            self.invalidate();
+        }
+    }
+
+    fn apply_precache_progress(&mut self) {
+        let Some(st) = self.precache_status() else { return };
+        self.loading_msg = precache_status_message(st);
+        if !st.running {
+            self.precache = None;
+        }
+        self.invalidate();
+    }
+
     fn start_data_load(&mut self, force_refresh: bool) {
+        if force_refresh && self.is_offline() {
+            self.loading_msg = "Offline mode: using cached data (click Offline to go online)".into();
+            self.invalidate();
+            return;
+        }
         if self.data_load_in_flight {
             self.loading_msg = "Data load already in progress...".into();
             return;
@@ -2273,6 +2437,9 @@ impl AppState {
     /// open. The reload is non-forced (fresh files are reused, stale ones are
     /// re-fetched) and waits while a load is running or the map is being dragged.
     fn auto_refresh_due(&self, now: Instant) -> bool {
+        if self.is_offline() {
+            return false;
+        }
         let Some(loaded) = self.data_loaded_at else {
             return false;
         };
@@ -3100,6 +3267,15 @@ impl AppState {
 
         let sw = self.sidebar_w();
         if x < sw {
+            if right_click {
+                if let Some(b) = self
+                    .sidebar_buttons()
+                    .into_iter()
+                    .find(|b| b.id == BTN_REFRESH && hit_rect(*b, x, y))
+                {
+                    return self.refresh_menu_action(b);
+                }
+            }
             if !right_click {
                 if self.search_clear_rect().is_some_and(|b| hit_rect(b, x, y)) {
                     self.clear_search();
@@ -3150,7 +3326,12 @@ impl AppState {
                                 }
                             }
                             BTN_DAY_NIGHT => self.progress.night_mode = !self.progress.night_mode,
-                            BTN_REFRESH => self.start_data_load(true),
+                            BTN_REFRESH => {
+                                if self.is_offline() || self.precache_running() {
+                                    return self.refresh_menu_action(b);
+                                }
+                                self.start_data_load(true);
+                            }
                             _ => {}
                         }
                         self.save_progress();
@@ -3560,7 +3741,8 @@ impl AppState {
         // Action buttons
         for b in self.sidebar_buttons() {
             let active = (b.id == BTN_HIDE_FOUND && self.progress.hide_collected)
-                || (b.id == BTN_DAY_NIGHT && self.progress.night_mode);
+                || (b.id == BTN_DAY_NIGHT && self.progress.night_mode)
+                || (b.id == BTN_REFRESH && (self.is_offline() || self.precache_running()));
             draw_button(hdc, b, active, self.font_small);
         }
 
@@ -4885,6 +5067,62 @@ unsafe fn run_click_action(hwnd: HWND, cell: &RefCell<AppState>, action: ClickAc
                 }
             }
         }
+        ClickAction::RefreshMenu {
+            x,
+            y,
+            offline,
+            offline_forced,
+            night_mode,
+            precache,
+        } => {
+            let mut pt = POINT { x, y };
+            ClientToScreen(hwnd, &mut pt);
+            let menu = CreatePopupMenu();
+            let refresh_txt = to_wide("Refresh datasets now");
+            let refresh_flags = MF_STRING | if offline { MF_DISABLED | MF_GRAYED } else { 0 };
+            AppendMenuW(menu, refresh_flags, MENU_REFRESH_NOW, refresh_txt.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+            let offline_txt = to_wide(if offline_forced {
+                "Offline mode (CLI/env)"
+            } else {
+                "Offline mode"
+            });
+            let offline_flags = MF_STRING
+                | if offline { MF_CHECKED } else { MF_UNCHECKED }
+                | if offline_forced { MF_DISABLED | MF_GRAYED } else { 0 };
+            AppendMenuW(menu, offline_flags, MENU_REFRESH_OFFLINE, offline_txt.as_ptr());
+            let style = if night_mode { "Night" } else { "Day" };
+            let precache_label = if let Some(st) = precache {
+                format!("Cancel offline map download ({}/{})", st.done, st.total)
+            } else {
+                format!(
+                    "Download {style} map for offline (z8-{}, ~45 MB)",
+                    tiles::PRECACHE_MAX_ZOOM
+                )
+            };
+            let precache_txt = to_wide(&precache_label);
+            let precache_flags =
+                MF_STRING | if offline && precache.is_none() { MF_DISABLED | MF_GRAYED } else { 0 };
+            AppendMenuW(menu, precache_flags, MENU_REFRESH_PRECACHE, precache_txt.as_ptr());
+            let picked =
+                TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, ptr::null())
+                    as usize;
+            DestroyMenu(menu);
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                match picked {
+                    MENU_REFRESH_NOW => state.start_data_load(true),
+                    MENU_REFRESH_OFFLINE => state.set_offline_mode(!offline),
+                    MENU_REFRESH_PRECACHE => {
+                        if precache.is_some() {
+                            state.cancel_tile_precache();
+                        } else {
+                            state.start_tile_precache();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -5071,6 +5309,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         }
                     }
                     state.save_progress();
+                    if let Some(ref pc) = state.precache {
+                        pc.cancel();
+                    }
                     state.tiles.shutdown();
                     state.screenshots.shutdown();
                     if !state.wishlist_hwnd.is_null() {
@@ -5160,6 +5401,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_MOD_INSTALL_DONE => {
             state.apply_mod_install_done();
+            0
+        }
+        WM_PRECACHE_PROGRESS => {
+            state.apply_precache_progress();
             0
         }
         WM_TIMER => {
@@ -5773,7 +6018,11 @@ fn main() {
     icons::set_new_icons(progress.new_icons);
     icons::set_found_icon_style(progress.found_icon_style);
 
-    let client = Arc::new(HttpClient::new().expect("WinHTTP init failed"));
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    let offline_forced =
+        resolve_offline_forced(std::env::var_os("GTAVIMAP_OFFLINE").as_deref(), &cli_args);
+    let startup_offline = offline_forced || progress.offline_mode;
+    let client = Arc::new(HttpClient::with_offline(startup_offline).expect("WinHTTP init failed"));
 
     let class_name = to_wide("GTAVIMapNativeClass");
     let title = to_wide(concat!("GTA VI Collectible Tracker v", env!("CARGO_PKG_VERSION")));
@@ -5890,12 +6139,14 @@ fn main() {
         exe_dir.join("cache").join("tiles"),
         hwnd as isize,
         WM_TILE_READY,
+        !startup_offline,
     );
     let screenshots = ScreenshotCache::new(
         Arc::clone(&client),
         exe_dir.join("cache").join("screenshots"),
         hwnd as isize,
         WM_TILE_READY,
+        !startup_offline,
     );
 
     let wl_cls = to_wide("GTAVIMapWishlistPopup");
@@ -5952,8 +6203,10 @@ fn main() {
         font_small,
         edit_bg_brush,
         client: Arc::clone(&client),
+        offline_forced,
         tiles,
         screenshots,
+        precache: None,
         data: MapData::default(),
         pending_data: Arc::new(Mutex::new(None)),
         data_force_refresh: false,
@@ -6096,30 +6349,34 @@ fn main() {
         let update_slot_thread = Arc::clone(&update_slot);
         let route_asi_slot_thread = Arc::clone(&route_asi_slot);
         let update_client = Arc::clone(&client);
-        if let Ok(exe_path) = std::env::current_exe() {
-            let version = env!("CARGO_PKG_VERSION").to_string();
-            let hwnd_val = hwnd as isize;
-            std::thread::spawn(move || {
-                if let Ok((tag, route_asi)) = update::check_and_stage(
-                    &update_client,
-                    &exe_path,
-                    &version,
-                    startup_skipped_update.as_deref(),
-                ) {
-                    let mut notify = false;
-                    if let Some(tag) = tag {
-                        *update_slot_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(tag);
-                        notify = true;
+        if !startup_offline {
+            if let Ok(exe_path) = std::env::current_exe() {
+                let version = env!("CARGO_PKG_VERSION").to_string();
+                let hwnd_val = hwnd as isize;
+                std::thread::spawn(move || {
+                    if let Ok((tag, route_asi)) = update::check_and_stage(
+                        &update_client,
+                        &exe_path,
+                        &version,
+                        startup_skipped_update.as_deref(),
+                    ) {
+                        let mut notify = false;
+                        if let Some(tag) = tag {
+                            *update_slot_thread.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(tag);
+                            notify = true;
+                        }
+                        if let Some(asi) = route_asi {
+                            *route_asi_slot_thread.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(asi);
+                            notify = true;
+                        }
+                        if notify {
+                            PostMessageW(hwnd_val as HWND, WM_UPDATE_READY, 0, 0);
+                        }
                     }
-                    if let Some(asi) = route_asi {
-                        *route_asi_slot_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(asi);
-                        notify = true;
-                    }
-                    if notify {
-                        PostMessageW(hwnd_val as HWND, WM_UPDATE_READY, 0, 0);
-                    }
-                }
-            });
+                });
+            }
         }
         // ~60 Hz logic/telemetry poll; live-follow frames are paced in the present loop below.
         SetTimer(hwnd, IDT_LIVE_POLL, 16, None);
@@ -6794,8 +7051,10 @@ mod state_tests {
             font_small: std::ptr::null_mut(),
             edit_bg_brush: std::ptr::null_mut(),
             client,
+            offline_forced: false,
             tiles,
             screenshots,
+            precache: None,
             data: MapData::default(),
             pending_data: Arc::new(Mutex::new(None)),
             data_force_refresh: false,
@@ -8673,6 +8932,44 @@ mod state_tests {
         let loaded = st.data_loaded_at.expect("load time recorded");
         assert!(!st.auto_refresh_due(loaded + CACHE_TTL - Duration::from_secs(1)));
         assert!(st.auto_refresh_due(loaded + CACHE_TTL));
+        st.set_offline_mode(true);
+        assert!(!st.auto_refresh_due(loaded + CACHE_TTL), "offline mode suppresses auto refresh");
+        st.tiles.shutdown();
+        let _ = std::fs::remove_dir_all(&st.exe_dir);
+    }
+
+    #[test]
+    fn offline_mode_cli_env_ui_and_refresh_menu() {
+        assert!(!resolve_offline_forced(None, &[]));
+        assert!(!resolve_offline_forced(Some(std::ffi::OsStr::new("0")), &[]));
+        assert!(!resolve_offline_forced(Some(std::ffi::OsStr::new("")), &[]));
+        assert!(resolve_offline_forced(Some(std::ffi::OsStr::new("1")), &[]));
+        assert!(resolve_offline_forced(None, &["--offline".into()]));
+
+        let mut st = test_state("offline_ui");
+        let rb = st.sidebar_buttons().into_iter().find(|b| b.id == BTN_REFRESH).unwrap();
+        assert_eq!(rb.label, "Refresh");
+        assert!(matches!(
+            st.handle_click(rb.x + 2, rb.y + 2, true),
+            ClickAction::RefreshMenu { offline: false, offline_forced: false, precache: None, .. }
+        ));
+
+        st.set_offline_mode(true);
+        assert!(st.is_offline() && st.client.is_offline() && st.progress.offline_mode);
+        let rb_off = st.sidebar_buttons().into_iter().find(|b| b.id == BTN_REFRESH).unwrap();
+        assert_eq!(rb_off.label, "Offline \u{25BE}");
+        assert!(matches!(
+            st.handle_click(rb_off.x + 2, rb_off.y + 2, false),
+            ClickAction::RefreshMenu { offline: true, offline_forced: false, .. }
+        ));
+        st.start_data_load(true);
+        assert!(!st.data_load_in_flight);
+        assert!(st.loading_msg.contains("Offline mode"), "{}", st.loading_msg);
+
+        st.offline_forced = true;
+        st.set_offline_mode(false);
+        assert!(st.is_offline(), "CLI/env forced offline mode cannot be toggled off");
+
         st.tiles.shutdown();
         let _ = std::fs::remove_dir_all(&st.exe_dir);
     }
