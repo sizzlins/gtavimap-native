@@ -5113,7 +5113,7 @@ unsafe fn run_click_action(hwnd: HWND, cell: &RefCell<AppState>, action: ClickAc
                     MENU_REFRESH_NOW => state.start_data_load(true),
                     MENU_REFRESH_OFFLINE => state.set_offline_mode(!offline),
                     MENU_REFRESH_PRECACHE => {
-                        if state.precache_running() {
+                        if precache.is_some() {
                             state.cancel_tile_precache();
                         } else {
                             state.start_tile_precache();

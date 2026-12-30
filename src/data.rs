@@ -629,18 +629,20 @@ pub(crate) fn is_own_tmp_file(path: &Path) -> bool {
         .is_some_and(|n| n.ends_with(".tmp") && n.contains(&tag))
 }
 
-pub(crate) fn write_cache_atomic(path: &Path, bytes: &[u8]) {
+pub(crate) fn write_cache_atomic(path: &Path, bytes: &[u8]) -> bool {
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
     }
     let tmp = unique_tmp_path(path);
     if fs::write(&tmp, bytes).is_ok() {
-        if fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(&tmp);
+        if fs::rename(&tmp, path).is_ok() {
+            return true;
         }
-    } else {
-        let _ = fs::remove_file(&tmp);
     }
+    let _ = fs::remove_file(&tmp);
+    false
 }
 
 fn fetch_or_cache_json<T: serde::de::DeserializeOwned>(

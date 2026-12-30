@@ -98,7 +98,9 @@ struct SharedState {
     /// Live cap from the current view, at most `MAX_MEM_TILES`.
     tile_budget: usize,
     in_flight: HashSet<TileKey>,
-    failed: HashMap<TileKey, Instant>,
+    /// Recently failed tile keys plus the cached ancestor they fell back to offline,
+    /// so evicting that ancestor (panning or `trim_idle`) reloads it immediately.
+    failed: HashMap<TileKey, (Instant, Option<TileKey>)>,
     queue: VecDeque<TileKey>,
     shutdown: bool,
 }
@@ -110,20 +112,7 @@ pub struct TileBatch<'a> {
 }
 
 impl TileBatch<'_> {
-    pub fn get_or_request(&mut self, key: TileKey) -> Option<Arc<DecodedTile>> {
-        if let Some(entry) = self.st.cache.get_mut(&key) {
-            self.st.lru_clock += 1;
-            entry.0 = self.st.lru_clock;
-            return Some(Arc::clone(&entry.1));
-        }
-        let failed_recently = self
-            .st
-            .failed
-            .get(&key)
-            .is_some_and(|t| t.elapsed() < RETRY_COOLDOWN);
-        if failed_recently {
-            return None;
-        }
+    fn enqueue(&mut self, key: TileKey) {
         if self.st.in_flight.contains(&key) {
             // Bump re-requested queued tile to front so panning back loads it first.
             if let Some(pos) = self.st.queue.iter().position(|k| *k == key) {
@@ -133,7 +122,7 @@ impl TileBatch<'_> {
                     }
                 }
             }
-            return None;
+            return;
         }
         self.st.failed.remove(&key);
         self.st.in_flight.insert(key);
@@ -145,6 +134,30 @@ impl TileBatch<'_> {
             }
         }
         self.enqueued += 1;
+    }
+
+    pub fn get_or_request(&mut self, key: TileKey) -> Option<Arc<DecodedTile>> {
+        if let Some(entry) = self.st.cache.get_mut(&key) {
+            self.st.lru_clock += 1;
+            entry.0 = self.st.lru_clock;
+            return Some(Arc::clone(&entry.1));
+        }
+        if let Some(&(t, fallback)) = self.st.failed.get(&key) {
+            if t.elapsed() < RETRY_COOLDOWN {
+                if let Some(parent) = fallback {
+                    let parent_failed = self
+                        .st
+                        .failed
+                        .get(&parent)
+                        .is_some_and(|(pt, _)| pt.elapsed() < RETRY_COOLDOWN);
+                    if !self.st.cache.contains_key(&parent) && !parent_failed {
+                        self.enqueue(parent);
+                    }
+                }
+                return None;
+            }
+        }
+        self.enqueue(key);
         None
     }
 
@@ -228,7 +241,7 @@ impl TileManager {
         let mut st = lock.lock().unwrap();
         st.tile_budget = MIN_MEM_TILES;
         trim_tiles(&mut st.cache, MIN_MEM_TILES);
-        st.failed.retain(|_, t| t.elapsed() < RETRY_COOLDOWN);
+        st.failed.retain(|_, (t, _)| t.elapsed() < RETRY_COOLDOWN);
     }
 
     pub fn clear_failed(&self) {
@@ -348,14 +361,18 @@ fn is_cached_jpeg(path: &Path) -> bool {
     f.read_exact(&mut header).is_ok() && header == [0xFF, 0xD8]
 }
 
-fn record_failed(failed: &mut HashMap<TileKey, Instant>, key: TileKey) {
+fn record_failed(
+    failed: &mut HashMap<TileKey, (Instant, Option<TileKey>)>,
+    key: TileKey,
+    fallback: Option<TileKey>,
+) {
     if failed.len() > 8192 {
-        failed.retain(|_, t| t.elapsed() < RETRY_COOLDOWN);
+        failed.retain(|_, (t, _)| t.elapsed() < RETRY_COOLDOWN);
         if failed.len() > 8192 {
             failed.clear();
         }
     }
-    failed.insert(key, Instant::now());
+    failed.insert(key, (Instant::now(), fallback));
 }
 
 /// Enumerate every map tile key for `night` across zoom `BASE_ZOOM..=max_zoom`.
@@ -456,10 +473,7 @@ impl TilePrecache {
                             .get_https(TILE_HOST, &tile_url_path(key))
                             .ok()
                             .filter(|b| decode_jpeg_bgra(b, MAX_TILE_DIM).is_some())
-                            .is_some_and(|b| {
-                                write_cache_atomic(&disk_path, &b);
-                                true
-                            });
+                            .is_some_and(|b| write_cache_atomic(&disk_path, &b));
                     }
                     let notify = {
                         let mut st = st_arc.lock().unwrap_or_else(|e| e.into_inner());
@@ -526,6 +540,7 @@ fn worker_loop(
         };
 
         let mut resolved_key = key;
+        let mut fallback_parent: Option<TileKey> = None;
         // Decode first, persist second: bad bytes (an HTML error page or a
         // truncated download) must never poison the disk cache. A bad disk
         // entry is deleted and refetched once instead of failing forever.
@@ -542,10 +557,12 @@ fn worker_loop(
                     p.x >>= 1;
                     p.y >>= 1;
                     if lock.lock().unwrap().cache.contains_key(&p) {
+                        fallback_parent = Some(p);
                         return None;
                     }
                     if let Some(t) = read_disk_tile(&cache_dir, p) {
                         resolved_key = p;
+                        fallback_parent = Some(p);
                         return Some(t);
                     }
                 }
@@ -569,7 +586,7 @@ fn worker_loop(
                 let clock = st.lru_clock;
                 st.cache.insert(resolved_key, (clock, Arc::new(tile)));
                 if resolved_key != key {
-                    record_failed(&mut st.failed, key);
+                    record_failed(&mut st.failed, key, fallback_parent);
                 }
                 let budget = st.tile_budget;
                 trim_tiles(&mut st.cache, budget);
@@ -580,7 +597,7 @@ fn worker_loop(
                     }
                 }
             } else {
-                record_failed(&mut st.failed, key);
+                record_failed(&mut st.failed, key, fallback_parent);
             }
         }
     }
@@ -1261,7 +1278,7 @@ mod tests {
         {
             let (lock, _) = &*mgr.state;
             let mut st = lock.lock().unwrap();
-            st.failed.insert(k3, Instant::now());
+            st.failed.insert(k3, (Instant::now(), None));
         }
         assert!(mgr.with_batch(16, |b| b.get_or_request(k3)).is_none());
         {
@@ -1275,7 +1292,10 @@ mod tests {
             let mut st = lock.lock().unwrap();
             st.failed.insert(
                 k3,
-                Instant::now().checked_sub(Duration::from_secs(3600)).expect("old instant"),
+                (
+                    Instant::now().checked_sub(Duration::from_secs(3600)).expect("old instant"),
+                    None,
+                ),
             );
         }
         assert!(mgr.with_batch(16, |b| b.get_or_request(k3)).is_none());
@@ -1559,8 +1579,37 @@ mod tests {
         {
             let (lock, _) = &*mgr.state;
             let st = lock.lock().unwrap();
-            assert!(st.failed.contains_key(&z16), "missing z=16 child should be marked failed");
+            assert_eq!(
+                st.failed.get(&z16).map(|&(_, parent)| parent),
+                Some(Some(z14)),
+                "missing z=16 child should record z=14 fallback parent"
+            );
         }
+        // Even if z=14 is evicted from RAM (e.g. after Alt+Tab trim_idle or panning) while
+        // z=16 is still inside its 60s failure cooldown, requesting z=16 reloads z=14 immediately.
+        {
+            let (lock, _) = &*mgr.state;
+            lock.lock().unwrap().cache.clear();
+        }
+        mgr.with_batch(4, |b| {
+            assert!(b.get_or_request(z16).is_none());
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut reloaded = false;
+        while Instant::now() < deadline {
+            reloaded = mgr.with_batch(4, |b| b.get_cached(z14).is_some());
+            if reloaded {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(reloaded, "evicted z=14 ancestor should reload from disk despite z=16 cooldown");
+
+        // write_cache_atomic reports false when the target path cannot be created.
+        let blocker = dir.join("not_a_dir");
+        fs::write(&blocker, b"x").unwrap();
+        assert!(!write_cache_atomic(&blocker.join("tile.jpg"), JPEG_2X2));
+
         mgr.clear_failed();
         {
             let (lock, _) = &*mgr.state;
