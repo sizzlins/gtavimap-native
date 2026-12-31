@@ -144,6 +144,10 @@ pub(crate) struct SearchParams {
     pub last_edge_count: usize,
     pub last_edge_penalty: u32,
     pub banned_turns_hard: bool,
+    /// True when one-way laws are disabled (`filter[0] & 8 == 0`, Fastest GPS): GTA VI's
+    /// precomputed `turn_mask` clears bits for turning into one-way streets the wrong way,
+    /// so enforcing it would charge +1125 (+102 m) at every wrong-way intersection.
+    pub ignore_turn_bans: bool,
     pub lenient: bool,
     pub by_distance: bool,
 }
@@ -330,7 +334,8 @@ fn measure_route_cost(
         if let Some(next_s) = steps.get(idx + 1) {
             let mask = e.turn_mask;
             let out_edge = u32::from(next_s.edge);
-            if !params.banned_turns_hard
+            if !params.ignore_turn_bans
+                && !params.banned_turns_hard
                 && mask != 0xFFFF
                 && rev.is_none_or(|r| out_edge != u32::from(r))
                 && !(out_edge < 16 && ((mask >> out_edge) & 1) != 0)
@@ -650,7 +655,7 @@ impl SearchWorkspace {
             return;
         };
         let rev_id = jz.first_edge + u32::from(k);
-        if from != K_NONE {
+        if from != K_NONE && !params.ignore_turn_bans {
             let mask = edges[rev_id as usize].turn_mask;
             let out_edge = from - jx.first_edge;
             if mask != 0xFFFF
@@ -720,8 +725,11 @@ pub(crate) fn should_adopt(
     baseline_cost: u32,
 ) -> bool {
     if solved.goal == orig_goal {
-        return solved.cost < baseline_cost
-            || (solved.by_distance && solved.length_m < baseline_len_m);
+        return if solved.by_distance {
+            solved.length_m < baseline_len_m
+        } else {
+            solved.cost < baseline_cost
+        };
     }
     let len_gain = baseline_len_m.saturating_sub(solved.length_m);
     if solved.by_distance {
@@ -1162,6 +1170,7 @@ unsafe fn reroute() {
         last_edge_count,
         last_edge_penalty: *(p.add(0x84) as *const u32),
         banned_turns_hard: (rules.filter[0] & 0x10) != 0,
+        ignore_turn_bans: (rules.filter[0] & 8) == 0,
         lenient,
         by_distance,
     };
@@ -1298,6 +1307,7 @@ mod tests {
             last_edge_count: 0,
             last_edge_penalty: 0,
             banned_turns_hard: false,
+            ignore_turn_bans: false,
             lenient: false,
             by_distance: false,
         };
@@ -1341,6 +1351,7 @@ mod tests {
             last_edge_count: 1,
             last_edge_penalty: 1125,
             banned_turns_hard: false,
+            ignore_turn_bans: false,
             lenient: false,
             by_distance: true,
         };
@@ -1375,6 +1386,7 @@ mod tests {
             last_edge_count: 0,
             last_edge_penalty: 0,
             banned_turns_hard: false,
+            ignore_turn_bans: false,
             lenient: false,
             by_distance: false,
         };
@@ -1416,6 +1428,16 @@ mod tests {
         assert!(should_adopt(&solved, 1, 3022, 30_200));
         // Trivial time gain (< 5 s) is still rejected.
         assert!(!should_adopt(&solved, 1, 3022, 29_500));
+
+        // Distance mode (< 1 km) must never replace orig_goal with a longer route even if cost is lower.
+        let longer_short = SolvedRoute {
+            steps: vec![Step { junction: 0, edge: 0 }],
+            goal: 1,
+            cost: 379,
+            length_m: 379,
+            by_distance: true,
+        };
+        assert!(!should_adopt(&longer_short, 1, 368, 470));
     }
 
     #[test]
@@ -1430,6 +1452,7 @@ mod tests {
             last_edge_count: 0,
             last_edge_penalty: 0,
             banned_turns_hard: false,
+            ignore_turn_bans: false,
             lenient: false,
             by_distance: true,
         };
@@ -1495,6 +1518,7 @@ mod tests {
             last_edge_count: 0,
             last_edge_penalty: 0,
             banned_turns_hard: banned_hard,
+            ignore_turn_bans: false,
             lenient: false,
             by_distance: false,
         };
@@ -1503,6 +1527,14 @@ mod tests {
         let soft = ws.solve_multi_seed(&j, &edges, &TestRules, &base_sp(false, 0xFF, 0), &[(2, 0.0)]).unwrap();
         assert_eq!(soft.steps[0].edge, 1);
         assert_eq!(soft.cost, 2500);
+
+        // Ignoring turn bans (Fastest GPS wrong-way mode) lets the shorter J0->J1->J2 route win cleanly.
+        let mut fastest_sp = base_sp(true, 0xFF, 0);
+        fastest_sp.ignore_turn_bans = true;
+        let wrong_way = ws.solve_multi_seed(&j, &edges, &TestRules, &fastest_sp, &[(2, 0.0)]).unwrap();
+        assert_eq!(wrong_way.steps[0].edge, 0);
+        assert_eq!(wrong_way.cost, 2000);
+        assert_eq!(measure_route_cost(&j, &edges, &TestRules, &wrong_way.steps, &fastest_sp), 2000);
 
         // Hard turn ban also rejects J0->J1->J2 even if J0 must start on edge 0 -> no route.
         assert!(ws.solve_multi_seed(&j, &edges, &TestRules, &base_sp(true, 0, 0), &[(2, 0.0)]).is_none());
@@ -1579,6 +1611,7 @@ mod tests {
             last_edge_count: 0,
             last_edge_penalty: 0,
             banned_turns_hard: false,
+            ignore_turn_bans: false,
             lenient: false,
             by_distance: false,
         };
