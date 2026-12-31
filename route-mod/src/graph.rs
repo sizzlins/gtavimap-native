@@ -592,9 +592,11 @@ impl SearchWorkspace {
         None
     }
 
-    /// Solve across `candidates` and apply adoption + region-cap checks. If a shifted endpoint wins
-    /// the raw search but is rejected by `should_adopt` or the 200-region cap, fall back to a
-    /// single-seed search on `params.orig_goal` so an exact-pin improvement isn't dropped.
+    /// Solve across `candidates` and return `(exact_route, shift_route)`:
+    /// - `exact_route`: any winning route ending at `params.orig_goal` (safe to write to `kLabels`).
+    /// - `shift_route`: any shifted endpoint (`goal != orig_goal`) that beats both the baseline
+    ///   and `exact_route` (if any) by the full adoption threshold, to be applied via a 1-shot
+    ///   helper blip without mutating `p + 0x24`.
     pub(crate) fn plan_route(
         &mut self,
         junctions: &[Junction],
@@ -604,28 +606,27 @@ impl SearchWorkspace {
         candidates: &[(u32, f32)],
         baseline_len_m: u32,
         baseline_cost: u32,
-    ) -> Option<SolvedRoute> {
-        let accepts = |r: &SolvedRoute| {
-            should_adopt(r, params.orig_goal, baseline_len_m, baseline_cost)
+    ) -> (Option<SolvedRoute>, Option<SolvedRoute>) {
+        let fits = |r: &SolvedRoute, ref_len: u32, ref_cost: u32| {
+            should_adopt(r, params.orig_goal, ref_len, ref_cost)
                 && region_count(junctions, &r.steps) <= K_MAX_ROUTE_REGIONS
         };
-        let solved = self.solve_multi_seed(junctions, edges, rules, params, candidates)?;
-        if accepts(&solved) {
-            return Some(solved);
+        let Some(solved) = self.solve_multi_seed(junctions, edges, rules, params, candidates)
+        else {
+            return (None, None);
+        };
+        if solved.goal == params.orig_goal {
+            let exact = fits(&solved, baseline_len_m, baseline_cost).then_some(solved);
+            return (exact, None);
         }
-        if solved.goal != params.orig_goal {
-            let exact = self.solve_multi_seed(
-                junctions,
-                edges,
-                rules,
-                params,
-                &[(params.orig_goal, 0.0)],
-            )?;
-            if accepts(&exact) {
-                return Some(exact);
-            }
-        }
-        None
+        let exact = self
+            .solve_multi_seed(junctions, edges, rules, params, &[(params.orig_goal, 0.0)])
+            .filter(|r| fits(r, baseline_len_m, baseline_cost));
+        let (ref_len, ref_cost) = exact
+            .as_ref()
+            .map_or((baseline_len_m, baseline_cost), |r| (r.length_m, r.cost));
+        let shift = fits(&solved, ref_len, ref_cost).then_some(solved);
+        (exact, shift)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1214,7 +1215,7 @@ unsafe fn reroute() {
     let baseline_cost = measure_route_cost(junctions, edges, &rules, &baseline_steps, &sp);
 
     let ws = (*ptr::addr_of_mut!(WORKSPACE)).get_or_insert_with(SearchWorkspace::new);
-    let Some(solved) = ws.plan_route(
+    let (exact, shift) = ws.plan_route(
         junctions,
         edges,
         &rules,
@@ -1222,72 +1223,37 @@ unsafe fn reroute() {
         &candidates,
         baseline_len_m,
         baseline_cost,
-    ) else {
-        set_shift_hint(slot, None);
-        return;
-    };
-
+    );
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    if solved.goal != orig_goal {
-        // Never overwrite `p + 0x24` (`orig_goal`) or write a non-`orig_goal` route into `kLabels`:
-        // GTA VI reads `p + 0x24` after `kSearch` to unsplit its temporary goal junction (`J63806`)
-        // back out of the road graph; changing it leaves severed dangling edges in memory.
-        // Apply any winning exact-pin route first, then only emit a 1-shot ShiftHint if the
-        // shifted endpoint still beats that exact-pin route by the full adoption threshold.
-        let mut ref_len = baseline_len_m;
-        let mut ref_cost = baseline_cost;
-        let mut applied_exact: Option<SolvedRoute> = None;
-        if let Some(exact) = ws.solve_multi_seed(junctions, edges, &rules, &sp, &[(orig_goal, 0.0)]) {
-            if should_adopt(&exact, orig_goal, baseline_len_m, baseline_cost)
-                && region_count(junctions, &exact.steps) <= K_MAX_ROUTE_REGIONS
-                && to_labels(&exact, labels_a, labels_b)
-            {
-                ref_len = exact.length_m;
-                ref_cost = exact.cost;
-                applied_exact = Some(exact);
-            }
-        }
-        if !should_adopt(&solved, orig_goal, ref_len, ref_cost) {
-            set_shift_hint(slot, None);
-            if let Some(exact) = applied_exact {
-                let mode = if exact.by_distance { "shortest <1km" } else { "faster" };
-                log_line(&format!(
-                    "graph route {} m -> {} m ({mode}, slot={slot}, {ms:.1} ms)",
-                    baseline_len_m, exact.length_m
-                ));
-            }
-            return;
-        }
-        let g = &junctions[solved.goal as usize];
-        let target = Point { x: g.x, y: g.y, z: g.z };
+    // Never overwrite `p + 0x24` (`orig_goal`) or write a non-`orig_goal` route into `kLabels`:
+    // GTA VI reads `p + 0x24` after `kSearch` to unsplit its temporary goal junction (`J63806`)
+    // back out of the road graph; changing it leaves severed dangling edges in memory.
+    let exact_applied = exact.filter(|r| to_labels(r, labels_a, labels_b));
+    if let Some(ref shifted) = shift {
+        let g = &junctions[shifted.goal as usize];
         let shift_m = (g.x - pin_x).hypot(g.y - pin_y);
         set_shift_hint(
             slot,
             Some(ShiftHint {
                 pin: Point { x: pin_x, y: pin_y, z: 0.0 },
-                target,
+                target: Point { x: g.x, y: g.y, z: g.z },
             }),
         );
+        let ref_len = exact_applied.as_ref().map_or(baseline_len_m, |r| r.length_m);
         log_line(&format!(
             "graph shift hint {} m -> {} m (target {shift_m:.0} m, {} cands, slot={slot}, {ms:.1} ms)",
-            ref_len, solved.length_m, candidates.len()
+            ref_len, shifted.length_m, candidates.len()
         ));
-        return;
-    }
-
-    set_shift_hint(slot, None);
-    if !to_labels(&solved, labels_a, labels_b) {
-        return;
-    }
-    let mode = if solved.by_distance {
-        "shortest <1km"
     } else {
-        "faster"
-    };
-    log_line(&format!(
-        "graph route {} m -> {} m ({mode}, slot={slot}, {ms:.1} ms)",
-        baseline_len_m, solved.length_m
-    ));
+        set_shift_hint(slot, None);
+        if let Some(exact) = exact_applied {
+            let mode = if exact.by_distance { "shortest <1km" } else { "faster" };
+            log_line(&format!(
+                "graph route {} m -> {} m ({mode}, slot={slot}, {ms:.1} ms)",
+                baseline_len_m, exact.length_m
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1689,12 +1655,51 @@ mod tests {
             by_distance: false,
         };
         let mut ws = SearchWorkspace::new();
-        let planned = ws
-            .plan_route(&j, &edges, &TestRules, &sp, &cands, 1020, 10_200)
-            .expect("must fall back to orig_goal and adopt faster highway route");
-        assert_eq!(planned.goal, 2);
-        assert_eq!(planned.cost, 2400);
-        assert_eq!(planned.length_m, 1120);
+        let (exact, shift) = ws.plan_route(&j, &edges, &TestRules, &sp, &cands, 1020, 10_200);
+        let exact = exact.expect("must fall back to orig_goal and adopt faster highway route");
+        assert!(shift.is_none());
+        assert_eq!(exact.goal, 2);
+        assert_eq!(exact.cost, 2400);
+        assert_eq!(exact.length_m, 1120);
+    }
+
+    #[test]
+    fn plan_route_drops_shift_hint_when_exact_pin_already_captures_the_gain() {
+        // Baseline 2400 m (cost 24_000). Exact highway route J0->J1->J2 is 2000 m (cost 6_000 + 1125 last_edge_penalty).
+        // Stopping 15 m short at J1 is 1985 m (cost 5_850 + 375 extra_end = 6_225 < 7_125), so raw multi-seed
+        // picks J1 — but vs exact (2000 m), J1 only saves 15 m (< 60 m), so plan_route must return (Some(exact), None).
+        let j = vec![
+            mk_junction(0, 0.0, 0.0, 0.0, 0, 1),
+            mk_junction(1, 1985.0, 0.0, 0.0, 1, 2),
+            mk_junction(2, 2000.0, 0.0, 0.0, 3, 1),
+        ];
+        let edges = vec![
+            mk_edge(1, 1985, 3),  // J0 e0 -> J1 (fast highway)
+            mk_edge(0, 1985, 3),  // J1 e0 -> J0
+            mk_edge(2, 15, 10),   // J1 e1 -> J2
+            mk_edge(1, 15, 10),   // J2 e0 -> J1
+        ];
+        let cands = collect_goal_candidates(&j, &edges, 0, 2, 2000.0, 0.0);
+        assert!(cands.iter().any(|&(g, _)| g == 1));
+        let sp = SearchParams {
+            start: 0,
+            orig_goal: 2,
+            first_edge: 0xFF,
+            first_edge_penalty: 0,
+            last_edges: [99; 16],
+            last_edge_count: 1,
+            last_edge_penalty: 1125,
+            banned_turns_hard: false,
+            ignore_turn_bans: false,
+            lenient: false,
+            by_distance: false,
+        };
+        let mut ws = SearchWorkspace::new();
+        let (exact, shift) = ws.plan_route(&j, &edges, &TestRules, &sp, &cands, 2400, 24_000);
+        let exact = exact.expect("exact-pin highway shortcut must be adopted");
+        assert_eq!(exact.goal, 2);
+        assert_eq!(exact.length_m, 2000);
+        assert!(shift.is_none(), "15 m gain over exact-pin route must not emit a shift hint");
     }
 
     #[test]
