@@ -129,6 +129,9 @@ impl RouteHost for FakeHost {
             _ => None,
         }
     }
+    fn clear_shift_hints(&mut self) {
+        self.shift_hint = None;
+    }
     fn route_end(&self, slot: Slot) -> Option<Point> {
         match slot {
             Slot::Waypoint => self.slot0.as_ref().map(|r| r.end),
@@ -794,10 +797,10 @@ fn graph_active_consumes_shift_hint_once_on_slot0_and_slot3() {
     h.graph_active = true;
     h.cfg = Some(true);
     h.fresh_job = Some("g_shift0".into());
-    h.shift_hint = Some((Slot::Waypoint, pt(0.0, 0.0), pt(20.0, 10.0)));
     p.step(&mut h);
 
     h.now_ms = 1100;
+    h.shift_hint = Some((Slot::Waypoint, pt(0.0, 0.0), pt(20.0, 10.0)));
     h.slot0 = Some(route(3086.0, pt(0.0, 0.0)));
     h.reset_events();
     p.step(&mut h);
@@ -842,14 +845,20 @@ fn graph_active_consumes_shift_hint_once_on_slot0_and_slot3() {
     h3.graph_active = true;
     h3.cfg = Some(true);
     h3.fresh_job = Some("g_short_shift".into());
-    h3.shift_hint = Some((Slot::Waypoint, pt(0.0, 0.0), pt(10.0, 0.0)));
     p3.step(&mut h3);
     h3.now_ms = 1100;
+    h3.shift_hint = Some((Slot::Waypoint, pt(0.0, 0.0), pt(10.0, 0.0)));
     h3.slot0 = Some(route(140.0, pt(0.0, 0.0)));
     h3.reset_events();
     p3.step(&mut h3);
     assert_eq!(h3.helper_pos, Some(pt(10.0, 0.0)));
     assert_eq!(h3.asks, vec![(Slot::Waypoint, true, true, false)]);
+
+    // A new job drops any stale unconsumed hint left by a reroute in the previous job.
+    h.shift_hint = Some((Slot::Waypoint, pt(0.0, 0.0), pt(99.0, 0.0)));
+    h.fresh_job = Some("next_job".into());
+    p.step(&mut h);
+    assert!(h.shift_hint.is_none());
 }
 
 #[test]

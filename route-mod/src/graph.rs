@@ -825,6 +825,13 @@ pub(crate) unsafe fn take_shift_hint(slot: usize, pin: Point) -> Option<Point> {
     out
 }
 
+/// Drop all unconsumed hints so a reroute from a finished job cannot leak into the next one.
+pub(crate) unsafe fn clear_shift_hints() {
+    AcquireSRWLockExclusive(ASKED_LOCK.0.get());
+    SHIFT_HINTS = [None; K_SLOTS];
+    ReleaseSRWLockExclusive(ASKED_LOCK.0.get());
+}
+
 unsafe fn write8(target: *mut u8, val: u64) -> bool {
     let mut old = 0u32;
     if VirtualProtect(target as *const c_void, 8, PAGE_EXECUTE_READWRITE, &mut old) == 0 {

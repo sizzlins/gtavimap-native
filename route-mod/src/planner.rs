@@ -34,6 +34,7 @@ pub(crate) trait RouteHost {
     fn route_meta(&self, slot: Slot) -> Option<(i32, f32)>;
     fn graph_active(&self) -> bool { false }
     fn take_shift_hint(&mut self, _slot: Slot, _pin: Point) -> Option<Point> { None }
+    fn clear_shift_hints(&mut self) {}
     fn route_end(&self, slot: Slot) -> Option<Point>;
     fn read_route_points(&self, slot: Slot, out: &mut Vec<(f32, f32)>);
     fn trial_busy(&self) -> bool;
@@ -337,6 +338,7 @@ impl Planner {
     fn reset_active_search(&mut self, host: &mut dyn RouteHost) {
         self.stop_our_trial(host);
         self.drop_helper(host);
+        host.clear_shift_hints();
         self.best_by_distance = false;
         host.clear_answered();
         self.last_slot0_sig = (0, 0);
