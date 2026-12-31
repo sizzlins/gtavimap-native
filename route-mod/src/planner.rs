@@ -416,7 +416,7 @@ impl Planner {
         game_fastest: bool,
     ) {
         if host.graph_active() {
-            if baseline_len >= K_TOO_SHORT && !self.has_helper {
+            if !self.has_helper {
                 let slot = if game_fastest { Slot::Waypoint } else { Slot::Trial };
                 if let Some(target) = host.take_shift_hint(slot, self.pin) {
                     if host.create_helper(target) {

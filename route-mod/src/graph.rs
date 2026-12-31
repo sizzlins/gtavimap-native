@@ -1232,7 +1232,32 @@ unsafe fn reroute() {
         // Never overwrite `p + 0x24` (`orig_goal`) or write a non-`orig_goal` route into `kLabels`:
         // GTA VI reads `p + 0x24` after `kSearch` to unsplit its temporary goal junction (`J63806`)
         // back out of the road graph; changing it leaves severed dangling edges in memory.
-        // Instead, hand the winning junction to `Planner` for a 1-shot hidden helper blip.
+        // Apply any winning exact-pin route first, then only emit a 1-shot ShiftHint if the
+        // shifted endpoint still beats that exact-pin route by the full adoption threshold.
+        let mut ref_len = baseline_len_m;
+        let mut ref_cost = baseline_cost;
+        let mut applied_exact: Option<SolvedRoute> = None;
+        if let Some(exact) = ws.solve_multi_seed(junctions, edges, &rules, &sp, &[(orig_goal, 0.0)]) {
+            if should_adopt(&exact, orig_goal, baseline_len_m, baseline_cost)
+                && region_count(junctions, &exact.steps) <= K_MAX_ROUTE_REGIONS
+                && to_labels(&exact, labels_a, labels_b)
+            {
+                ref_len = exact.length_m;
+                ref_cost = exact.cost;
+                applied_exact = Some(exact);
+            }
+        }
+        if !should_adopt(&solved, orig_goal, ref_len, ref_cost) {
+            set_shift_hint(slot, None);
+            if let Some(exact) = applied_exact {
+                let mode = if exact.by_distance { "shortest <1km" } else { "faster" };
+                log_line(&format!(
+                    "graph route {} m -> {} m ({mode}, slot={slot}, {ms:.1} ms)",
+                    baseline_len_m, exact.length_m
+                ));
+            }
+            return;
+        }
         let g = &junctions[solved.goal as usize];
         let target = Point { x: g.x, y: g.y, z: g.z };
         let shift_m = (g.x - pin_x).hypot(g.y - pin_y);
@@ -1243,17 +1268,9 @@ unsafe fn reroute() {
                 target,
             }),
         );
-        // Still apply any exact-pin improvement immediately while the 1-shot helper blip runs.
-        if let Some(exact) = ws.solve_multi_seed(junctions, edges, &rules, &sp, &[(orig_goal, 0.0)]) {
-            if should_adopt(&exact, orig_goal, baseline_len_m, baseline_cost)
-                && region_count(junctions, &exact.steps) <= K_MAX_ROUTE_REGIONS
-            {
-                let _ = to_labels(&exact, labels_a, labels_b);
-            }
-        }
         log_line(&format!(
             "graph shift hint {} m -> {} m (target {shift_m:.0} m, {} cands, slot={slot}, {ms:.1} ms)",
-            baseline_len_m, solved.length_m, candidates.len()
+            ref_len, solved.length_m, candidates.len()
         ));
         return;
     }

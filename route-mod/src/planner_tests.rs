@@ -825,6 +825,29 @@ fn graph_active_applies_one_shot_shift_hint_on_slot0_and_slot3() {
     assert!(h2.answered);
     assert_eq!(h2.helper_pos, Some(pt(20.0, 10.0)));
     assert_eq!(h2.asks, vec![(Slot::Trial, true, true, false)]);
+
+    // Next tick completes Phase::AppRefresh, exporting the shifted route and stopping slot 3.
+    h2.now_ms = 1300;
+    h2.trial = Some(route(2800.0, pt(20.0, 10.0)));
+    h2.reset_events();
+    p2.step(&mut h2);
+    assert_eq!(h2.exports, vec![(2800.0, false)]);
+    assert_eq!(h2.stops, 1);
+
+    // Short (< K_TOO_SHORT = 150 m) routes still honor a verified graph shift hint.
+    let mut p3 = Planner::new();
+    let mut h3 = FakeHost::new();
+    h3.graph_active = true;
+    h3.cfg = Some(true);
+    h3.fresh_job = Some("g_short_shift".into());
+    h3.shift_hint = Some((Slot::Waypoint, pt(10.0, 0.0)));
+    p3.step(&mut h3);
+    h3.now_ms = 1100;
+    h3.slot0 = Some(route(140.0, pt(0.0, 0.0)));
+    h3.reset_events();
+    p3.step(&mut h3);
+    assert_eq!(h3.helper_pos, Some(pt(10.0, 0.0)));
+    assert_eq!(h3.asks, vec![(Slot::Waypoint, true, true, false)]);
 }
 
 #[test]
