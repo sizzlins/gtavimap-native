@@ -196,8 +196,8 @@ unsafe extern "C" fn start_route_hook(manager: *mut c_void, request: *mut u8) {
                     }
                 }
 
-                if !gpstools && blip == sh.answered_for {
-                    if game_fastest {
+                if blip == sh.answered_for {
+                    if !gpstools && game_fastest {
                         if sh.helper != 0 {
                             ptr::copy_nonoverlapping(sh.helper.to_le_bytes().as_ptr(), destination.add(0x10), 4);
                         }
@@ -678,6 +678,8 @@ unsafe fn init_thread_inner() {
         log_line("x3GPS detected; yielding hooks so x3GPS keeps routing and track glyphs");
         return;
     }
+    let mut gpstools = gpstools_present(self_mod);
+    GPSTOOLS_PRESENT.store(gpstools, Ordering::Release);
 
     let mut orig = ptr::null_mut();
     for _ in 0..1200 {
@@ -729,8 +731,10 @@ unsafe fn init_thread_inner() {
     } else {
         log_line("paused frame hook bytes did not match; skipped");
     }
-    let gpstools = gpstools_present(SELF_MODULE.load(Ordering::Acquire) as HMODULE);
-    GPSTOOLS_PRESENT.store(gpstools, Ordering::Release);
+    if !gpstools && gpstools_present(self_mod) {
+        gpstools = true;
+        GPSTOOLS_PRESENT.store(true, Ordering::Release);
+    }
     let graph_ok = if gpstools {
         log_line("GpsTools detected; yielding routing hooks and slot-3 trials (keeping waypoint commands + route export)");
         false

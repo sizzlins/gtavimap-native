@@ -448,7 +448,6 @@ impl SearchWorkspace {
                     done: false,
                 },
             );
-            self.gen = 0;
         }
         self.gen = self.gen.wrapping_add(1);
         if self.gen == 0 {
@@ -1118,8 +1117,10 @@ unsafe fn reroute() {
     };
     let mode = if solved.goal != orig_goal {
         format!("shifted {shift_m:.0} m, {} cands", candidates.len())
-    } else {
+    } else if solved.by_distance {
         "shortest <1km".to_string()
+    } else {
+        "faster".to_string()
     };
     log_line(&format!(
         "graph route {} m -> {} m ({mode}, slot={slot}, {ms:.1} ms)",
@@ -1335,5 +1336,100 @@ mod tests {
         assert!(should_adopt(&solved, 1, 3022, 30_200));
         // Trivial time gain (< 5 s) is still rejected.
         assert!(!should_adopt(&solved, 1, 3022, 29_500));
+    }
+
+    #[test]
+    fn workspace_reuse_across_growing_edge_slice_does_not_collide() {
+        let mut ws = SearchWorkspace::new();
+        let sp = SearchParams {
+            start: 0,
+            orig_goal: 1,
+            first_edge: 0xFF,
+            first_edge_penalty: 0,
+            last_edges: [0; 16],
+            last_edge_count: 0,
+            last_edge_penalty: 0,
+            banned_turns_hard: false,
+            lenient: false,
+            by_distance: true,
+        };
+        // First search: J0 <-> J1 (200 m).
+        let j1 = vec![
+            mk_junction(0, 0.0, 0.0, 0.0, 0, 1),
+            mk_junction(1, 200.0, 0.0, 0.0, 1, 1),
+        ];
+        let e1 = vec![mk_edge(1, 200, 10), mk_edge(0, 200, 10)];
+        let r1 = ws.solve_multi_seed(&j1, &e1, &TestRules, &sp, &[(1, 0.0)]).unwrap();
+        assert_eq!(r1.length_m, 200);
+
+        // Second search on the same workspace with a larger graph: J0 -> J2 -> J1 (120 m).
+        let j2 = vec![
+            mk_junction(0, 0.0, 0.0, 0.0, 0, 2),
+            mk_junction(1, 200.0, 0.0, 0.0, 2, 2),
+            mk_junction(2, 60.0, 0.0, 0.0, 4, 2),
+        ];
+        let e2 = vec![
+            mk_edge(1, 200, 10),
+            mk_edge(2, 60, 10),
+            mk_edge(0, 200, 10),
+            mk_edge(2, 60, 10),
+            mk_edge(0, 60, 10),
+            mk_edge(1, 60, 10),
+        ];
+        let r2 = ws.solve_multi_seed(&j2, &e2, &TestRules, &sp, &[(1, 0.0)]).unwrap();
+        assert_eq!(r2.length_m, 120);
+        assert_eq!(r2.steps.len(), 2);
+    }
+
+    #[test]
+    fn relax_enforces_turn_mask_and_first_edge_penalty() {
+        // J0 -> J1 -> J2 (200 m total, 2000 cost), with J0->J1->J2 turn banned by turn_mask.
+        // Alternate J0 -> J3 -> J2 (250 m total, 2500 cost) has no turn ban.
+        let j = vec![
+            mk_junction(0, 0.0, 0.0, 0.0, 0, 2),
+            mk_junction(1, 100.0, 0.0, 0.0, 2, 2),
+            mk_junction(2, 200.0, 0.0, 0.0, 4, 2),
+            mk_junction(3, 100.0, 50.0, 0.0, 6, 2),
+        ];
+        let mut e0_to_1 = mk_edge(1, 100, 10);
+        // At J1, outgoing edge to J2 is edge offset 1; clearing bit 1 bans J0 -> J1 -> J2.
+        e0_to_1.turn_mask = !(1u16 << 1);
+        let edges = vec![
+            e0_to_1,               // J0 e0 -> J1
+            mk_edge(3, 125, 10),   // J0 e1 -> J3
+            mk_edge(0, 100, 10),   // J1 e0 -> J0
+            mk_edge(2, 100, 10),   // J1 e1 -> J2
+            mk_edge(1, 100, 10),   // J2 e0 -> J1
+            mk_edge(3, 125, 10),   // J2 e1 -> J3
+            mk_edge(0, 125, 10),   // J3 e0 -> J0
+            mk_edge(2, 125, 10),   // J3 e1 -> J2
+        ];
+
+        let mut ws = SearchWorkspace::new();
+        let base_sp = |banned_hard, first_edge, first_pen| SearchParams {
+            start: 0,
+            orig_goal: 2,
+            first_edge,
+            first_edge_penalty: first_pen,
+            last_edges: [0; 16],
+            last_edge_count: 0,
+            last_edge_penalty: 0,
+            banned_turns_hard: banned_hard,
+            lenient: false,
+            by_distance: false,
+        };
+
+        // Soft turn ban adds K_BANNED_TURN_COST (1125 -> 3125 > 2500), so J0->J3->J2 wins.
+        let soft = ws.solve_multi_seed(&j, &edges, &TestRules, &base_sp(false, 0xFF, 0), &[(2, 0.0)]).unwrap();
+        assert_eq!(soft.steps[0].edge, 1);
+        assert_eq!(soft.cost, 2500);
+
+        // Hard turn ban also rejects J0->J1->J2 even if J0 must start on edge 0 -> no route.
+        assert!(ws.solve_multi_seed(&j, &edges, &TestRules, &base_sp(true, 0, 0), &[(2, 0.0)]).is_none());
+
+        // Soft turn ban + large first_edge_penalty preferring edge 0 makes J0->J1->J2 win (3125 < 2500 + 2000).
+        let pref0 = ws.solve_multi_seed(&j, &edges, &TestRules, &base_sp(false, 0, 2000), &[(2, 0.0)]).unwrap();
+        assert_eq!(pref0.steps[0].edge, 0);
+        assert_eq!(pref0.cost, 2000 + K_BANNED_TURN_COST);
     }
 }
