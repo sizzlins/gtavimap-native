@@ -537,7 +537,11 @@ fn helper_math_covers_rings_gain_and_driving_compensation() {
     assert!((x0 + x1).abs() < 1e-4 && (y0 + y1).abs() < 1e-4, "opposite sides first");
     assert!((x0.hypot(y0) - 16.0).abs() < 1e-4, "first ring is 16 m");
     let (x2, y2) = trial_offset(2, perp);
-    assert!((x2.hypot(y2) - 30.0).abs() < 1e-4, "second ring is 30 m");
+    let (x3, y3) = trial_offset(3, perp);
+    assert!((x2 - 16.0).abs() < 1e-4 && y2.abs() < 1e-4, "trial 2 probes forward along heading");
+    assert!((x3 + 16.0).abs() < 1e-4 && y3.abs() < 1e-4, "trial 3 probes backward along heading");
+    let (x4, y4) = trial_offset(K_DIRECTIONS, perp);
+    assert!((x4.hypot(y4) - 30.0).abs() < 1e-4, "second ring is 30 m");
 
     assert!(is_meaningful_gain(600.0, 60.0));
     assert!(!is_meaningful_gain(600.0, 59.0));
@@ -601,11 +605,20 @@ fn short_trip_adopts_distance_probe_and_drops_helper() {
     p.step(&mut h);
     assert_eq!(h.asks, vec![(Slot::Trial, false, true, true)]);
 
-    // ShortAtPin saves 118 m (>= 75.4 m) -> stops after ring 1, drops helper, applies by_distance.
+    // ShortAtPin saves 118 m (>= 75.4 m, below 25% clear-gain) -> finishes ring 1 heading probes,
+    // then stops before ring 2, drops helper, and applies by_distance.
     h.reset_events();
     h.now_ms = 1400;
     h.trial = Some(route(636.0, pt(0.0, 0.0)));
     p.step(&mut h);
+    assert!(!h.answered, "continues ring 1 heading probes when gain < clear-gain");
+
+    for step in 0..2 {
+        h.reset_events();
+        h.now_ms = 1500 + step * 100;
+        h.trial = Some(route(754.0, pt(0.0, 0.0)));
+        p.step(&mut h);
+    }
     assert!(h.answered);
     assert!(h.answered_by_distance);
     assert!(h.helper_pos.is_none(), "ShortAtPin winner drops unused helper blip");
@@ -639,20 +652,103 @@ fn short_trip_fastest_off_refreshes_with_by_distance() {
     h.trial = Some(route(754.0, pt(0.0, 0.0)));
     p.step(&mut h);
 
-    h.reset_events();
     h.now_ms = 1500;
     h.trial = Some(route(636.0, pt(0.0, 0.0)));
+    p.step(&mut h);
+
+    // Remaining ring-1 heading probes find no better route -> stops before ring 2.
+    h.now_ms = 1600;
+    h.trial = Some(route(754.0, pt(0.0, 0.0)));
+    p.step(&mut h);
+    h.reset_events();
+    h.now_ms = 1700;
+    h.trial = Some(route(754.0, pt(0.0, 0.0)));
     p.step(&mut h);
     assert!(h.answered && h.answered_by_distance);
     assert!(h.asks.is_empty(), "fastest=off must not touch slot 0");
     assert!(h.helper_pos.is_none());
 
     // Idle refresh after 600 ms preserves by_distance = true without helper.
-    h.now_ms = 2200;
+    h.now_ms = 2400;
     h.slot0 = Some(route(700.0, pt(0.0, 0.0)));
     h.reset_events();
     p.step(&mut h);
     assert_eq!(h.asks, vec![(Slot::Trial, false, true, true)]);
+}
+
+#[test]
+fn heading_probe_escapes_t_junction_loop_on_ring1() {
+    let mut p = Planner::new();
+    let mut h = FakeHost::new();
+    h.now_ms = 1000;
+    h.cfg = Some(true);
+    h.fresh_job = Some("t_junction".into());
+    p.step(&mut h);
+
+    // Models (-6425.3, 3425.3): baseline loops 388.6 m approaching SSW; perp and ShortAtPin fail,
+    // while +heading 16 m lands on the 128.4 m direct road within K_END_SLACK.
+    h.now_ms = 1100;
+    h.pin = Some(pt(-6425.3, 3425.3));
+    h.slot0 = Some(FakeRoute {
+        len: 388.6,
+        count: 43,
+        end: pt(-6427.08, 3426.38),
+        points: vec![(-6424.26, 3432.70), (-6427.08, 3426.38)],
+    });
+    p.step(&mut h);
+
+    // Trials 0 (+perp), 1 (-perp), 2 (ShortAtPin) yield no meaningful gain.
+    for (step, len) in [(0, 385.8), (1, 390.5), (2, 388.6)] {
+        h.now_ms = 1200 + step * 100;
+        h.trial = Some(route(len, pt(-6427.08, 3426.38)));
+        p.step(&mut h);
+    }
+    let pos = h.helper_pos.expect("+heading 16 m helper");
+    assert!(pos.y < 3415.0 && (pos.x - -6431.8).abs() < 1.0, "probed forward along SSW heading: {pos:?}");
+
+    h.reset_events();
+    h.now_ms = 1500;
+    h.trial = Some(route(128.4, pt(-6430.43, 3411.49)));
+    p.step(&mut h);
+    assert!(h.answered, "clear gain early-stops on +heading 16 m");
+    assert!(!h.answered_by_distance);
+    assert_eq!(h.asks, vec![(Slot::Waypoint, true, true, false)]);
+    assert_eq!(h.exports, vec![(128.4, true)]);
+}
+
+#[test]
+fn short_at_pin_beats_offset_probe_that_only_stops_short() {
+    let mut p = Planner::new();
+    let mut h = FakeHost::new();
+    h.start_fastest_on(&mut p, 326.0);
+
+    // Trials 0 and 1 (+perp, -perp) find no gain.
+    h.now_ms = 1200;
+    h.trial = Some(route(326.0, pt(0.0, 0.0)));
+    p.step(&mut h);
+    h.now_ms = 1300;
+    h.trial = Some(route(326.0, pt(0.0, 0.0)));
+    p.step(&mut h);
+
+    // Trial 2 (ShortAtPin): 259 m right at the pin (gain = 67 m).
+    h.now_ms = 1400;
+    h.trial = Some(route(259.0, pt(0.0, 0.0)));
+    p.step(&mut h);
+
+    // Trial 3 (+heading 16 m): 247 m only because it stops 12 m short (247 + 24 = 271 m -> gain 55 m < 67 m).
+    h.now_ms = 1500;
+    h.trial = Some(route(247.0, pt(12.0, 0.0)));
+    p.step(&mut h);
+
+    // Trial 4 (-heading 16 m): no gain -> finishes ring 1 and keeps exact-pin ShortAtPin.
+    h.reset_events();
+    h.now_ms = 1600;
+    h.trial = Some(route(326.0, pt(0.0, 0.0)));
+    p.step(&mut h);
+    assert!(h.answered);
+    assert!(h.answered_by_distance);
+    assert!(h.helper_pos.is_none());
+    assert_eq!(h.exports, vec![(259.0, true)]);
 }
 
 #[test]

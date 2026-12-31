@@ -42,9 +42,10 @@ use ipc::{
     reset_log,
 };
 use natives::{
-    Frame, HandlerFn, K_BLIP_KIND, K_DESTINATION, K_DESTINATION_BYTES, K_REQUEST_BYTES, K_RULES,
-    K_SLOT, K_TRIAL_SLOT, K_WAYPOINT_SLOT, StartRouteFn, apply_fastest_rules, ask, blip_coords,
-    clear_in_game_waypoint, create_hidden_helper, move_blip, read_route_points_into, remove_blip,
+    Frame, HandlerFn, K_BLIP_KIND, K_DESTINATION, K_DESTINATION_BYTES, K_PASS_FLAGS,
+    K_REQUEST_BYTES, K_RULES, K_SLOT, K_TRIAL_SLOT, K_WAYPOINT_SLOT, StartRouteFn,
+    apply_fastest_pass_flags, apply_fastest_rules, ask, blip_coords, clear_in_game_waypoint,
+    create_hidden_helper, direct_icon_ops_ok, move_blip, read_route_points_into, remove_blip,
     route_end, route_length, route_point_count, route_ready, set_in_game_waypoint, slot_busy,
     stop_route, waypoint_active,
 };
@@ -82,6 +83,7 @@ struct SharedState {
     seen: Seen,
     rules_for: i32,
     game_rules: u32,
+    game_pass_flags: u32,
     answered_for: i32,
     answered_by_distance: bool,
     helper: i32,
@@ -93,6 +95,7 @@ impl SharedState {
             seen: Seen::zeroed(),
             rules_for: 0,
             game_rules: 0,
+            game_pass_flags: 0,
             answered_for: 0,
             answered_by_distance: false,
             helper: 0,
@@ -171,12 +174,20 @@ unsafe extern "C" fn start_route_hook(manager: *mut c_void, request: *mut u8) {
 
             with_shared(|sh| {
                 let mut rules_bytes = [0u8; 4];
+                let mut pass_bytes = [0u8; 4];
                 if blip != sh.rules_for && blip != sh.helper {
                     sh.rules_for = blip;
                     ptr::copy_nonoverlapping(request.add(K_RULES), rules_bytes.as_mut_ptr(), 4);
                     sh.game_rules = u32::from_le_bytes(rules_bytes);
+                    ptr::copy_nonoverlapping(request.add(K_PASS_FLAGS), pass_bytes.as_mut_ptr(), 4);
+                    sh.game_pass_flags = u32::from_le_bytes(pass_bytes);
                 } else {
                     ptr::copy_nonoverlapping(sh.game_rules.to_le_bytes().as_ptr(), request.add(K_RULES), 4);
+                    ptr::copy_nonoverlapping(
+                        sh.game_pass_flags.to_le_bytes().as_ptr(),
+                        request.add(K_PASS_FLAGS),
+                        4,
+                    );
                 }
 
                 if blip == sh.answered_for {
@@ -200,6 +211,11 @@ unsafe extern "C" fn start_route_hook(manager: *mut c_void, request: *mut u8) {
             ptr::copy_nonoverlapping(request.add(K_RULES), rules_bytes.as_mut_ptr(), 4);
             let rules = apply_fastest_rules(u32::from_le_bytes(rules_bytes), use_by_distance);
             ptr::copy_nonoverlapping(rules.to_le_bytes().as_ptr(), request.add(K_RULES), 4);
+
+            let mut pass_bytes = [0u8; 4];
+            ptr::copy_nonoverlapping(request.add(K_PASS_FLAGS), pass_bytes.as_mut_ptr(), 4);
+            let pass = apply_fastest_pass_flags(u32::from_le_bytes(pass_bytes));
+            ptr::copy_nonoverlapping(pass.to_le_bytes().as_ptr(), request.add(K_PASS_FLAGS), 4);
         }
     }));
 
@@ -214,6 +230,15 @@ unsafe extern "C" fn start_route_hook(manager: *mut c_void, request: *mut u8) {
     f(manager, request);
 }
 
+fn paused_route_sig(count: i32, len: f32, pin: Point) -> (i32, i32, i32, i32) {
+    (
+        count,
+        len.round() as i32,
+        (pin.x * 10.0).round() as i32,
+        (pin.y * 10.0).round() as i32,
+    )
+}
+
 struct GameHost {
     now_ms: u64,
     job: Option<Seen>,
@@ -221,7 +246,7 @@ struct GameHost {
     last_wp_cmd_seq: u64,
     cfg_read_ms: Option<u64>,
     paused_export_ms: u64,
-    paused_exported_sig: Option<(i32, i32)>,
+    paused_exported_sig: Option<(i32, i32, i32, i32)>,
     paused_pts: Vec<(f32, f32)>,
 }
 
@@ -248,9 +273,9 @@ impl GameHost {
         }
         self.paused_export_ms = now;
         if !waypoint_active() {
-            if self.paused_exported_sig != Some((0, 0)) {
+            if self.paused_exported_sig != Some((0, 0, 0, 0)) {
                 export_cleared();
-                self.paused_exported_sig = Some((0, 0));
+                self.paused_exported_sig = Some((0, 0, 0, 0));
             }
             return;
         }
@@ -259,8 +284,7 @@ impl GameHost {
         }
         let count = route_point_count(K_WAYPOINT_SLOT);
         let len = route_length(K_WAYPOINT_SLOT);
-        let sig = (count, len.round() as i32);
-        if count < 2 || self.paused_exported_sig == Some(sig) {
+        if count < 2 {
             return;
         }
         let waypoint = with_shared(|sh| sh.seen.waypoint);
@@ -269,6 +293,10 @@ impl GameHost {
             .flatten()
             .or_else(|| route_end(K_WAYPOINT_SLOT));
         let Some(pin) = pin else { return };
+        let sig = paused_route_sig(count, len, pin);
+        if self.paused_exported_sig == Some(sig) {
+            return;
+        }
         read_route_points_into(K_WAYPOINT_SLOT, &mut self.paused_pts);
         if self.paused_pts.len() >= 2 {
             export_route(pin, len, GAME_FASTEST.load(Ordering::Relaxed), &self.paused_pts);
@@ -276,14 +304,14 @@ impl GameHost {
         }
     }
 
-    unsafe fn poll_waypoint_cmd(&mut self, now: u64) {
+    unsafe fn poll_waypoint_cmd(&mut self, now: u64) -> bool {
         if self.wp_cmd_read_ms.is_some_and(|t| now.saturating_sub(t) < 100) {
-            return;
+            return false;
         }
         let seeded = self.wp_cmd_read_ms.is_some();
         self.wp_cmd_read_ms = Some(now);
         let Some(cmd) = read_waypoint_cmd() else {
-            return;
+            return false;
         };
         let seq = match cmd {
             WaypointCmd::Set(s, ..) | WaypointCmd::Clear(s) => s,
@@ -291,12 +319,13 @@ impl GameHost {
         // Ignore stale commands left in %TEMP% from an earlier session before this game started.
         if !seeded {
             self.last_wp_cmd_seq = seq;
-            return;
+            return false;
         }
         if seq == self.last_wp_cmd_seq {
-            return;
+            return false;
         }
         self.last_wp_cmd_seq = seq;
+        self.paused_exported_sig = None;
         match cmd {
             WaypointCmd::Set(_, x, y, z) => {
                 set_in_game_waypoint(x, y, z);
@@ -307,6 +336,7 @@ impl GameHost {
                 log_line("waypoint cmd clear");
             }
         }
+        true
     }
 }
 
@@ -518,8 +548,9 @@ unsafe fn run_tick(source: Option<usize>) {
     }));
 }
 
-/// Waypoint commands and read-only slot-0 route export must still run on the
-/// pause map (without creating helper blips, which require an active script thread).
+/// Waypoint commands and paused fastest-route planning on the pause map or when
+/// unfocused. Uses direct icon-manager ops when available (no script thread
+/// required), falling back to read-only slot-0 export if those bytes differ.
 unsafe fn paused_cmd_tick(in_game: bool) {
     if IN_TICK.with(|c| c.get()) {
         return;
@@ -537,9 +568,14 @@ unsafe fn paused_cmd_tick(in_game: bool) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let state = (*ptr::addr_of_mut!(GLOBAL_TICK)).get_or_insert_with(TickState::new);
         state.host.now_ms = now;
-        state.host.poll_waypoint_cmd(now);
+        let cmd_ran = state.host.poll_waypoint_cmd(now);
         if in_game {
-            state.host.export_paused_slot0(now);
+            if direct_icon_ops_ok() {
+                state.host.paused_exported_sig = None;
+                state.planner.step(&mut state.host);
+            } else if !cmd_ran {
+                state.host.export_paused_slot0(now);
+            }
         }
     }));
 }
@@ -553,7 +589,11 @@ unsafe extern "C" fn frame_hook() {
         if now.saturating_sub(last_script) >= K_PAUSED_TICK_MS {
             paused_cmd_tick(last_script != 0);
             if last_script != 0 && !FRAME_TICK_SEEN.swap(true, Ordering::Relaxed) {
-                log_line("ticks active via paused frame (waypoint commands + route export)");
+                log_line(if direct_icon_ops_ok() {
+                    "ticks active via paused frame (waypoint commands + fastest routing)"
+                } else {
+                    "ticks active via paused frame (waypoint commands + route export)"
+                });
             }
         }
     }));
@@ -680,4 +720,20 @@ pub unsafe extern "system" fn DllMain(self_mod: HMODULE, reason: u32, _reserved:
         }
     }
     TRUE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paused_route_sig_tracks_pin_moves_on_same_road_node() {
+        let a = paused_route_sig(43, 392.7, Point { x: -6428.1, y: 3420.6, z: 5.2 });
+        let b = paused_route_sig(43, 392.7, Point { x: -6429.7, y: 3416.6, z: 5.2 });
+        assert_ne!(a, b, "moving the pin to a nearby point with identical route stats must re-export");
+        assert_eq!(
+            a,
+            paused_route_sig(43, 392.7, Point { x: -6428.1, y: 3420.6, z: 0.0 })
+        );
+    }
 }
