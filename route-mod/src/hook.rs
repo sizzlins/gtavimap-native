@@ -74,8 +74,12 @@ pub(crate) fn is_x3gps_module_name(name: &str) -> bool {
     lower.starts_with("x3gps") && (lower.ends_with(".dll") || lower.ends_with(".asi"))
 }
 
-/// True if another GPS mod (`x3GPS.dll` / `x3GPS.asi`) is loaded in this process.
-pub(crate) unsafe fn x3gps_loaded() -> bool {
+pub(crate) fn is_gpstools_module_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("gpstools") && (lower.ends_with(".dll") || lower.ends_with(".asi"))
+}
+
+unsafe fn any_module_matches(pred: fn(&str) -> bool) -> bool {
     let mut modules = [ptr::null_mut(); 1024];
     let mut bytes = 0u32;
     let proc_handle = GetCurrentProcess();
@@ -91,15 +95,58 @@ pub(crate) unsafe fn x3gps_loaded() -> bool {
     let count = ((bytes as usize) / std::mem::size_of::<HMODULE>()).min(modules.len());
     let mut name_buf = [0u16; 128];
     for &m in &modules[..count] {
-        let len = GetModuleBaseNameW(proc_handle, m, name_buf.as_mut_ptr(), name_buf.len() as u32) as usize;
+        let len = GetModuleBaseNameW(proc_handle, m, name_buf.as_mut_ptr(), name_buf.len() as u32)
+            as usize;
         if len > 0 && len <= name_buf.len() {
             let name = String::from_utf16_lossy(&name_buf[..len]);
-            if is_x3gps_module_name(&name) {
+            if pred(&name) {
                 return true;
             }
         }
     }
     false
+}
+
+/// True if any loaded module or sibling file in our DLL's folder matches `pred`
+/// (checking siblings avoids a load-order race when our plugin initializes first).
+unsafe fn module_or_sibling_present(self_mod: HMODULE, pred: fn(&str) -> bool) -> bool {
+    if any_module_matches(pred) {
+        return true;
+    }
+    if self_mod.is_null() {
+        return false;
+    }
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+    let mut buf = [0u16; 512];
+    let len = GetModuleFileNameW(self_mod, buf.as_mut_ptr(), buf.len() as u32) as usize;
+    if len == 0 || len >= buf.len() {
+        return false;
+    }
+    let path = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            if pred(name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True if another GPS mod (`x3GPS.dll` / `x3GPS.asi`) is loaded or sits beside our DLL.
+pub(crate) unsafe fn x3gps_present(self_mod: HMODULE) -> bool {
+    module_or_sibling_present(self_mod, is_x3gps_module_name)
+}
+
+/// True if `Broekmans/GPS-Tools` (`GpsTools.asi` / `.dll`) is loaded or sits beside our DLL.
+pub(crate) unsafe fn gpstools_present(self_mod: HMODULE) -> bool {
+    module_or_sibling_present(self_mod, is_gpstools_module_name)
 }
 
 /// Record our own module range so the stack walk can skip our frames while
@@ -258,7 +305,7 @@ pub(crate) unsafe fn title_base() -> usize {
     0
 }
 
-unsafe fn alloc_near(target: usize, size: usize) -> *mut u8 {
+pub(crate) unsafe fn alloc_near(target: usize, size: usize) -> *mut u8 {
     let low = target.saturating_sub(0x7000_0000).max(0x1_0000);
     let high = target.saturating_add(0x7000_0000);
     let mut a = low;
@@ -307,7 +354,7 @@ unsafe fn write_code(target: *mut u8, patch: &[u8]) -> bool {
     true
 }
 
-fn write_far_jump(dst: &mut [u8], to: usize) {
+pub(crate) fn write_far_jump(dst: &mut [u8], to: usize) {
     dst[0..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
     dst[6..14].copy_from_slice(&(to as u64).to_le_bytes());
 }
@@ -446,5 +493,14 @@ mod tests {
         assert!(is_x3gps_module_name("x3gps_v032.dll"));
         assert!(!is_x3gps_module_name("gtavimap_route.asi"));
         assert!(!is_x3gps_module_name("x3gps.ini"));
+    }
+
+    #[test]
+    fn gpstools_module_name_matcher_handles_case_and_extensions() {
+        assert!(is_gpstools_module_name("GpsTools.asi"));
+        assert!(is_gpstools_module_name("gpstools.dll"));
+        assert!(is_gpstools_module_name("GPSTOOLS_171.ASI"));
+        assert!(!is_gpstools_module_name("GpsTools.ini"));
+        assert!(!is_gpstools_module_name("gtavimap_route.asi"));
     }
 }

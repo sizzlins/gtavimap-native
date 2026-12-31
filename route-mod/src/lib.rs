@@ -13,6 +13,7 @@
 //!   - "0": leaves slot 0 untouched while computing the app's fastest route
 //!     invisibly in slot 3 (`kShow = 0`, leaving slot 2 free for RydeMe).
 
+mod graph;
 mod hook;
 mod ipc;
 mod natives;
@@ -34,8 +35,8 @@ use windows_sys::Win32::System::Threading::{
 use hook::{
     K_FRAME_HASH, K_FRAME_RVA, K_FRAME_STOLEN, K_START_ROUTE_HASH, K_START_ROUTE_RVA,
     K_START_ROUTE_STOLEN, K_TICK_NATIVES, caller_starts_tick, detour, dispatch_hooked,
-    gtavimap_tick_hook_0, gtavimap_tick_hook_1, gtavimap_tick_hook_2, in_self, in_title,
-    record_self_image_range, through_a_hook, title_base, x3gps_loaded,
+    gpstools_present, gtavimap_tick_hook_0, gtavimap_tick_hook_1, gtavimap_tick_hook_2, in_self,
+    in_title, record_self_image_range, through_a_hook, title_base, x3gps_present,
 };
 use ipc::{
     WaypointCmd, export_cleared, export_route, log_line, read_game_fastest_cfg, read_waypoint_cmd,
@@ -130,8 +131,10 @@ static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
 /// Last tick driven by the game's scripts; a gap of K_PAUSED_TICK_MS means paused
 /// or that another mod's hooks keep script ticks from reaching us.
 static LAST_SCRIPT_TICK_MS: AtomicU64 = AtomicU64::new(0);
-static GAME_FASTEST: AtomicBool = AtomicBool::new(true);
-static TRIAL_SLOT_PREEMPTED: AtomicBool = AtomicBool::new(false);
+pub(crate) static GAME_FASTEST: AtomicBool = AtomicBool::new(true);
+pub(crate) static TRIAL_SLOT_PREEMPTED: AtomicBool = AtomicBool::new(false);
+static GPSTOOLS_PRESENT: AtomicBool = AtomicBool::new(false);
+static SELF_MODULE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
 thread_local! {
     static IN_TICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -164,6 +167,7 @@ unsafe extern "C" fn start_route_hook(manager: *mut c_void, request: *mut u8) {
             TRIAL_SLOT_PREEMPTED.store(true, Ordering::Release);
         }
         let mut use_by_distance = false;
+        let gpstools = GPSTOOLS_PRESENT.load(Ordering::Relaxed);
         if !destination.is_null()
             && *request.add(K_SLOT) == K_WAYPOINT_SLOT as u8
             && *destination.add(8) == K_BLIP_KIND
@@ -173,24 +177,26 @@ unsafe extern "C" fn start_route_hook(manager: *mut c_void, request: *mut u8) {
             let blip = i32::from_le_bytes(blip_bytes);
 
             with_shared(|sh| {
-                let mut rules_bytes = [0u8; 4];
-                let mut pass_bytes = [0u8; 4];
-                if blip != sh.rules_for && blip != sh.helper {
-                    sh.rules_for = blip;
-                    ptr::copy_nonoverlapping(request.add(K_RULES), rules_bytes.as_mut_ptr(), 4);
-                    sh.game_rules = u32::from_le_bytes(rules_bytes);
-                    ptr::copy_nonoverlapping(request.add(K_PASS_FLAGS), pass_bytes.as_mut_ptr(), 4);
-                    sh.game_pass_flags = u32::from_le_bytes(pass_bytes);
-                } else {
-                    ptr::copy_nonoverlapping(sh.game_rules.to_le_bytes().as_ptr(), request.add(K_RULES), 4);
-                    ptr::copy_nonoverlapping(
-                        sh.game_pass_flags.to_le_bytes().as_ptr(),
-                        request.add(K_PASS_FLAGS),
-                        4,
-                    );
+                if !gpstools {
+                    let mut rules_bytes = [0u8; 4];
+                    let mut pass_bytes = [0u8; 4];
+                    if blip != sh.rules_for && blip != sh.helper {
+                        sh.rules_for = blip;
+                        ptr::copy_nonoverlapping(request.add(K_RULES), rules_bytes.as_mut_ptr(), 4);
+                        sh.game_rules = u32::from_le_bytes(rules_bytes);
+                        ptr::copy_nonoverlapping(request.add(K_PASS_FLAGS), pass_bytes.as_mut_ptr(), 4);
+                        sh.game_pass_flags = u32::from_le_bytes(pass_bytes);
+                    } else {
+                        ptr::copy_nonoverlapping(sh.game_rules.to_le_bytes().as_ptr(), request.add(K_RULES), 4);
+                        ptr::copy_nonoverlapping(
+                            sh.game_pass_flags.to_le_bytes().as_ptr(),
+                            request.add(K_PASS_FLAGS),
+                            4,
+                        );
+                    }
                 }
 
-                if blip == sh.answered_for {
+                if !gpstools && blip == sh.answered_for {
                     if game_fastest {
                         if sh.helper != 0 {
                             ptr::copy_nonoverlapping(sh.helper.to_le_bytes().as_ptr(), destination.add(0x10), 4);
@@ -206,7 +212,11 @@ unsafe extern "C" fn start_route_hook(manager: *mut c_void, request: *mut u8) {
                 }
             });
         }
-        if !request.is_null() && *request.add(K_SLOT) == K_WAYPOINT_SLOT as u8 && game_fastest {
+        if !request.is_null()
+            && *request.add(K_SLOT) == K_WAYPOINT_SLOT as u8
+            && game_fastest
+            && !gpstools
+        {
             let mut rules_bytes = [0u8; 4];
             ptr::copy_nonoverlapping(request.add(K_RULES), rules_bytes.as_mut_ptr(), 4);
             let rules = apply_fastest_rules(u32::from_le_bytes(rules_bytes), use_by_distance);
@@ -348,7 +358,13 @@ impl RouteHost for GameHost {
             return None;
         }
         self.cfg_read_ms = Some(self.now_ms);
-        let want = read_game_fastest_cfg();
+        // When GpsTools owns routing, report game_fastest=true to Planner so it exports
+        // GpsTools's slot-0 route passively without ever touching slot 3.
+        let want = if GPSTOOLS_PRESENT.load(Ordering::Relaxed) {
+            true
+        } else {
+            read_game_fastest_cfg()
+        };
         GAME_FASTEST.store(want, Ordering::Relaxed);
         Some(want)
     }
@@ -386,6 +402,10 @@ impl RouteHost for GameHost {
         }
     }
 
+    fn graph_active(&self) -> bool {
+        graph::is_active() || GPSTOOLS_PRESENT.load(Ordering::Relaxed)
+    }
+
     fn route_end(&self, slot: Slot) -> Option<Point> {
         unsafe { route_end(slot as i32) }
     }
@@ -407,6 +427,9 @@ impl RouteHost for GameHost {
     }
 
     fn ask(&mut self, slot: Slot, use_helper: bool, fastest: bool, by_distance: bool) {
+        if GPSTOOLS_PRESENT.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(seen) = self.job else { return };
         let to = if use_helper {
             let h = with_shared(|sh| sh.helper);
@@ -650,14 +673,15 @@ unsafe fn init_thread_inner() {
     GAME_BASE.store(base, Ordering::Release);
     record_self_image_range();
 
-    if x3gps_loaded() {
+    let self_mod = SELF_MODULE.load(Ordering::Acquire) as HMODULE;
+    if x3gps_present(self_mod) {
         log_line("x3GPS detected; yielding hooks so x3GPS keeps routing and track glyphs");
         return;
     }
 
     let mut orig = ptr::null_mut();
     for _ in 0..1200 {
-        if x3gps_loaded() {
+        if x3gps_present(self_mod) {
             log_line("x3GPS detected; yielding hooks so x3GPS keeps routing and track glyphs");
             return;
         }
@@ -705,14 +729,23 @@ unsafe fn init_thread_inner() {
     } else {
         log_line("paused frame hook bytes did not match; skipped");
     }
+    let gpstools = gpstools_present(SELF_MODULE.load(Ordering::Acquire) as HMODULE);
+    GPSTOOLS_PRESENT.store(gpstools, Ordering::Release);
+    let graph_ok = if gpstools {
+        log_line("GpsTools detected; yielding routing hooks and slot-3 trials (keeping waypoint commands + route export)");
+        false
+    } else {
+        graph::install(base)
+    };
     log_line(&format!(
-        "gtavimap_route ready (base=0x{base:x}, tick hooks={hooked_ticks})"
+        "gtavimap_route ready (base=0x{base:x}, tick hooks={hooked_ticks}, graph_router={graph_ok})"
     ));
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn DllMain(self_mod: HMODULE, reason: u32, _reserved: *mut c_void) -> BOOL {
     if reason == DLL_PROCESS_ATTACH {
+        SELF_MODULE.store(self_mod as *mut c_void, Ordering::Release);
         DisableThreadLibraryCalls(self_mod);
         let thread = CreateThread(ptr::null(), 0, Some(init_thread), ptr::null(), 0, ptr::null_mut());
         if !thread.is_null() {

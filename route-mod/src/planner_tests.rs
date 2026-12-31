@@ -33,6 +33,7 @@ struct FakeHost {
     trial_busy: bool,
     trial_preempted: bool,
     allow_helper: bool,
+    graph_active: bool,
     helper_pos: Option<Point>,
     answered: bool,
     answered_by_distance: bool,
@@ -57,6 +58,7 @@ impl FakeHost {
             trial_busy: false,
             trial_preempted: false,
             allow_helper: true,
+            graph_active: false,
             helper_pos: None,
             answered: false,
             answered_by_distance: false,
@@ -113,6 +115,7 @@ impl RouteHost for FakeHost {
         };
         Some((r.count, r.len))
     }
+    fn graph_active(&self) -> bool { self.graph_active }
     fn route_end(&self, slot: Slot) -> Option<Point> {
         match slot {
             Slot::Waypoint => self.slot0.as_ref().map(|r| r.end),
@@ -749,6 +752,25 @@ fn short_at_pin_beats_offset_probe_that_only_stops_short() {
     assert!(h.answered_by_distance);
     assert!(h.helper_pos.is_none());
     assert_eq!(h.exports, vec![(259.0, true)]);
+}
+
+#[test]
+fn graph_active_exports_baseline_without_creating_helper_or_trials() {
+    let mut p = Planner::new();
+    let mut h = FakeHost::new();
+    h.graph_active = true;
+    h.cfg = Some(true);
+    h.fresh_job = Some("g1".into());
+    p.step(&mut h);
+
+    h.now_ms = 1100;
+    h.slot0 = Some(route(1200.0, pt(0.0, 0.0)));
+    h.reset_events();
+    p.step(&mut h);
+    assert!(h.answered);
+    assert!(h.helper_pos.is_none());
+    assert!(h.asks.is_empty());
+    assert_eq!(h.exports, vec![(1200.0, true)]);
 }
 
 #[test]

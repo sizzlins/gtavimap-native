@@ -32,6 +32,7 @@ pub(crate) trait RouteHost {
     fn waypoint_active(&self) -> bool;
     /// Ready route metadata `(point_count, length_m)` for `slot`, or `None` if not ready.
     fn route_meta(&self, slot: Slot) -> Option<(i32, f32)>;
+    fn graph_active(&self) -> bool { false }
     fn route_end(&self, slot: Slot) -> Option<Point>;
     fn read_route_points(&self, slot: Slot, out: &mut Vec<(f32, f32)>);
     fn trial_busy(&self) -> bool;
@@ -413,7 +414,7 @@ impl Planner {
         now: u64,
         game_fastest: bool,
     ) {
-        if baseline_len < K_TOO_SHORT {
+        if host.graph_active() || baseline_len < K_TOO_SHORT {
             self.stop_our_trial(host);
             host.set_answered(false);
             return;
