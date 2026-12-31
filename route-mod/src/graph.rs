@@ -308,22 +308,63 @@ fn measure_route_cost(
     edges: &[Edge],
     rules: &dyn GraphRules,
     steps: &[Step],
-    by_distance: bool,
+    params: &SearchParams,
 ) -> u32 {
     let mut total = 0u32;
-    for s in steps {
+    for (idx, s) in steps.iter().enumerate() {
         let j = &junctions[s.junction as usize];
         let e = &edges[j.first_edge as usize + s.edge as usize];
-        if by_distance {
+        let b = e.target >> 16;
+        let rev = valid_junction(junctions, edges, b)
+            .then(|| reverse_edge(junctions, edges, s.junction, e, b))
+            .flatten();
+
+        if params.by_distance {
             total = total.saturating_add(u32::from(e.length));
-        } else {
-            let b = e.target >> 16;
-            if valid_junction(junctions, edges, b) {
-                if let Some(rev) = reverse_edge(junctions, edges, s.junction, e, b) {
-                    let rev_e = &edges[junctions[b as usize].first_edge as usize + rev as usize];
-                    total = total.saturating_add(rules.edge_cost(j, rev_e));
+        } else if let Some(rev) = rev {
+            let rev_e = &edges[junctions[b as usize].first_edge as usize + rev as usize];
+            total = total.saturating_add(rules.edge_cost(j, rev_e));
+        }
+
+        // Match solve_multi_seed's soft turn_mask penalty when entering steps[idx + 1].
+        if let Some(next_s) = steps.get(idx + 1) {
+            let mask = e.turn_mask;
+            let out_edge = u32::from(next_s.edge);
+            if !params.banned_turns_hard
+                && mask != 0xFFFF
+                && rev.is_none_or(|r| out_edge != u32::from(r))
+                && !(out_edge < 16 && ((mask >> out_edge) & 1) != 0)
+            {
+                let pen = if params.by_distance {
+                    K_BANNED_TURN_COST / 11
+                } else {
+                    K_BANNED_TURN_COST
+                };
+                total = total.saturating_add(pen);
+            }
+        } else if !params.by_distance && b == params.orig_goal && params.last_edge_count > 0 {
+            if let Some(rev) = rev {
+                if !params.last_edges[..params.last_edge_count].contains(&rev)
+                    && params.last_edge_penalty > 0
+                {
+                    total = total.saturating_add(params.last_edge_penalty);
                 }
             }
+        }
+    }
+
+    if let Some(first) = steps.first() {
+        if first.junction == params.start
+            && params.first_edge != 0xFF
+            && first.edge != params.first_edge
+            && params.first_edge_penalty > 0
+        {
+            let pen = if params.by_distance {
+                params.first_edge_penalty / 11
+            } else {
+                params.first_edge_penalty
+            };
+            total = total.saturating_add(pen);
         }
     }
     total
@@ -1070,7 +1111,6 @@ unsafe fn reroute() {
     }
 
     let by_distance = (baseline_len_m as f32) < K_SHORT_TRIP_M;
-    let baseline_cost = measure_route_cost(junctions, edges, &rules, &baseline_steps, by_distance);
     let pin_x = *(p.add(0x10) as *const f32);
     let pin_y = *(p.add(0x14) as *const f32);
 
@@ -1089,6 +1129,7 @@ unsafe fn reroute() {
         lenient,
         by_distance,
     };
+    let baseline_cost = measure_route_cost(junctions, edges, &rules, &baseline_steps, &sp);
 
     let ws = (*ptr::addr_of_mut!(WORKSPACE)).get_or_insert_with(SearchWorkspace::new);
     let Some(solved) = ws.solve_multi_seed(junctions, edges, &rules, &sp, &candidates) else {
@@ -1431,5 +1472,37 @@ mod tests {
         let pref0 = ws.solve_multi_seed(&j, &edges, &TestRules, &base_sp(false, 0, 2000), &[(2, 0.0)]).unwrap();
         assert_eq!(pref0.steps[0].edge, 0);
         assert_eq!(pref0.cost, 2000 + K_BANNED_TURN_COST);
+
+        // measure_route_cost must match solved.cost when first_edge, soft turn, and last_edge penalties all apply.
+        let mut penalized_sp = base_sp(false, 1, 2000);
+        penalized_sp.last_edges[0] = 1; // prefer arriving at J2 from J3 (edge 1), not J1 (edge 0)
+        penalized_sp.last_edge_count = 1;
+        penalized_sp.last_edge_penalty = 900;
+        let only_j1_edges = vec![
+            e0_to_1,               // J0 e0 -> J1
+            mk_edge(0, 100, 10),   // J1 e0 -> J0
+            mk_edge(2, 100, 10),   // J1 e1 -> J2
+            mk_edge(1, 100, 10),   // J2 e0 -> J1
+        ];
+        let only_j1_j = vec![
+            mk_junction(0, 0.0, 0.0, 0.0, 0, 1),
+            mk_junction(1, 100.0, 0.0, 0.0, 1, 2),
+            mk_junction(2, 200.0, 0.0, 0.0, 3, 1),
+        ];
+        let solved = ws
+            .solve_multi_seed(&only_j1_j, &only_j1_edges, &TestRules, &penalized_sp, &[(2, 0.0)])
+            .unwrap();
+        let measured = measure_route_cost(&only_j1_j, &only_j1_edges, &TestRules, &solved.steps, &penalized_sp);
+        assert_eq!(measured, solved.cost);
+        assert_eq!(measured, 2000 + K_BANNED_TURN_COST + 900 + 2000);
+
+        // Same parity check in distance mode (< 1 km: last_edge_penalty skipped, start/turn penalties / 11).
+        penalized_sp.by_distance = true;
+        let solved_d = ws
+            .solve_multi_seed(&only_j1_j, &only_j1_edges, &TestRules, &penalized_sp, &[(2, 0.0)])
+            .unwrap();
+        let measured_d = measure_route_cost(&only_j1_j, &only_j1_edges, &TestRules, &solved_d.steps, &penalized_sp);
+        assert_eq!(measured_d, solved_d.cost);
+        assert_eq!(measured_d, 200 + K_BANNED_TURN_COST / 11 + 2000 / 11);
     }
 }
