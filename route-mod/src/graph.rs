@@ -1703,6 +1703,50 @@ mod tests {
     }
 
     #[test]
+    fn plan_route_emits_shift_hint_when_shifted_endpoint_beats_exact_pin() {
+        // Baseline 2400 m / cost 24_000. Exact pin J2 route is 2000 m / cost 6_000.
+        // Shifted J1 route is 1750 m / cost 5_250: 250 m and 750 time units better than exact,
+        // clearing both adoption thresholds, so plan_route returns (Some(exact), Some(shift)).
+        let j = vec![
+            mk_junction(0, 0.0, 0.0, 0.0, 0, 2),
+            mk_junction(1, 1990.0, 0.0, 0.0, 2, 1),
+            mk_junction(2, 2000.0, 0.0, 0.0, 3, 2),
+        ];
+        let edges = vec![
+            mk_edge(1, 1750, 3), // J0 e0 -> J1
+            mk_edge(2, 2000, 3), // J0 e1 -> J2 (orig_goal)
+            mk_edge(0, 1750, 3), // J1 e0 -> J0
+            mk_edge(0, 2000, 3), // J2 e0 -> J0
+            mk_edge(1, 1750, 3), // J2 e1 -> J1
+        ];
+        let cands = collect_goal_candidates(&j, &edges, 0, 2, 1995.0, 0.0);
+        assert!(cands.iter().any(|&(g, _)| g == 1));
+        assert!(cands.iter().any(|&(g, _)| g == 2));
+        let sp = SearchParams {
+            start: 0,
+            orig_goal: 2,
+            first_edge: 0xFF,
+            first_edge_penalty: 0,
+            last_edges: [0; 16],
+            last_edge_count: 0,
+            last_edge_penalty: 0,
+            banned_turns_hard: false,
+            ignore_turn_bans: false,
+            lenient: false,
+            by_distance: false,
+        };
+        let mut ws = SearchWorkspace::new();
+        let (exact, shift) = ws.plan_route(&j, &edges, &TestRules, &sp, &cands, 2400, 24_000);
+        let exact = exact.expect("exact-pin route must be adopted");
+        let shift = shift.expect("shifted route beating exact-pin by full thresholds must emit a hint");
+        assert_eq!(exact.goal, 2);
+        assert_eq!(exact.length_m, 2000);
+        assert_eq!(shift.goal, 1);
+        assert_eq!(shift.length_m, 1750);
+        assert_ne!(shift.goal, sp.orig_goal);
+    }
+
+    #[test]
     fn match_and_take_hint_matches_pin_and_slot_and_consumes_once() {
         let mut hints = [None; K_SLOTS];
         let pin = Point { x: -7633.3, y: 4682.5, z: 0.0 };
