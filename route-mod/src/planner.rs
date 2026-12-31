@@ -33,6 +33,7 @@ pub(crate) trait RouteHost {
     /// Ready route metadata `(point_count, length_m)` for `slot`, or `None` if not ready.
     fn route_meta(&self, slot: Slot) -> Option<(i32, f32)>;
     fn graph_active(&self) -> bool { false }
+    fn take_shift_hint(&mut self, _slot: Slot, _pin: Point) -> Option<Point> { None }
     fn route_end(&self, slot: Slot) -> Option<Point>;
     fn read_route_points(&self, slot: Slot, out: &mut Vec<(f32, f32)>);
     fn trial_busy(&self) -> bool;
@@ -414,7 +415,34 @@ impl Planner {
         now: u64,
         game_fastest: bool,
     ) {
-        if host.graph_active() || baseline_len < K_TOO_SHORT {
+        if host.graph_active() {
+            if baseline_len >= K_TOO_SHORT && !self.has_helper {
+                let slot = if game_fastest { Slot::Waypoint } else { Slot::Trial };
+                if let Some(target) = host.take_shift_hint(slot, self.pin) {
+                    if host.create_helper(target) {
+                        self.has_helper = true;
+                        if game_fastest {
+                            host.set_answered(false);
+                            self.stop_our_trial(host);
+                            host.ask(Slot::Waypoint, true, true, false);
+                            return;
+                        } else if self.try_ask_trial(host, true, false) {
+                            host.set_answered(false);
+                            self.phase = Phase::AppRefresh { began: now };
+                            return;
+                        } else {
+                            self.drop_helper(host);
+                        }
+                    } else {
+                        host.log("graph shift helper blip unavailable; keeping exact pin");
+                    }
+                }
+            }
+            self.stop_our_trial(host);
+            host.set_answered(false);
+            return;
+        }
+        if baseline_len < K_TOO_SHORT {
             self.stop_our_trial(host);
             host.set_answered(false);
             return;

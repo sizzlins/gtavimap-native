@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::hook::{alloc_near, write_far_jump};
 use crate::ipc::log_line;
-use crate::{GAME_BASE, GAME_FASTEST, TRIAL_SLOT_PREEMPTED};
+use crate::{GAME_BASE, GAME_FASTEST, Point, TRIAL_SLOT_PREEMPTED};
 
 // Build 1.0.2.1 junction-search RVAs & verified prologues (Broekmans/GPS-Tools, MIT).
 const K_SEARCH_RVA: usize = 0x0531_C4A0;
@@ -773,18 +773,55 @@ impl AskedSlot {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ShiftHint {
+    pin: Point,
+    target: Point,
+}
+
 static GRAPH_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SEARCH_BUSY: AtomicBool = AtomicBool::new(false);
 static SEARCH_ORIG: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ASKED_SEQ: AtomicU64 = AtomicU64::new(0);
 static ASKED_LOCK: SyncLock = SyncLock(std::cell::UnsafeCell::new(SRWLOCK_INIT));
 static mut ASKED: [AskedSlot; K_SLOTS] = [AskedSlot::empty(); K_SLOTS];
+static mut SHIFT_HINTS: [Option<ShiftHint>; K_SLOTS] = [None; K_SLOTS];
 static mut SEEN_FILTER: [u8; 0x18] = [0; 0x18];
 static mut HAVE_FILTER: bool = false;
 static mut WORKSPACE: Option<SearchWorkspace> = None;
 
 pub(crate) fn is_active() -> bool {
     GRAPH_ACTIVE.load(Ordering::Acquire)
+}
+
+fn match_and_take_hint(hints: &mut [Option<ShiftHint>; K_SLOTS], slot: usize, pin: Point) -> Option<Point> {
+    if slot >= K_SLOTS {
+        return None;
+    }
+    let hint = hints[slot]?;
+    if (hint.pin.x - pin.x).hypot(hint.pin.y - pin.y) <= 5.0 {
+        hints[slot] = None;
+        Some(hint.target)
+    } else {
+        None
+    }
+}
+
+unsafe fn set_shift_hint(slot: usize, hint: Option<ShiftHint>) {
+    if slot >= K_SLOTS {
+        return;
+    }
+    AcquireSRWLockExclusive(ASKED_LOCK.0.get());
+    SHIFT_HINTS[slot] = hint;
+    ReleaseSRWLockExclusive(ASKED_LOCK.0.get());
+}
+
+/// Consume a pending shifted-endpoint hint produced by `reroute()` for `slot` if its pin matches.
+pub(crate) unsafe fn take_shift_hint(slot: usize, pin: Point) -> Option<Point> {
+    AcquireSRWLockExclusive(ASKED_LOCK.0.get());
+    let out = match_and_take_hint(&mut *ptr::addr_of_mut!(SHIFT_HINTS), slot, pin);
+    ReleaseSRWLockExclusive(ASKED_LOCK.0.get());
+    out
 }
 
 unsafe fn write8(target: *mut u8, val: u64) -> bool {
@@ -1186,30 +1223,49 @@ unsafe fn reroute() {
         baseline_len_m,
         baseline_cost,
     ) else {
+        set_shift_hint(slot, None);
         return;
     };
+
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if solved.goal != orig_goal {
+        // Never overwrite `p + 0x24` (`orig_goal`) or write a non-`orig_goal` route into `kLabels`:
+        // GTA VI reads `p + 0x24` after `kSearch` to unsplit its temporary goal junction (`J63806`)
+        // back out of the road graph; changing it leaves severed dangling edges in memory.
+        // Instead, hand the winning junction to `Planner` for a 1-shot hidden helper blip.
+        let g = &junctions[solved.goal as usize];
+        let target = Point { x: g.x, y: g.y, z: g.z };
+        let shift_m = (g.x - pin_x).hypot(g.y - pin_y);
+        set_shift_hint(
+            slot,
+            Some(ShiftHint {
+                pin: Point { x: pin_x, y: pin_y, z: 0.0 },
+                target,
+            }),
+        );
+        // Still apply any exact-pin improvement immediately while the 1-shot helper blip runs.
+        if let Some(exact) = ws.solve_multi_seed(junctions, edges, &rules, &sp, &[(orig_goal, 0.0)]) {
+            if should_adopt(&exact, orig_goal, baseline_len_m, baseline_cost)
+                && region_count(junctions, &exact.steps) <= K_MAX_ROUTE_REGIONS
+            {
+                let _ = to_labels(&exact, labels_a, labels_b);
+            }
+        }
+        log_line(&format!(
+            "graph shift hint {} m -> {} m (target {shift_m:.0} m, {} cands, slot={slot}, {ms:.1} ms)",
+            baseline_len_m, solved.length_m, candidates.len()
+        ));
+        return;
+    }
+
+    set_shift_hint(slot, None);
     if !to_labels(&solved, labels_a, labels_b) {
         return;
     }
-    if solved.goal != orig_goal {
-        let new_id = junctions[solved.goal as usize].id;
-        ptr::copy_nonoverlapping(new_id.to_le_bytes().as_ptr(), p.add(0x24), 4);
-        ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), p.add(0x70), 4);
-    }
-
-    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let shift_m = if solved.goal != orig_goal {
-        let g = &junctions[solved.goal as usize];
-        (g.x - pin_x).hypot(g.y - pin_y)
+    let mode = if solved.by_distance {
+        "shortest <1km"
     } else {
-        0.0
-    };
-    let mode = if solved.goal != orig_goal {
-        format!("shifted {shift_m:.0} m, {} cands", candidates.len())
-    } else if solved.by_distance {
-        "shortest <1km".to_string()
-    } else {
-        "faster".to_string()
+        "faster"
     };
     log_line(&format!(
         "graph route {} m -> {} m ({mode}, slot={slot}, {ms:.1} ms)",
@@ -1622,5 +1678,25 @@ mod tests {
         assert_eq!(planned.goal, 2);
         assert_eq!(planned.cost, 2400);
         assert_eq!(planned.length_m, 1120);
+    }
+
+    #[test]
+    fn match_and_take_hint_matches_pin_and_slot_and_consumes_once() {
+        let mut hints = [None; K_SLOTS];
+        let pin = Point { x: -7633.3, y: 4682.5, z: 0.0 };
+        let target = Point { x: -7656.5, y: 4720.4, z: 5.1 };
+        hints[0] = Some(ShiftHint { pin, target });
+
+        // Wrong slot or distant pin does not match or consume.
+        assert_eq!(match_and_take_hint(&mut hints, 3, pin), None);
+        assert_eq!(match_and_take_hint(&mut hints, 0, Point { x: -7600.0, y: 4682.5, z: 0.0 }), None);
+        assert!(hints[0].is_some());
+
+        // Nearby pin on matching slot consumes once.
+        assert_eq!(
+            match_and_take_hint(&mut hints, 0, Point { x: -7634.0, y: 4683.0, z: 7.2 }),
+            Some(target)
+        );
+        assert_eq!(match_and_take_hint(&mut hints, 0, pin), None);
     }
 }

@@ -34,6 +34,7 @@ struct FakeHost {
     trial_preempted: bool,
     allow_helper: bool,
     graph_active: bool,
+    shift_hint: Option<(Slot, Point)>,
     helper_pos: Option<Point>,
     answered: bool,
     answered_by_distance: bool,
@@ -59,6 +60,7 @@ impl FakeHost {
             trial_preempted: false,
             allow_helper: true,
             graph_active: false,
+            shift_hint: None,
             helper_pos: None,
             answered: false,
             answered_by_distance: false,
@@ -116,6 +118,15 @@ impl RouteHost for FakeHost {
         Some((r.count, r.len))
     }
     fn graph_active(&self) -> bool { self.graph_active }
+    fn take_shift_hint(&mut self, slot: Slot, _pin: Point) -> Option<Point> {
+        match self.shift_hint {
+            Some((s, pt)) if s == slot => {
+                self.shift_hint = None;
+                Some(pt)
+            }
+            _ => None,
+        }
+    }
     fn route_end(&self, slot: Slot) -> Option<Point> {
         match slot {
             Slot::Waypoint => self.slot0.as_ref().map(|r| r.end),
@@ -771,6 +782,49 @@ fn graph_active_exports_baseline_without_creating_helper_or_trials() {
     assert!(h.helper_pos.is_none());
     assert!(h.asks.is_empty());
     assert_eq!(h.exports, vec![(1200.0, true)]);
+}
+
+#[test]
+fn graph_active_applies_one_shot_shift_hint_on_slot0_and_slot3() {
+    // Fastest GPS = On: one-shot helper blip on Slot::Waypoint.
+    let mut p = Planner::new();
+    let mut h = FakeHost::new();
+    h.graph_active = true;
+    h.cfg = Some(true);
+    h.fresh_job = Some("g_shift0".into());
+    h.shift_hint = Some((Slot::Waypoint, pt(20.0, 10.0)));
+    p.step(&mut h);
+
+    h.now_ms = 1100;
+    h.slot0 = Some(route(3086.0, pt(0.0, 0.0)));
+    h.reset_events();
+    p.step(&mut h);
+    assert!(h.answered);
+    assert_eq!(h.helper_pos, Some(pt(20.0, 10.0)));
+    assert_eq!(h.asks, vec![(Slot::Waypoint, true, true, false)]);
+
+    // Fastest GPS = Off: one-shot helper blip on Slot::Trial only (Slot::Waypoint untouched).
+    let mut p2 = Planner::new();
+    let mut h2 = FakeHost::new();
+    h2.graph_active = true;
+    h2.cfg = Some(false);
+    h2.fresh_job = Some("g_shift3".into());
+    p2.step(&mut h2);
+
+    h2.now_ms = 1100;
+    h2.slot0 = Some(route(3086.0, pt(0.0, 0.0)));
+    h2.reset_events();
+    p2.step(&mut h2);
+    assert_eq!(h2.asks, vec![(Slot::Trial, false, true, false)]);
+
+    h2.now_ms = 1200;
+    h2.trial = Some(route(3086.0, pt(0.0, 0.0)));
+    h2.shift_hint = Some((Slot::Trial, pt(20.0, 10.0)));
+    h2.reset_events();
+    p2.step(&mut h2);
+    assert!(h2.answered);
+    assert_eq!(h2.helper_pos, Some(pt(20.0, 10.0)));
+    assert_eq!(h2.asks, vec![(Slot::Trial, true, true, false)]);
 }
 
 #[test]

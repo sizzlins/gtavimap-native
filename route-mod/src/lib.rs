@@ -406,6 +406,13 @@ impl RouteHost for GameHost {
         graph::is_active() || GPSTOOLS_PRESENT.load(Ordering::Relaxed)
     }
 
+    fn take_shift_hint(&mut self, slot: Slot, pin: Point) -> Option<Point> {
+        if GPSTOOLS_PRESENT.load(Ordering::Relaxed) {
+            return None;
+        }
+        unsafe { graph::take_shift_hint(slot as usize, pin) }
+    }
+
     fn route_end(&self, slot: Slot) -> Option<Point> {
         unsafe { route_end(slot as i32) }
     }
