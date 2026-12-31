@@ -15,9 +15,14 @@ pub(crate) const K_REQUEST_BYTES: usize = 0x58;
 pub(crate) const K_SLOT: usize = 0x00;
 pub(crate) const K_SHOW: usize = 0x01;
 pub(crate) const K_RULES: usize = 0x18;
+pub(crate) const K_PASS_FLAGS: usize = 0x1C;
 pub(crate) const K_DESTINATION: usize = 0x48;
 pub(crate) const K_ONE_WAY: u32 = 1 << 1;
 pub(crate) const K_BY_DISTANCE: u32 = 1 << 2;
+/// Pass-mask bit for alleys/side streets/service roads (`Junction::flagsC & 0x1000`).
+/// Stock GPS allows starting and ending on these nodes but clears this bit in the pass mask,
+/// forcing routes to detour around blocks instead of cutting through them.
+pub(crate) const K_SMALL_ROAD: u32 = 1 << 12;
 
 pub(crate) const K_DESTINATION_BYTES: usize = 0x18;
 pub(crate) const K_BLIP_KIND: u8 = 4;
@@ -26,6 +31,23 @@ pub(crate) const K_WAYPOINT_SLOT: i32 = 0;
 // Slot 1 is mission/script GPS and slot 2 is used by RydeMe; slot 3 is free
 // (verified live on 1.0.2.1; slot 4+ is out-of-bounds).
 pub(crate) const K_TRIAL_SLOT: i32 = 3;
+
+// Direct icon manager create/drop (from Broekmans/GPS-Tools, MIT) — works without an active
+// script thread, so helper blips and slot-3 fastest-route trials run while paused too.
+const K_ICON_MAKER_RVA: usize = 0x0999_ABD0;
+const K_ICON_POOL_RVA: usize = 0x07BC_6828;
+const K_ICON_SIZE: u32 = 0x150;
+const K_ICON_HANDLE_OFF: usize = 0x140;
+const K_ICON_GOING_OFF: usize = 0x14A;
+const K_MAKE_ICON_RVA: usize = 0x00C1_C150;
+const K_DROP_ICON_RVA: usize = 0x001F_13D0;
+const K_ALLOC_RVA: usize = 0x04F9_7130;
+const K_ADD_STYLE_RVA: usize = 0x00C1_BB10;
+const K_PLACE_CLASS_RVA: usize = 0x066E_0090;
+const K_MAKE_ICON_CODE: [u8; 8] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC];
+const K_DROP_ICON_CODE: [u8; 8] = [0x56, 0x48, 0x83, 0xEC, 0x20, 0x85, 0xD2, 0x74];
+const K_ALLOC_CODE: [u8; 6] = [0xBA, 0x10, 0x00, 0x00, 0x00, 0xE9];
+const K_ADD_STYLE_CODE: [u8; 8] = [0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x8A, 0x81];
 
 const K_HELPER_STYLE: u32 = 0x1857_A152; // "blip_style_objective"
 const K_HIDDEN_MODIFIER: u32 = 0xB946_AEF0; // joaat("blip_modifier_hidden")
@@ -132,6 +154,12 @@ pub(crate) fn apply_fastest_rules(rules: u32, by_distance: bool) -> u32 {
     } else {
         base & !K_BY_DISTANCE
     }
+}
+
+/// Allow fastest routes to cut through side streets/service roads (`flagsC & 0x1000`)
+/// instead of only starting/ending on them.
+pub(crate) fn apply_fastest_pass_flags(pass_flags: u32) -> u32 {
+    pass_flags | K_SMALL_ROAD
 }
 
 pub(crate) fn sample_step(count: usize, max_points: usize) -> usize {
@@ -255,12 +283,65 @@ pub(crate) unsafe fn move_blip(blip: i32, to: Point) {
     c.run(N_SET_BLIP_COORDS);
 }
 
-pub(crate) unsafe fn remove_blip(mut blip: i32) {
-    if blip != 0 {
-        let mut c = Call::new();
-        c.push_u64(&mut blip as *mut i32 as u64);
-        c.run(N_REMOVE_BLIP);
+fn icon_taken_matches(handle: u32, taken_entry: u32) -> bool {
+    taken_entry == (((handle & 0xFF) << 24) | 0x00FF_FFFF)
+}
+
+pub(crate) unsafe fn direct_icon_ops_ok() -> bool {
+    let base = GAME_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
     }
+    std::slice::from_raw_parts((base + K_MAKE_ICON_RVA) as *const u8, K_MAKE_ICON_CODE.len())
+        == K_MAKE_ICON_CODE
+        && std::slice::from_raw_parts((base + K_DROP_ICON_RVA) as *const u8, K_DROP_ICON_CODE.len())
+            == K_DROP_ICON_CODE
+        && std::slice::from_raw_parts((base + K_ALLOC_RVA) as *const u8, K_ALLOC_CODE.len())
+            == K_ALLOC_CODE
+        && std::slice::from_raw_parts((base + K_ADD_STYLE_RVA) as *const u8, K_ADD_STYLE_CODE.len())
+            == K_ADD_STYLE_CODE
+}
+
+unsafe fn icon_alive(base: usize, handle: u32) -> bool {
+    let pool = *((base + K_ICON_POOL_RVA) as *const *const u8);
+    if pool.is_null() || *(pool.add(8) as *const u32) != K_ICON_SIZE {
+        return false;
+    }
+    let icons = *(pool as *const *const u8);
+    let count = *(pool.add(0xC) as *const u32);
+    let taken = *(pool.add(0x28) as *const *const u32);
+    let idx = handle >> 8;
+    if icons.is_null()
+        || taken.is_null()
+        || idx >= count
+        || !icon_taken_matches(handle, *taken.add(idx as usize))
+    {
+        return false;
+    }
+    let entry = icons.add((idx as usize) * (K_ICON_SIZE as usize));
+    *(entry.add(K_ICON_HANDLE_OFF) as *const u32) == handle && *entry.add(K_ICON_GOING_OFF) == 0
+}
+
+pub(crate) unsafe fn remove_blip(mut blip: i32) {
+    if blip == 0 {
+        return;
+    }
+    if direct_icon_ops_ok() {
+        let base = GAME_BASE.load(Ordering::Acquire);
+        let handle = blip as u32;
+        if icon_alive(base, handle) {
+            let manager = *((base + K_ICON_MAKER_RVA) as *const *mut c_void);
+            if !manager.is_null() {
+                let drop_fn: unsafe extern "C" fn(*mut c_void, u32) =
+                    std::mem::transmute(base + K_DROP_ICON_RVA);
+                drop_fn(manager, handle);
+            }
+        }
+        return;
+    }
+    let mut c = Call::new();
+    c.push_u64(&mut blip as *mut i32 as u64);
+    c.run(N_REMOVE_BLIP);
 }
 
 pub(crate) unsafe fn waypoint_active() -> bool {
@@ -285,6 +366,50 @@ pub(crate) unsafe fn clear_in_game_waypoint() {
 }
 
 pub(crate) unsafe fn create_hidden_helper(at: Point) -> i32 {
+    if direct_icon_ops_ok() {
+        let base = GAME_BASE.load(Ordering::Acquire);
+        let manager = *((base + K_ICON_MAKER_RVA) as *const *mut c_void);
+        if manager.is_null() {
+            return 0;
+        }
+        let alloc_fn: unsafe extern "C" fn(usize) -> *mut u8 =
+            std::mem::transmute(base + K_ALLOC_RVA);
+        let mut place = alloc_fn(0x20);
+        if place.is_null() {
+            return 0;
+        }
+        std::ptr::write_bytes(place, 0, 0x20);
+        let table = (base + K_PLACE_CLASS_RVA) as *const c_void;
+        std::ptr::write_unaligned(place as *mut *const c_void, table);
+        std::ptr::write_unaligned(place.add(8) as *mut u16, 0x0168);
+        let coords = [at.x, at.y, at.z];
+        std::ptr::copy_nonoverlapping(coords.as_ptr() as *const u8, place.add(0x10), 12);
+
+        let make_fn: unsafe extern "C" fn(*mut c_void, u32, *mut *mut u8) -> *const u8 =
+            std::mem::transmute(base + K_MAKE_ICON_RVA);
+        let icon = make_fn(manager, K_HELPER_STYLE, &mut place);
+        if !place.is_null() {
+            let dtor: unsafe extern "C" fn(*mut u8, i32) =
+                std::mem::transmute(*((table as *const u8).add(32) as *const usize));
+            dtor(place, 1);
+        }
+        if icon.is_null() {
+            return 0;
+        }
+        let add_style: unsafe extern "C" fn(*const u8, u32) =
+            std::mem::transmute(base + K_ADD_STYLE_RVA);
+        add_style(icon, K_HIDDEN_MODIFIER);
+        let helper = *(icon.add(K_ICON_HANDLE_OFF) as *const i32);
+        if helper == 0 {
+            return 0;
+        }
+        let mut shrink = Call::new();
+        shrink.push_i32(helper);
+        shrink.push_f32(0.0);
+        shrink.run(N_BLIP_SCALE);
+        return helper;
+    }
+
     let mut add = Call::new();
     add.push_u32(K_HELPER_STYLE);
     add.push_point(at);
@@ -314,6 +439,10 @@ pub(crate) unsafe fn ask(from: &Seen, slot: i32, to: i32, fastest: bool, by_dist
             by_distance,
         );
         request[K_RULES..K_RULES + 4].copy_from_slice(&rules.to_le_bytes());
+        let pass = apply_fastest_pass_flags(
+            u32::from_le_bytes(request[K_PASS_FLAGS..K_PASS_FLAGS + 4].try_into().unwrap()),
+        );
+        request[K_PASS_FLAGS..K_PASS_FLAGS + 4].copy_from_slice(&pass.to_le_bytes());
     }
     if slot != K_WAYPOINT_SLOT {
         request[K_SHOW] = 0;
@@ -356,5 +485,17 @@ mod tests {
         assert_eq!(by_dist & K_ONE_WAY, 0);
         assert_ne!(by_dist & K_BY_DISTANCE, 0);
         assert_eq!(by_dist & 0x1000, 0x1000);
+    }
+
+    #[test]
+    fn fastest_pass_flags_allow_small_road_cuts() {
+        assert_eq!(apply_fastest_pass_flags(0xF7FB_E3F6), 0xF7FB_F3F6);
+    }
+
+    #[test]
+    fn icon_taken_matches_generation_byte_and_sentinel() {
+        assert!(icon_taken_matches(0x0001_A506, 0x06FF_FFFF));
+        assert!(!icon_taken_matches(0x0001_A506, 0x07FF_FFFF));
+        assert!(!icon_taken_matches(0x0001_A506, 0x0600_0000));
     }
 }

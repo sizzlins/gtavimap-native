@@ -3,9 +3,10 @@
 use crate::Point;
 
 const K_RINGS: [f32; 2] = [16.0, 30.0];
-const K_DIRECTIONS: usize = 2;
+const K_DIRECTIONS: usize = 4;
 const K_TRIALS: usize = K_DIRECTIONS * K_RINGS.len();
 const K_END_SLACK: f32 = 30.0;
+const K_END_PENALTY: f32 = 2.0;
 const K_MIN_GAIN: f32 = 60.0;
 const K_MAX_MIN_GAIN: f32 = 180.0;
 const K_MIN_GAIN_SHARE: f32 = 0.10;
@@ -31,6 +32,7 @@ pub(crate) trait RouteHost {
     fn waypoint_active(&self) -> bool;
     /// Ready route metadata `(point_count, length_m)` for `slot`, or `None` if not ready.
     fn route_meta(&self, slot: Slot) -> Option<(i32, f32)>;
+    fn graph_active(&self) -> bool { false }
     fn route_end(&self, slot: Slot) -> Option<Point>;
     fn read_route_points(&self, slot: Slot, out: &mut Vec<(f32, f32)>);
     fn trial_busy(&self) -> bool;
@@ -57,7 +59,7 @@ enum TrialSlot {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TrialKind {
-    Perp(usize),
+    Probe(usize),
     ShortAtPin,
 }
 
@@ -258,7 +260,10 @@ impl Planner {
                     if let Some(end) = host.route_end(Slot::Trial) {
                         let end_dist = (end.x - self.pin.x).hypot(end.y - self.pin.y);
                         let prev_gain = s.best.as_ref().map_or(0.0, |b| b.gain);
-                        let trial_gain = cur_base - len;
+                        // Charge 2x any extra gap from the pin so an offset probe needs a real
+                        // detour win rather than edging out an exact-pin route by stopping short.
+                        let extra_end = (end_dist - s.baseline_end_dist).max(0.0);
+                        let trial_gain = cur_base - (len + extra_end * K_END_PENALTY);
                         if end_dist <= s.baseline_end_dist + K_END_SLACK
                             && len > 0.0
                             && trial_gain > prev_gain
@@ -267,7 +272,7 @@ impl Planner {
                             host.read_route_points(Slot::Trial, &mut points);
                             let kind = trial_kind(s.trial, s.include_short);
                             let (point, by_distance) = match kind {
-                                Some(TrialKind::Perp(idx)) => (Some(self.trial_point(idx, s.perp_dir)), false),
+                                Some(TrialKind::Probe(idx)) => (Some(self.trial_point(idx, s.perp_dir)), false),
                                 Some(TrialKind::ShortAtPin) => (None, true),
                                 None => (None, false),
                             };
@@ -409,12 +414,13 @@ impl Planner {
         now: u64,
         game_fastest: bool,
     ) {
-        if baseline_len < K_TOO_SHORT {
+        if host.graph_active() || baseline_len < K_TOO_SHORT {
             self.stop_our_trial(host);
             host.set_answered(false);
             return;
         }
         if !host.create_helper(self.pin) {
+            host.log("helper blip unavailable; kept baseline");
             self.stop_our_trial(host);
             host.set_answered(false);
             return;
@@ -449,7 +455,7 @@ impl Planner {
             return;
         };
         let started = match kind {
-            TrialKind::Perp(idx) => {
+            TrialKind::Probe(idx) => {
                 host.move_helper(self.trial_point(idx, s.perp_dir));
                 self.try_ask_trial(host, true, false)
             }
@@ -514,17 +520,15 @@ impl Planner {
 }
 
 /// Ordered trial schedule: inner perpendicular pair, optional short-trip distance probe at pin,
-/// then outer perpendicular pair.
+/// inner along-heading pair, then outer ring (+perp, -perp, +heading, -heading).
 fn trial_kind(trial: usize, include_short: bool) -> Option<TrialKind> {
     if !include_short {
-        return (trial < K_TRIALS).then_some(TrialKind::Perp(trial));
+        return (trial < K_TRIALS).then_some(TrialKind::Probe(trial));
     }
     match trial {
-        0 => Some(TrialKind::Perp(0)),
-        1 => Some(TrialKind::Perp(1)),
+        0 | 1 => Some(TrialKind::Probe(trial)),
         2 => Some(TrialKind::ShortAtPin),
-        3 => Some(TrialKind::Perp(2)),
-        4 => Some(TrialKind::Perp(3)),
+        t if t <= K_TRIALS => Some(TrialKind::Probe(t - 1)),
         _ => None,
     }
 }
@@ -556,10 +560,12 @@ fn end_perp_dir(points: &[(f32, f32)]) -> (f32, f32) {
 }
 
 fn trial_offset(trial: usize, perp_dir: (f32, f32)) -> (f32, f32) {
-    const SIGNS: [f32; K_DIRECTIONS] = [1.0, -1.0];
+    let (px, py) = perp_dir;
+    // perp_dir is +90 deg CCW from road heading, so (py, -px) points along heading.
+    let dirs = [(px, py), (-px, -py), (py, -px), (-py, px)];
     let ring = K_RINGS[trial / K_DIRECTIONS];
-    let sign = SIGNS[trial % K_DIRECTIONS];
-    (perp_dir.0 * ring * sign, perp_dir.1 * ring * sign)
+    let (dx, dy) = dirs[trial % K_DIRECTIONS];
+    (dx * ring, dy * ring)
 }
 
 fn effective_trial_baseline(
