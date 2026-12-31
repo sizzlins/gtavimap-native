@@ -587,6 +587,42 @@ impl SearchWorkspace {
         None
     }
 
+    /// Solve across `candidates` and apply adoption + region-cap checks. If a shifted endpoint wins
+    /// the raw search but is rejected by `should_adopt` or the 200-region cap, fall back to a
+    /// single-seed search on `params.orig_goal` so an exact-pin improvement isn't dropped.
+    pub(crate) fn plan_route(
+        &mut self,
+        junctions: &[Junction],
+        edges: &[Edge],
+        rules: &dyn GraphRules,
+        params: &SearchParams,
+        candidates: &[(u32, f32)],
+        baseline_len_m: u32,
+        baseline_cost: u32,
+    ) -> Option<SolvedRoute> {
+        let accepts = |r: &SolvedRoute| {
+            should_adopt(r, params.orig_goal, baseline_len_m, baseline_cost)
+                && region_count(junctions, &r.steps) <= K_MAX_ROUTE_REGIONS
+        };
+        let solved = self.solve_multi_seed(junctions, edges, rules, params, candidates)?;
+        if accepts(&solved) {
+            return Some(solved);
+        }
+        if solved.goal != params.orig_goal {
+            let exact = self.solve_multi_seed(
+                junctions,
+                edges,
+                rules,
+                params,
+                &[(params.orig_goal, 0.0)],
+            )?;
+            if accepts(&exact) {
+                return Some(exact);
+            }
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn relax(
         &mut self,
@@ -1132,14 +1168,17 @@ unsafe fn reroute() {
     let baseline_cost = measure_route_cost(junctions, edges, &rules, &baseline_steps, &sp);
 
     let ws = (*ptr::addr_of_mut!(WORKSPACE)).get_or_insert_with(SearchWorkspace::new);
-    let Some(solved) = ws.solve_multi_seed(junctions, edges, &rules, &sp, &candidates) else {
+    let Some(solved) = ws.plan_route(
+        junctions,
+        edges,
+        &rules,
+        &sp,
+        &candidates,
+        baseline_len_m,
+        baseline_cost,
+    ) else {
         return;
     };
-    if !should_adopt(&solved, orig_goal, baseline_len_m, baseline_cost)
-        || region_count(junctions, &solved.steps) > K_MAX_ROUTE_REGIONS
-    {
-        return;
-    }
     if !to_labels(&solved, labels_a, labels_b) {
         return;
     }
@@ -1504,5 +1543,51 @@ mod tests {
         let measured_d = measure_route_cost(&only_j1_j, &only_j1_edges, &TestRules, &solved_d.steps, &penalized_sp);
         assert_eq!(measured_d, solved_d.cost);
         assert_eq!(measured_d, 200 + K_BANNED_TURN_COST / 11 + 2000 / 11);
+    }
+
+    #[test]
+    fn plan_route_falls_back_to_orig_goal_when_shifted_winner_is_rejected() {
+        // Pin mid-block at (1010, 0) between J1 (1000, 0) and orig_goal = J2 (1020, 0).
+        // Baseline city route J0->J2: 1020 m, cost 10_200.
+        // Faster-but-longer highway route J0->J3->J1->J2: 1120 m total, cost 2_400.
+        // Multi-seed hits J1 first (1100 m, cost 2_200), which fails should_adopt (len_gain=0 < 60),
+        // so plan_route must fall back to orig_goal=J2 and still adopt the faster 2_400 route.
+        let j = vec![
+            mk_junction(0, 0.0, 0.0, 0.0, 0, 2),
+            mk_junction(1, 1000.0, 0.0, 0.0, 2, 2),
+            mk_junction(2, 1020.0, 0.0, 0.0, 4, 2),
+            mk_junction(3, 500.0, 200.0, 0.0, 6, 2),
+        ];
+        let edges = vec![
+            mk_edge(2, 1020, 10), // J0 e0 -> J2 (slow direct city baseline)
+            mk_edge(3, 550, 2),   // J0 e1 -> J3 (fast highway)
+            mk_edge(3, 550, 2),   // J1 e0 -> J3
+            mk_edge(2, 20, 10),   // J1 e1 -> J2
+            mk_edge(0, 1020, 10), // J2 e0 -> J0
+            mk_edge(1, 20, 10),   // J2 e1 -> J1
+            mk_edge(0, 550, 2),   // J3 e0 -> J0
+            mk_edge(1, 550, 2),   // J3 e1 -> J1
+        ];
+        let cands = collect_goal_candidates(&j, &edges, 0, 2, 1010.0, 0.0);
+        assert!(cands.iter().any(|&(g, _)| g == 1));
+        let sp = SearchParams {
+            start: 0,
+            orig_goal: 2,
+            first_edge: 0xFF,
+            first_edge_penalty: 0,
+            last_edges: [0; 16],
+            last_edge_count: 0,
+            last_edge_penalty: 0,
+            banned_turns_hard: false,
+            lenient: false,
+            by_distance: false,
+        };
+        let mut ws = SearchWorkspace::new();
+        let planned = ws
+            .plan_route(&j, &edges, &TestRules, &sp, &cands, 1020, 10_200)
+            .expect("must fall back to orig_goal and adopt faster highway route");
+        assert_eq!(planned.goal, 2);
+        assert_eq!(planned.cost, 2400);
+        assert_eq!(planned.length_m, 1120);
     }
 }
