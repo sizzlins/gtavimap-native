@@ -1665,8 +1665,8 @@ mod tests {
 
     #[test]
     fn plan_route_drops_shift_hint_when_exact_pin_already_captures_the_gain() {
-        // Baseline 2400 m (cost 24_000). Exact highway route J0->J1->J2 is 2000 m (cost 6_000 + 1125 last_edge_penalty).
-        // Stopping 15 m short at J1 is 1985 m (cost 5_850 + 375 extra_end = 6_225 < 7_125), so raw multi-seed
+        // Baseline 2400 m (cost 24_000). Exact highway route J0->J1->J2 is 2000 m (cost 6_105 + 1125 last_edge_penalty = 7_230).
+        // Stopping 15 m short at J1 is 1985 m (cost 5_955 + 375 extra_end = 6_330 < 7_230), so raw multi-seed
         // picks J1 — but vs exact (2000 m), J1 only saves 15 m (< 60 m), so plan_route must return (Some(exact), None).
         let j = vec![
             mk_junction(0, 0.0, 0.0, 0.0, 0, 1),
