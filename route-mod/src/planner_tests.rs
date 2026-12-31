@@ -34,7 +34,7 @@ struct FakeHost {
     trial_preempted: bool,
     allow_helper: bool,
     graph_active: bool,
-    shift_hint: Option<(Slot, Point)>,
+    shift_hint: Option<(Slot, Point, Point)>,
     helper_pos: Option<Point>,
     answered: bool,
     answered_by_distance: bool,
@@ -118,11 +118,13 @@ impl RouteHost for FakeHost {
         Some((r.count, r.len))
     }
     fn graph_active(&self) -> bool { self.graph_active }
-    fn take_shift_hint(&mut self, slot: Slot, _pin: Point) -> Option<Point> {
+    fn take_shift_hint(&mut self, slot: Slot, pin: Point) -> Option<Point> {
         match self.shift_hint {
-            Some((s, pt)) if s == slot => {
+            Some((s, exp_pin, target))
+                if s == slot && (exp_pin.x - pin.x).hypot(exp_pin.y - pin.y) <= 5.0 =>
+            {
                 self.shift_hint = None;
-                Some(pt)
+                Some(target)
             }
             _ => None,
         }
@@ -785,14 +787,14 @@ fn graph_active_exports_baseline_without_creating_helper_or_trials() {
 }
 
 #[test]
-fn graph_active_applies_one_shot_shift_hint_on_slot0_and_slot3() {
-    // Fastest GPS = On: one-shot helper blip on Slot::Waypoint.
+fn graph_active_consumes_shift_hint_once_on_slot0_and_slot3() {
+    // Fastest GPS = On: shift hint consumed once, helper blip on Slot::Waypoint.
     let mut p = Planner::new();
     let mut h = FakeHost::new();
     h.graph_active = true;
     h.cfg = Some(true);
     h.fresh_job = Some("g_shift0".into());
-    h.shift_hint = Some((Slot::Waypoint, pt(20.0, 10.0)));
+    h.shift_hint = Some((Slot::Waypoint, pt(0.0, 0.0), pt(20.0, 10.0)));
     p.step(&mut h);
 
     h.now_ms = 1100;
@@ -803,7 +805,7 @@ fn graph_active_applies_one_shot_shift_hint_on_slot0_and_slot3() {
     assert_eq!(h.helper_pos, Some(pt(20.0, 10.0)));
     assert_eq!(h.asks, vec![(Slot::Waypoint, true, true, false)]);
 
-    // Fastest GPS = Off: one-shot helper blip on Slot::Trial only (Slot::Waypoint untouched).
+    // Fastest GPS = Off: shift hint consumed once, helper blip on Slot::Trial only (Slot::Waypoint untouched).
     let mut p2 = Planner::new();
     let mut h2 = FakeHost::new();
     h2.graph_active = true;
@@ -819,7 +821,7 @@ fn graph_active_applies_one_shot_shift_hint_on_slot0_and_slot3() {
 
     h2.now_ms = 1200;
     h2.trial = Some(route(3086.0, pt(0.0, 0.0)));
-    h2.shift_hint = Some((Slot::Trial, pt(20.0, 10.0)));
+    h2.shift_hint = Some((Slot::Trial, pt(0.0, 0.0), pt(20.0, 10.0)));
     h2.reset_events();
     p2.step(&mut h2);
     assert!(h2.answered);
@@ -840,7 +842,7 @@ fn graph_active_applies_one_shot_shift_hint_on_slot0_and_slot3() {
     h3.graph_active = true;
     h3.cfg = Some(true);
     h3.fresh_job = Some("g_short_shift".into());
-    h3.shift_hint = Some((Slot::Waypoint, pt(10.0, 0.0)));
+    h3.shift_hint = Some((Slot::Waypoint, pt(0.0, 0.0), pt(10.0, 0.0)));
     p3.step(&mut h3);
     h3.now_ms = 1100;
     h3.slot0 = Some(route(140.0, pt(0.0, 0.0)));

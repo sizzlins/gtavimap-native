@@ -595,8 +595,8 @@ impl SearchWorkspace {
     /// Solve across `candidates` and return `(exact_route, shift_route)`:
     /// - `exact_route`: any winning route ending at `params.orig_goal` (safe to write to `kLabels`).
     /// - `shift_route`: any shifted endpoint (`goal != orig_goal`) that beats both the baseline
-    ///   and `exact_route` (if any) by the full adoption threshold, to be applied via a 1-shot
-    ///   helper blip without mutating `p + 0x24`.
+    ///   and `exact_route` (if any) by the full adoption threshold, to be applied via a helper
+    ///   blip (hint consumed once; blip kept for the rest of the job) without mutating `p + 0x24`.
     pub(crate) fn plan_route(
         &mut self,
         junctions: &[Junction],
