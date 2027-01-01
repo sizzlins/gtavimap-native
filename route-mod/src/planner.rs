@@ -177,6 +177,7 @@ impl Planner {
 
         if !host.waypoint_active() {
             self.reset_active_search(host);
+            host.clear_shift_hints();
             self.phase = Phase::Idle;
             self.has_job = false;
             host.clear_job();
@@ -189,6 +190,7 @@ impl Planner {
             if let Some(cur_pin) = host.job_pin() {
                 if (cur_pin.x - self.pin.x).hypot(cur_pin.y - self.pin.y) > 10.0 {
                     self.reset_active_search(host);
+                    host.clear_shift_hints();
                     host.clear_export();
                     host.ask(Slot::Waypoint, false, game_fastest, false);
                     self.phase = Phase::WaitBaseline;
@@ -199,6 +201,7 @@ impl Planner {
 
         if cfg_changed {
             self.reset_active_search(host);
+            host.clear_shift_hints();
             host.ask(Slot::Waypoint, false, game_fastest, false);
             self.phase = Phase::WaitBaseline;
             return;
@@ -338,7 +341,6 @@ impl Planner {
     fn reset_active_search(&mut self, host: &mut dyn RouteHost) {
         self.stop_our_trial(host);
         self.drop_helper(host);
-        host.clear_shift_hints();
         self.best_by_distance = false;
         host.clear_answered();
         self.last_slot0_sig = (0, 0);

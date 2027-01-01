@@ -791,16 +791,17 @@ fn graph_active_exports_baseline_without_creating_helper_or_trials() {
 
 #[test]
 fn graph_active_consumes_shift_hint_once_on_slot0_and_slot3() {
-    // Fastest GPS = On: shift hint consumed once, helper blip on Slot::Waypoint.
+    // Fastest GPS = On: shift hint produced by kSearch before take_fresh_job ticks must survive
+    // take_fresh_job and be consumed once on WaitBaseline.
     let mut p = Planner::new();
     let mut h = FakeHost::new();
     h.graph_active = true;
     h.cfg = Some(true);
     h.fresh_job = Some("g_shift0".into());
+    h.shift_hint = Some((Slot::Waypoint, pt(0.0, 0.0), pt(20.0, 10.0)));
     p.step(&mut h);
 
     h.now_ms = 1100;
-    h.shift_hint = Some((Slot::Waypoint, pt(0.0, 0.0), pt(20.0, 10.0)));
     h.slot0 = Some(route(3086.0, pt(0.0, 0.0)));
     h.reset_events();
     p.step(&mut h);
@@ -854,9 +855,9 @@ fn graph_active_consumes_shift_hint_once_on_slot0_and_slot3() {
     assert_eq!(h3.helper_pos, Some(pt(10.0, 0.0)));
     assert_eq!(h3.asks, vec![(Slot::Waypoint, true, true, false)]);
 
-    // A new job drops any stale unconsumed hint left by a reroute in the previous job.
+    // Clearing the waypoint drops any stale unconsumed hint.
     h.shift_hint = Some((Slot::Waypoint, pt(0.0, 0.0), pt(99.0, 0.0)));
-    h.fresh_job = Some("next_job".into());
+    h.waypoint_active = false;
     p.step(&mut h);
     assert!(h.shift_hint.is_none());
 }
