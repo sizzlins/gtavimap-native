@@ -34,6 +34,7 @@ struct FakeHost {
     trial_preempted: bool,
     allow_helper: bool,
     graph_active: bool,
+    shift_hint: Option<(Slot, Point, Point)>,
     helper_pos: Option<Point>,
     answered: bool,
     answered_by_distance: bool,
@@ -59,6 +60,7 @@ impl FakeHost {
             trial_preempted: false,
             allow_helper: true,
             graph_active: false,
+            shift_hint: None,
             helper_pos: None,
             answered: false,
             answered_by_distance: false,
@@ -116,6 +118,20 @@ impl RouteHost for FakeHost {
         Some((r.count, r.len))
     }
     fn graph_active(&self) -> bool { self.graph_active }
+    fn take_shift_hint(&mut self, slot: Slot, pin: Point) -> Option<Point> {
+        match self.shift_hint {
+            Some((s, exp_pin, target))
+                if s == slot && (exp_pin.x - pin.x).hypot(exp_pin.y - pin.y) <= 5.0 =>
+            {
+                self.shift_hint = None;
+                Some(target)
+            }
+            _ => None,
+        }
+    }
+    fn clear_shift_hints(&mut self) {
+        self.shift_hint = None;
+    }
     fn route_end(&self, slot: Slot) -> Option<Point> {
         match slot {
             Slot::Waypoint => self.slot0.as_ref().map(|r| r.end),
@@ -771,6 +787,79 @@ fn graph_active_exports_baseline_without_creating_helper_or_trials() {
     assert!(h.helper_pos.is_none());
     assert!(h.asks.is_empty());
     assert_eq!(h.exports, vec![(1200.0, true)]);
+}
+
+#[test]
+fn graph_active_consumes_shift_hint_once_on_slot0_and_slot3() {
+    // Fastest GPS = On: shift hint produced by kSearch before take_fresh_job ticks must survive
+    // take_fresh_job and be consumed once on WaitBaseline.
+    let mut p = Planner::new();
+    let mut h = FakeHost::new();
+    h.graph_active = true;
+    h.cfg = Some(true);
+    h.fresh_job = Some("g_shift0".into());
+    h.shift_hint = Some((Slot::Waypoint, pt(0.0, 0.0), pt(20.0, 10.0)));
+    p.step(&mut h);
+
+    h.now_ms = 1100;
+    h.slot0 = Some(route(3086.0, pt(0.0, 0.0)));
+    h.reset_events();
+    p.step(&mut h);
+    assert!(h.answered);
+    assert_eq!(h.helper_pos, Some(pt(20.0, 10.0)));
+    assert_eq!(h.asks, vec![(Slot::Waypoint, true, true, false)]);
+
+    // Fastest GPS = Off: shift hint consumed once, helper blip on Slot::Trial only (Slot::Waypoint untouched).
+    let mut p2 = Planner::new();
+    let mut h2 = FakeHost::new();
+    h2.graph_active = true;
+    h2.cfg = Some(false);
+    h2.fresh_job = Some("g_shift3".into());
+    p2.step(&mut h2);
+
+    h2.now_ms = 1100;
+    h2.slot0 = Some(route(3086.0, pt(0.0, 0.0)));
+    h2.reset_events();
+    p2.step(&mut h2);
+    assert_eq!(h2.asks, vec![(Slot::Trial, false, true, false)]);
+
+    h2.now_ms = 1200;
+    h2.trial = Some(route(3086.0, pt(0.0, 0.0)));
+    h2.shift_hint = Some((Slot::Trial, pt(0.0, 0.0), pt(20.0, 10.0)));
+    h2.reset_events();
+    p2.step(&mut h2);
+    assert!(h2.answered);
+    assert_eq!(h2.helper_pos, Some(pt(20.0, 10.0)));
+    assert_eq!(h2.asks, vec![(Slot::Trial, true, true, false)]);
+
+    // Next tick completes Phase::AppRefresh, exporting the shifted route and stopping slot 3.
+    h2.now_ms = 1300;
+    h2.trial = Some(route(2800.0, pt(20.0, 10.0)));
+    h2.reset_events();
+    p2.step(&mut h2);
+    assert_eq!(h2.exports, vec![(2800.0, false)]);
+    assert_eq!(h2.stops, 1);
+
+    // Short (< K_TOO_SHORT = 150 m) routes still honor a verified graph shift hint.
+    let mut p3 = Planner::new();
+    let mut h3 = FakeHost::new();
+    h3.graph_active = true;
+    h3.cfg = Some(true);
+    h3.fresh_job = Some("g_short_shift".into());
+    p3.step(&mut h3);
+    h3.now_ms = 1100;
+    h3.shift_hint = Some((Slot::Waypoint, pt(0.0, 0.0), pt(10.0, 0.0)));
+    h3.slot0 = Some(route(140.0, pt(0.0, 0.0)));
+    h3.reset_events();
+    p3.step(&mut h3);
+    assert_eq!(h3.helper_pos, Some(pt(10.0, 0.0)));
+    assert_eq!(h3.asks, vec![(Slot::Waypoint, true, true, false)]);
+
+    // Clearing the waypoint drops any stale unconsumed hint.
+    h.shift_hint = Some((Slot::Waypoint, pt(0.0, 0.0), pt(99.0, 0.0)));
+    h.waypoint_active = false;
+    p.step(&mut h);
+    assert!(h.shift_hint.is_none());
 }
 
 #[test]

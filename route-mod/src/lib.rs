@@ -167,6 +167,7 @@ unsafe extern "C" fn start_route_hook(manager: *mut c_void, request: *mut u8) {
             TRIAL_SLOT_PREEMPTED.store(true, Ordering::Release);
         }
         let mut use_by_distance = false;
+        let mut is_fresh = false;
         let gpstools = GPSTOOLS_PRESENT.load(Ordering::Relaxed);
         if !destination.is_null()
             && *request.add(K_SLOT) == K_WAYPOINT_SLOT as u8
@@ -209,8 +210,14 @@ unsafe extern "C" fn start_route_hook(manager: *mut c_void, request: *mut u8) {
                     sh.seen.manager = manager;
                     sh.seen.waypoint = blip;
                     sh.seen.fresh = true;
+                    is_fresh = true;
                 }
             });
+            if is_fresh && !gpstools {
+                // Clear stale hints synchronously before `orig` dispatches the new search so
+                // `take_fresh_job()` on the later tick cannot wipe this search's own hint.
+                graph::clear_shift_hints();
+            }
         }
         if !request.is_null()
             && *request.add(K_SLOT) == K_WAYPOINT_SLOT as u8
@@ -404,6 +411,19 @@ impl RouteHost for GameHost {
 
     fn graph_active(&self) -> bool {
         graph::is_active() || GPSTOOLS_PRESENT.load(Ordering::Relaxed)
+    }
+
+    fn take_shift_hint(&mut self, slot: Slot, pin: Point) -> Option<Point> {
+        if GPSTOOLS_PRESENT.load(Ordering::Relaxed) {
+            return None;
+        }
+        unsafe { graph::take_shift_hint(slot as usize, pin) }
+    }
+
+    fn clear_shift_hints(&mut self) {
+        if !GPSTOOLS_PRESENT.load(Ordering::Relaxed) {
+            unsafe { graph::clear_shift_hints() }
+        }
     }
 
     fn route_end(&self, slot: Slot) -> Option<Point> {
